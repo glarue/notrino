@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 pub enum Placement {
     /// Nōtrino can replace itself where it is.
     Writable,
-    /// Running from Gatekeeper's read-only copy; `original` is the bundle where the user put it.
+    /// Running from Gatekeeper's read-only copy; `original` is the bundle where the user put it, not on a disk image.
     Translocated { original: PathBuf },
-    /// Running from a read-only disk image (the DMG).
+    /// Running from a read-only disk image (the DMG), or from Gatekeeper's copy of an app on one.
     DiskImage,
     /// The bundle, or the folder it sits in, can't be written.
     ReadOnly,
@@ -26,10 +26,15 @@ pub trait PlaceProbe {
 }
 
 /// Where `bundle` runs, by `p`'s answers in order: translocated, then on a disk image, then writable; each is asked
-/// only when the ones before it said no.
+/// only when the ones before it said no. A translocated bundle whose original is on a disk image (an app opened from
+/// the DMG while quarantined) is `DiskImage`.
 pub fn classify(bundle: &Path, p: &dyn PlaceProbe) -> Placement {
     if let Some(original) = p.translocated_original(bundle) {
-        Placement::Translocated { original }
+        if p.on_disk_image(&original) {
+            Placement::DiskImage
+        } else {
+            Placement::Translocated { original }
+        }
     } else if p.on_disk_image(bundle) {
         Placement::DiskImage
     } else if p.writable(bundle) {
@@ -135,65 +140,81 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    /// Answers as told, and logs what it was asked.
+    const BUNDLE: &str = "/Somewhere/Nōtrino.app";
+    const ORIGINAL: &str = "/Users/someone/Downloads/Nōtrino.app";
+    const ON_DMG: &str = "/Volumes/Nōtrino/Nōtrino.app";
+
+    /// Answers as told, and logs each question with the path it was about.
     struct Fake {
-        bundle: PathBuf,
         original: Option<PathBuf>,
-        disk_image: bool,
+        /// The paths on a disk image.
+        disk_images: Vec<PathBuf>,
         writable: bool,
-        asked: RefCell<Vec<&'static str>>,
+        asked: RefCell<Vec<(&'static str, PathBuf)>>,
     }
 
     impl Fake {
-        fn new(original: Option<&str>, disk_image: bool, writable: bool) -> Fake {
+        fn new(original: Option<&str>, disk_images: &[&str], writable: bool) -> Fake {
             Fake {
-                bundle: PathBuf::from("/Somewhere/Nōtrino.app"),
                 original: original.map(PathBuf::from),
-                disk_image,
+                disk_images: disk_images.iter().map(PathBuf::from).collect(),
                 writable,
                 asked: RefCell::default(),
             }
         }
 
-        fn ask(&self, bundle: &Path, what: &'static str) {
-            assert_eq!(bundle, self.bundle, "asked about the bundle");
-            self.asked.borrow_mut().push(what);
+        fn ask(&self, what: &'static str, path: &Path) {
+            self.asked.borrow_mut().push((what, path.to_path_buf()));
         }
     }
 
     impl PlaceProbe for Fake {
         fn translocated_original(&self, bundle: &Path) -> Option<PathBuf> {
-            self.ask(bundle, "translocated");
+            self.ask("translocated", bundle);
             self.original.clone()
         }
         fn on_disk_image(&self, bundle: &Path) -> bool {
-            self.ask(bundle, "disk image");
-            self.disk_image
+            self.ask("disk image", bundle);
+            self.disk_images.iter().any(|p| p == bundle)
         }
         fn writable(&self, bundle: &Path) -> bool {
-            self.ask(bundle, "writable");
+            self.ask("writable", bundle);
             self.writable
         }
     }
 
-    /// Each check is asked only when the ones before it said no.
+    fn asked(qs: &[(&'static str, &str)]) -> Vec<(&'static str, PathBuf)> {
+        qs.iter().map(|&(what, path)| (what, PathBuf::from(path))).collect()
+    }
+
+    /// Each check is asked only when the ones before it said no. A translocated bundle is asked nothing more than
+    /// whether its original is on a disk image.
     #[test]
     fn classify_orders_translocated_then_disk_image_then_writable() {
-        let original = "/Users/someone/Downloads/Nōtrino.app";
+        let all = [("translocated", BUNDLE), ("disk image", BUNDLE), ("writable", BUNDLE)];
         let cases = [
             (
-                Fake::new(Some(original), true, true),
-                Placement::Translocated { original: original.into() },
-                &["translocated"][..],
+                Fake::new(Some(ORIGINAL), &[BUNDLE], true),
+                Placement::Translocated { original: ORIGINAL.into() },
+                asked(&[("translocated", BUNDLE), ("disk image", ORIGINAL)]),
             ),
-            (Fake::new(None, true, true), Placement::DiskImage, &["translocated", "disk image"][..]),
-            (Fake::new(None, false, true), Placement::Writable, &["translocated", "disk image", "writable"][..]),
-            (Fake::new(None, false, false), Placement::ReadOnly, &["translocated", "disk image", "writable"][..]),
+            (Fake::new(None, &[BUNDLE], true), Placement::DiskImage, asked(&all[..2])),
+            (Fake::new(None, &[], true), Placement::Writable, asked(&all)),
+            (Fake::new(None, &[], false), Placement::ReadOnly, asked(&all)),
         ];
         for (fake, want, asked) in cases {
-            assert_eq!(classify(&fake.bundle, &fake), want);
+            assert_eq!(classify(Path::new(BUNDLE), &fake), want);
             assert_eq!(*fake.asked.borrow(), asked, "{want:?}");
         }
+    }
+
+    /// Opened from the DMG while quarantined, the app runs translocated from a copy of the one on the disk image: it
+    /// reads as running from the disk image.
+    #[test]
+    fn a_translocated_app_from_a_disk_image_is_disk_image() {
+        let fake = Fake::new(Some(ON_DMG), &[ON_DMG], true);
+        assert_eq!(classify(Path::new(BUNDLE), &fake), Placement::DiskImage);
+        assert_eq!(*fake.asked.borrow(), asked(&[("translocated", BUNDLE), ("disk image", ON_DMG)]));
     }
 
     /// A bundle in a temp folder is where it was put, not on a disk image, and writable. Under a folder named

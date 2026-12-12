@@ -2,6 +2,7 @@
 //! restart handed off to, and an update that failed to apply. A key this build doesn't know is ignored, a missing one
 //! is empty, and a missing, unreadable or malformed file reads as empty.
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -73,22 +74,40 @@ pub fn save(path: &Path, r: &Record) -> io::Result<()> {
 }
 
 /// Settles, at launch, the update a restart handed off to, with `current` the running version and `today` the local
-/// date (`YYYY-MM-DD`): `current` is that version → `Updated`, and any earlier failure is cleared; else the old version
-/// started again → `Failed`, recorded with `today`. Either way `updating_to` is cleared. Without one, the record is
-/// returned as it was and there is no outcome.
+/// date (`YYYY-MM-DD`). Versions compare as `x.y.z` numbers (one that isn't `x.y.z` is only equal or not):
+/// - `current` is that version → `Updated`, and any earlier failure is cleared;
+/// - `current` is newer (installed by hand) → no outcome, and any earlier failure is cleared;
+/// - else the old version started again → `Failed`, recorded with `today`.
+///
+/// Each way `updating_to` is cleared. Without one, the record is returned as it was and there is no outcome.
 pub fn launch_outcome(r: &Record, current: &str, today: &str) -> (Record, Option<Outcome>) {
     let Some(version) = &r.updating_to else {
         return (r.clone(), None);
     };
-    let mut after = Record { updating_to: None, ..r.clone() };
-    let outcome = if version == current {
-        after.failed = None;
-        Outcome::Updated(version.clone())
-    } else {
-        after.failed = Some(Failed { version: version.clone(), day: today.to_owned() });
-        Outcome::Failed(version.clone())
+    let mut after = Record { updating_to: None, failed: None, ..r.clone() };
+    let order = match (x_y_z(current), x_y_z(version)) {
+        (Some(c), Some(v)) => c.cmp(&v),
+        _ if current == version => Ordering::Equal,
+        _ => Ordering::Less,
     };
-    (after, Some(outcome))
+    let outcome = match order {
+        Ordering::Equal => Some(Outcome::Updated(version.clone())),
+        Ordering::Greater => None,
+        Ordering::Less => {
+            after.failed = Some(Failed { version: version.clone(), day: today.to_owned() });
+            Some(Outcome::Failed(version.clone()))
+        }
+    };
+    (after, outcome)
+}
+
+/// `v` as `[x, y, z]` when it is three dot-separated runs of digits.
+fn x_y_z(v: &str) -> Option<[u64; 3]> {
+    // Digits only: `parse` alone would take a leading `+`.
+    let number = |p: &str| if p.bytes().all(|b| b.is_ascii_digit()) { p.parse().ok() } else { None };
+    let mut parts = v.split('.').map(number);
+    let n = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some(n)
 }
 
 /// `Option<SystemTime>` as whole unix seconds; a time before 1970 is written as 0, and one too far out to be a time
@@ -156,6 +175,34 @@ mod tests {
         for r in [Record::default(), with_failure] {
             assert_eq!(launch_outcome(&r, "0.1.0", TODAY), (r.clone(), None));
         }
+    }
+
+    /// A newer version than the one handed off to is running (installed by hand): nothing to report, and the record
+    /// forgets both the update and any failure. Versions compare as numbers.
+    #[test]
+    fn launch_outcome_after_a_newer_hand_install_is_quiet() {
+        for (updating_to, current) in [("0.1.1", "0.1.2"), ("0.1.9", "0.1.10"), ("0.9.0", "1.0.0")] {
+            let r = Record {
+                last_check: Some(checked()),
+                updating_to: Some(updating_to.into()),
+                failed: failed("0.1.0", "2026-12-11"),
+            };
+            let want = Record { last_check: Some(checked()), ..Record::default() };
+            assert_eq!(launch_outcome(&r, current, TODAY), (want, None), "{updating_to} → {current}");
+        }
+        let r = Record { updating_to: Some("0.1.10".into()), ..Record::default() };
+        assert_eq!(launch_outcome(&r, "0.1.9", TODAY).1, Some(Outcome::Failed("0.1.10".into())), "10 is above 9");
+    }
+
+    /// A version that isn't `x.y.z` is only ever equal or not: equal applied, anything else failed.
+    #[test]
+    fn launch_outcome_without_x_y_z_compares_exactly() {
+        let r = Record { updating_to: Some("0.2.0-beta.1".into()), ..Record::default() };
+        assert_eq!(launch_outcome(&r, "0.2.0-beta.1", TODAY).1, Some(Outcome::Updated("0.2.0-beta.1".into())));
+        assert_eq!(launch_outcome(&r, "0.2.0", TODAY).1, Some(Outcome::Failed("0.2.0-beta.1".into())));
+        let r = Record { updating_to: Some("0.1.1".into()), ..Record::default() };
+        assert_eq!(launch_outcome(&r, "0.1.2-dev", TODAY).1, Some(Outcome::Failed("0.1.1".into())));
+        assert_eq!(launch_outcome(&r, "0.1.+2", TODAY).1, Some(Outcome::Failed("0.1.1".into())), "digits only");
     }
 
     /// What `save` writes, `load` reads back, with times as unix seconds and no temp file left.
