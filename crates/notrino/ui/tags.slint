@@ -1,0 +1,29 @@
+import { Theme } from "theme.slint";
+
+// One tag as a row shows it: its text, and its index into the theme's eight tag colors (`Theme.tag-text[hue]`, and the pill's `Theme.tag-pill-fg/-bg[hue]`).
+export struct TagRef { text: string, hue: int, hit: bool }
+
+// A tag as a pill in its own color: 16 px tall, its label plus 6 px each side. `hover` outlines it in the tag's text color. A `hit` pill (a tag the search matched) takes the match highlight's background and a bold label in the foreground color.
+export component TagPill inherits Rectangle {
+    in property <TagRef> tag;
+    in property <bool> hover;
+    height: 16px;
+    width: label.preferred-width + 12px;
+    border-radius: 8px;
+    background: root.tag.hit ? Theme.hit-bg : Theme.tag-pill-bg[root.tag.hue];
+    border-width: root.hover ? 1px : 0px;
+    border-color: Theme.tag-text[root.tag.hue];
+    accessible-role: text;
+    accessible-label: root.tag.text;
+    label := Text {
+        text: root.tag.text;
+        font-size: 11px;
+        font-family: Theme.font;
+        letter-spacing: self.font-size * Theme.tracking;
+        color: root.tag.hit ? Theme.fg : Theme.tag-pill-fg[root.tag.hue];
+        font-weight: root.tag.hit ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}

@@ -1,0 +1,114 @@
+import { Theme } from "theme.slint";
+import { DragArea } from "drag.slint";
+
+component NTx inherits Text {
+    letter-spacing: self.font-size * Theme.tracking;
+    font-family: Theme.font;
+    font-size: 12px;
+    vertical-alignment: center;
+}
+
+// A borderless text button (the mode bar's Back and switch links, the conflict bar's actions).
+component LinkBtn inherits Rectangle {
+    in property <string> label;
+    in property <color> fg: Theme.fg;
+    in property <bool> disabled;
+    callback clicked;
+    width: t.preferred-width + 16px;
+    border-radius: Theme.button-radius;
+    opacity: root.disabled ? 0.4 : 1.0;
+    background: ta.has-hover && !root.disabled ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    t := NTx { x: 8px; text: root.label; color: root.fg; }
+    ta := TouchArea { clicked => { if (!root.disabled) { root.clicked(); } } }
+}
+
+// Above the editor while a note is open: Back, the mode chip, the title, and the switch link.
+export component ModeBar inherits Rectangle {
+    // 0 edit, 1 append.
+    in property <int> mode;
+    // False while the note reads formatted: no chip until editing starts.
+    in property <bool> chip-shown: true;
+    in property <string> title;
+    in property <string> time;
+    in property <bool> editable: true;
+    callback back();
+    callback switch();
+    callback drag-start();
+    callback drag-end();
+    callback recenter();
+    height: Theme.mode-bar-h;
+
+    property <string> chip: root.mode == 0 ? "Editing" : (root.time != "" ? "Appending to " + root.time : "Appending");
+    property <string> switch-label: (root.mode == 0 ? "Switch to append" : "Switch to edit") + " ⌘E";
+
+    // The bar's labels and gaps move the panel; the buttons and the chip sit above and take their own clicks.
+    DragArea { drag-start => { root.drag-start(); } drag-end => { root.drag-end(); } recenter => { root.recenter(); } }
+
+    HorizontalLayout {
+        padding-left: 10px; padding-right: 10px; padding-top: 2px; padding-bottom: 6px; spacing: 8px;
+        LinkBtn { label: "← Back"; clicked => { root.back(); } }
+        if root.chip-shown: Rectangle {
+            width: chip-t.preferred-width + 16px;
+            Rectangle {
+                height: 20px; y: (parent.height - self.height) / 2;
+                border-radius: 10px;
+                background: root.mode == 0 ? Theme.chip-edit-bg : Theme.chip-append-bg;
+                accessible-role: text;
+                accessible-label: root.chip;
+                chip-t := NTx { x: 8px; text: root.chip; color: root.mode == 0 ? Theme.chip-edit-fg : Theme.chip-append-fg; }
+                TouchArea { } // the chip never starts a drag
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            NTx { width: parent.width; text: root.title; overflow: elide; color: Theme.dim; }
+        }
+        if !root.editable: Rectangle {
+            width: ro-t.preferred-width;
+            accessible-role: text;
+            accessible-label: "Can't edit: invalid front matter";
+            ro-t := NTx { text: "Can't edit: invalid front matter"; color: Theme.chip-append-fg; }
+        }
+        if root.mode == 0 || root.editable: LinkBtn { label: root.switch-label; fg: Theme.blue; clicked => { root.switch(); } }
+    }
+}
+
+// Shown in edit mode once the file changed under edits that don't merge with it (Task 6 wires Overwrite and Keep
+// both). Resolve… holds the editor's text as a copy beside the note and opens Browse's Conflicts page at it.
+export component ConflictBar inherits Rectangle {
+    callback overwrite();
+    callback keep-both();
+    callback resolve();
+    height: Theme.conflict-bar-h;
+    background: Theme.conflict-bg;
+    accessible-role: text;
+    accessible-label: "Note changed since you opened it";
+
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 10px; spacing: 8px;
+        NTx { horizontal-stretch: 1; text: "Note changed since you opened it"; color: Theme.chip-append-fg; }
+        LinkBtn { label: "Overwrite"; clicked => { root.overwrite(); } }
+        LinkBtn { label: "Keep both"; clicked => { root.keep-both(); } }
+        LinkBtn { label: "Resolve…"; clicked => { root.resolve(); } }
+    }
+}
+
+// Shown in the note view while a copy of the note waits for the user's choice (the sync engine holds it). It sits where
+// the conflict bar sits, at its height, and Resolve… opens Browse's Conflicts page at the note.
+export component TwoDevicesBar inherits Rectangle {
+    callback resolve();
+    height: Theme.conflict-bar-h;
+    background: Theme.conflict-bg;
+    accessible-role: text;
+    accessible-label: "Changed on two devices";
+
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 10px; spacing: 8px;
+        NTx { horizontal-stretch: 1; text: "Changed on two devices"; color: Theme.chip-append-fg; }
+        LinkBtn { label: "Resolve…"; clicked => { root.resolve(); } }
+    }
+}

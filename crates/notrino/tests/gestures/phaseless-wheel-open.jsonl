@@ -1,0 +1,12 @@
+{"meta":{"start":"closed","expect":"commit","note":"mouse wheel burst, lifted by the 110 ms idle rule","content_h":2000.0,"view_h":420.0}}
+{"t":0.0,"dy":0.25,"phase":"none","mom":"none","precise":false,"alt":false}
+{"t":10.0,"dy":0.25,"phase":"none","mom":"none","precise":false,"alt":false}
+{"t":20.0,"dy":0.25,"phase":"none","mom":"none","precise":false,"alt":false}
+{"t":30.0,"dy":0.25,"phase":"none","mom":"none","precise":false,"alt":false}
+{"t":40.0,"dy":0.25,"phase":"none","mom":"none","precise":false,"alt":false}
+{"t":50.0,"dy":0.25,"phase":"none","mom":"none","precise":false,"alt":false}
+{"t":60.0,"dy":0.25,"phase":"none","mom":"none","precise":false,"alt":false}
+{"t":70.0,"dy":0.25,"phase":"none","mom":"none","precise":false,"alt":false}
+{"t":80.0,"dy":0.25,"phase":"none","mom":"none","precise":false,"alt":false}
+{"t":90.0,"dy":0.25,"phase":"none","mom":"none","precise":false,"alt":false}
+{"t":100.0,"dy":0.25,"phase":"none","mom":"none","precise":false,"alt":false}

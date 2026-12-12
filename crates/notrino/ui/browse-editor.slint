@@ -1,0 +1,94 @@
+import { NoteColumn, PieceRow, PictureAction, ColumnKey } from "column.slint";
+import { ConflictBar } from "notebar.slint";
+import { TagPopup, TagItem } from "popup.slint";
+
+// The block being edited on a browse page (`BrowseCtl`'s editing): the conflict bar while a save found the note changed
+// outside, over the note's column (`NoteColumn`: its runs and pictures). The column grows with its text, or, at
+// `fixed-height` (an appended block, whose whole note shows), scrolls inside that height. `BrowsePage` keeps one, always,
+// outside its rows: a row rebuilt never takes the column with it. It is laid out 6 px wider than a block's text, so its
+// runs' text lines up with the block's and its pictures show as wide as the block's do. The `#` popup and the link
+// picker show at the caret, under its line, or over it when the page's view has no room below.
+export component BlockEditor inherits Rectangle {
+    in property <[PieceRow]> pieces;
+    in property <bool> read-only;
+    in property <bool> conflict;
+    // 0: as tall as the column's text.
+    in property <length> fixed-height;
+    // The page's view, top and bottom, in the editor's coordinates.
+    in property <length> view-top;
+    in property <length> view-bottom;
+    // The `#` popup or the link picker (`wide`): open, its rows, the row selected; a row clicked. It shows while the
+    // column has the keyboard.
+    in property <bool> pick-open;
+    in property <[TagItem]> pick-items;
+    in property <int> pick-sel;
+    in property <bool> pick-wide;
+    callback pick-accept(int);
+    out property <int> focused-run: column.focused-run;
+    out property <int> run-caret: column.run-caret;
+    out property <int> run-anchor: column.run-anchor;
+    out property <bool> has-keyboard: column.has-keyboard;
+    out property <bool> menu-open: column.menu-open;
+    out property <bool> dragging: column.dragging;
+    // The caret's top in the editor (it follows the column's own scrolling).
+    out property <length> caret-y: column.y + column.caret-y;
+
+    callback run-edited <=> column.run-edited;
+    callback run-focused <=> column.run-focused;
+    callback picture-clicked <=> column.picture-clicked;
+    callback picture-menu <=> column.picture-menu;
+    callback picture-action <=> column.picture-action;
+    callback run-caret-moved <=> column.run-caret-moved;
+    callback column-key <=> column.column-key;
+    callback column-typed <=> column.column-typed;
+    callback picture-drag <=> column.picture-drag;
+    callback picture-dropped <=> column.picture-dropped;
+    callback picture-resizing <=> column.picture-resizing;
+    callback picture-resized <=> column.picture-resized;
+    in property <length> files-y <=> column.files-y;
+    callback files-hover <=> column.files-hover;
+    callback overwrite();
+    callback keep-both();
+    callback resolve();
+
+    public function focus-run(i: int, at: int) { column.focus-run(i, at); }
+    public function focus-column() { column.focus-column(); }
+    public function caret-point(i: int, at: int) -> Point { column.caret-point(i, at) }
+    public function row-height(i: int) -> length { column.row-height(i) }
+    public function line-top(i: int, at: int) -> length { column.line-top(i, at) }
+    public function reset() { column.reset(); }
+    public function renumber(i: int, caret: int) { column.renumber(i, caret); }
+    public function keyboard-left() { column.keyboard-left(); }
+    public function show-picture-menu() { column.show-picture-menu(); }
+
+    height: lay.preferred-height;
+
+    lay := VerticalLayout {
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 4px;
+        if root.conflict: ConflictBar {
+            overwrite => { root.overwrite(); }
+            keep-both => { root.keep-both(); }
+            resolve => { root.resolve(); }
+        }
+        column := NoteColumn {
+            height: root.fixed-height > 0px ? root.fixed-height : self.content-h;
+            pieces: root.pieces;
+            read-only: root.read-only;
+        }
+    }
+
+    property <length> pick-below-y: root.caret-y + 18px + 4px;
+    property <length> pick-above-y: root.caret-y - 4px - pick.height;
+    property <bool> pick-up: root.pick-below-y + pick.height > root.view-bottom && root.pick-above-y >= root.view-top;
+    pick := TagPopup {
+        x: max(0px, min(column.x + column.caret-x, root.width - self.width));
+        y: root.pick-up ? root.pick-above-y : root.pick-below-y;
+        visible: root.pick-open && column.has-keyboard;
+        items: root.pick-items;
+        sel: root.pick-sel;
+        wide: root.pick-wide;
+        accept(i) => { root.pick-accept(i); }
+    }
+}

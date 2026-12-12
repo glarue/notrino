@@ -1,0 +1,84 @@
+// Design tokens. The 34 colors and the 3 tag color arrays are set from Rust (`theme::apply`, from the resolved
+// `[appearance]`); the literals are Graphite dark, the default. Geometry and type come from the WebKit panel
+// (`Panel.svelte`, `Footer.svelte`, `ShotChip.svelte`).
+export global Theme {
+    in property <color> card: #1a1b1b;
+    in property <color> fg: #eaebed;
+    in property <color> dim: #b6b7b9;
+    in property <color> placeholder: #828384;
+    in property <color> blue: #ced5dc;
+    in property <color> error: #f87171;
+    in property <color> hover: #ffffff1a;
+    in property <color> pressed: #ffffff26;
+    in property <color> accent: #adb9c559;
+    in property <color> selection: #adb9c580;
+    in property <color> hairline: #ffffff26;
+    in property <color> tip-bg: #252626;
+    in property <color> tip-border: #ffffff1f;
+
+    // History list (S2).
+    in property <color> row-hover: #ffffff0f;
+    in property <color> row-selected: #adb9c53d;
+    in property <color> head-bg: #161616;
+    in property <color> head-fg: #979899;
+    in property <color> time-fg: #979899;
+    in property <color> tags-fg: #828384;
+    in property <color> cap-fg: #828384;
+    in property <color> glow: #c6ced68c;
+    in property <color> pill-bg: #cdc7dc38;
+    in property <color> pill-fg: #dfdbe8;
+    in property <color> ink: #e8ebef;
+    // The pull indicator's vertex point: the mark's amber (#c26a12 on light themes).
+    in property <color> spark: #e9a23b;
+
+    // Search (S3a). The row fade ends in the row's composited background (the card shows through the tints).
+    in property <color> hit-bg: #fcbf4947;
+    in property <color> search-fade-sel: #3d4144;
+    in property <color> search-fade-hover: #282929;
+    out property <length> search-row-h: 26px;
+    out property <length> search-bar-h: 34px;
+    // The max list height (`Settings.max_list_h`), set from Rust.
+    in property <length> search-max-h: 420px;
+
+    // The most a note with pictures may grow the note view's editor area to (`Settings.max_list_h`), set from Rust.
+    in property <length> column-max: 420px;
+
+    // Note view (S3a).
+    out property <length> mode-bar-h: 30px;
+    out property <length> conflict-bar-h: 32px;
+    in property <color> chip-edit-bg: #3cbe6e40;
+    in property <color> chip-edit-fg: #8ad8a8;
+    in property <color> chip-append-bg: #cdc7dc38;
+    in property <color> chip-append-fg: #dfdbe8;
+    in property <color> conflict-bg: #fcbf492e;
+
+    // Tag colors (`theme::tags`): 8 each, indexed by a tag's hue (`tag_hue`). Text in rows, and a pill's text and fill.
+    in property <[color]> tag-text: [#ecae87, #c1c37e, #99ce9a, #75d1c5, #7acae9, #a1bdf9, #c6b1f0, #e6a7d0];
+    in property <[color]> tag-pill-fg: [#f3cab1, #d7d8ab, #bddfbd, #a5e1d9, #a9ddf1, #c2d4fb, #daccf5, #f2c9e4];
+    in property <[color]> tag-pill-bg: [#ecae8738, #c1c37e38, #99ce9a38, #75d1c538, #7acae938, #a1bdf938, #c6b1f038, #e6a7d038];
+
+    out property <length> card-radius: 12px;
+    // The panel has no shadow, so a hairline keeps the card visible on dark backgrounds (same value as the popups').
+    out property <length> card-border-w: 1px;
+    in property <color> card-border: #ffffff1f;
+    // The padding is also the grab ring that drags the window (S3b-1: 14 px, R7).
+    out property <length> card-padding: 14px;
+    // The card's top band holds the faint mark: its height (18 px wide at 62:72, about 21 px) + 4 px.
+    out property <length> card-top-padding: 26px;
+    out property <length> button-radius: 6px;
+    out property <length> font-size: 15px;
+
+    // `-apple-system` is not resolvable by Slint; `.SF NS` is the system UI font.
+    out property <string> font: ".SF NS";
+    // `.SF NS` renders ~1% narrower than WebKit's system font: this fudge restores the width.
+    out property <float> tracking: 0.042;
+
+    // Card geometry (px). The card grows with the editor between `editor-min` and `editor-max`, then scrolls.
+    out property <length> editor-min: 167px;
+    out property <length> editor-max: 320px;
+    out property <length> footer-h: 33px;
+    out property <length> chip-h: 70px;
+    // One attached picture's chip row in compose.
+    out property <length> picture-chip-h: 24px;
+    out property <length> format-bar-h: 30px;
+}

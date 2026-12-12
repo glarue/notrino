@@ -1,0 +1,103 @@
+import { Theme } from "theme.slint";
+
+// One row of a menu (the spelling menu and the ⋯ menu). A disabled row is dimmed and does nothing. A label too long
+// for the menu elides.
+export component MenuItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> disabled;
+    // Draws a ✓ at the right edge (a switch's item); the label keeps its place.
+    in property <bool> checked;
+    // Whether the row is a switch, for assistive tech (only a switch's item says it has a checked state).
+    in property <bool> checkable;
+    callback clicked;
+    height: 22px;
+    border-radius: 5px;
+    opacity: root.disabled ? 0.4 : 1.0;
+    background: ta.has-hover && !root.disabled ? Theme.selection : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: !root.disabled;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.checked;
+    accessible-action-default => { if !root.disabled { root.clicked(); } }
+    ta := TouchArea { clicked => { if !root.disabled { root.clicked(); } } }
+    Text {
+        x: 8px;
+        width: parent.width - 16px;
+        text: label;
+        color: Theme.fg;
+        font-family: Theme.font;
+        font-size: 13px;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if root.checked: Text {
+        x: parent.width - self.width - 8px;
+        width: 14px;
+        text: "✓";
+        color: Theme.fg;
+        font-family: Theme.font;
+        font-size: 13px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+}
+
+export component MenuSep inherits Rectangle {
+    height: 9px;
+    Rectangle { y: 4px; height: 1px; background: Theme.hairline; }
+}
+
+// An item of a context menu (`ContextMenu`): its label, off (dimmed, inert) unless `enabled`, and a separator above it.
+export struct MenuRow {
+    label: string,
+    enabled: bool,
+    sep-before: bool,
+}
+
+// A menu's items (a note's, a tag pill's, the page header's ⋯); `pick` gives an item's index. It fills what holds it:
+// `ContextMenuSize` measures it.
+export component ContextMenu inherits Rectangle {
+    in property <[MenuRow]> rows;
+    callback pick(int);
+
+    background: Theme.tip-bg;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.tip-border;
+    VerticalLayout {
+        padding: 5px;
+        spacing: 0px;
+        for row[i] in root.rows: VerticalLayout {
+            if row.sep-before: MenuSep { }
+            MenuItem { label: row.label; disabled: !row.enabled; clicked => { root.pick(i); } }
+        }
+    }
+}
+
+// The size `ContextMenu` takes for `rows`, measured outside its popup (the insides of a popup can't be read): its
+// widest label, 160 px at least and 360 px at most, and its items and separators. Never drawn, and placed, so it
+// constrains nothing around it.
+export component ContextMenuSize inherits Rectangle {
+    in property <[MenuRow]> rows;
+    out property <length> menu-w: min(360px, max(160px, lay.preferred-width + 2 * 5px + 16px));
+    out property <length> menu-h: lay.preferred-height + 2 * 5px;
+
+    x: 0px;
+    y: 0px;
+    width: 0px;
+    height: 0px;
+    visible: false;
+    lay := VerticalLayout {
+        for row in root.rows: VerticalLayout {
+            if row.sep-before: Rectangle { height: 9px; }
+            Text {
+                height: 22px;
+                text: row.label;
+                font-family: Theme.font;
+                font-size: 13px;
+                accessible-role: none;
+            }
+        }
+    }
+}

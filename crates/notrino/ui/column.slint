@@ -1,0 +1,805 @@
+import { Theme } from "theme.slint";
+import { Ed, EditorView, Seg, EditorBridge } from "editor.slint";
+import { MenuItem } from "menu.slint";
+
+// A choice from a picture's menu.
+export enum PictureAction { open-full-size, open-in-preview, edit-link, reset-size, remove }
+
+// A key at a column (`column-key`), with no ⌘ or Ctrl held: its text, ⌥ and ⇧, whether it is a held key's repeat,
+// whether the column itself has the keyboard (`picking`: a picture is selected) and, else, whether the caret of the run
+// that has it is on the run's first or last line, and its x in the run's text.
+export struct ColumnKey {
+    text: string,
+    alt: bool,
+    shift: bool,
+    repeat: bool,
+    picking: bool,
+    first-line: bool,
+    last-line: bool,
+    x: length,
+}
+
+// One piece of a note's column, as `ColumnCtl` fills it: a run of text, or a picture.
+export struct PieceRow {
+    // 0 a text run, 1 a picture.
+    kind: int,
+    // A run's text; a picture's line as written.
+    text: string,
+    // A picture's accessible label: its alt text, or else its file stem.
+    label: string,
+    // The picture, once its thumbnail arrived (`loaded`). Until then a placeholder of the same size shows.
+    image: image,
+    loaded: bool,
+    // The size the picture shows at (`column_ctl::shown_size`), and its own size in points.
+    w: length,
+    h: length,
+    natural-w: length,
+    natural-h: length,
+    // The picture's line stores a width (`|W`).
+    has-width: bool,
+    // The picture is selected (the keyboard moves onto it).
+    selected: bool,
+    // A run's squiggles (`editor::Spelling` fills them).
+    segs: [Seg],
+}
+
+// A picture in the column: its placeholder, then its thumbnail, with rounded corners. An accessible image, whose default
+// action opens it full size. Hovered, it shows a subtle outline and, in a note that can be edited, a grip at its top-left
+// that moves it and a handle at its bottom-right that resizes it (a picture too narrow for them moves by a held press).
+export component PictureBlock inherits Rectangle {
+    in property <string> label;
+    in property <image> source;
+    in property <bool> loaded;
+    in property <bool> selected;
+    in property <length> pic-w;
+    in property <length> pic-h;
+    // It can be moved and resized (the note can be edited).
+    in property <bool> editable;
+    // A click on the picture (a release with no drag since the press); `true` when ⌥ was held.
+    callback clicked(bool);
+    // A right click, at a point in this block.
+    callback menu(length, length);
+    // It is dragged to move it, the pointer at `y` in this block; then the drag ends: let go (`true`), or cut off.
+    callback move-drag(length);
+    callback move-end(bool);
+    // Its corner handle is dragged: the width it shows at for the width the pointer asks for; then let go at a width.
+    callback resize-to(length) -> length;
+    callback resize-done(length);
+
+    property <bool> alt;
+    // The press moved further than a click does: its release is no click.
+    property <bool> dragged;
+    // The press was held still long enough (`hold`) for a drag to move the picture, and a drag is moving it.
+    property <bool> held;
+    property <bool> moving;
+    // The corner handle is dragged: the width shown meanwhile, and where the drag began (the width, the pointer in the
+    // window).
+    property <bool> resizing;
+    property <length> live-w;
+    property <length> start-w;
+    property <length> start-x;
+    property <length> start-y;
+    property <bool> hovered: ta.has-hover || grip-ta.has-hover || corner-ta.has-hover || root.moving || root.resizing;
+    // Wide enough for the grip and the corner handle to leave room to click it. A flat picture keeps them: they may
+    // overhang it, into the block's padding.
+    property <bool> handles: root.editable && root.pic-w >= 60px;
+
+    height: frame.height + 8px;
+    accessible-role: image;
+    accessible-label: root.label;
+    // The keyboard can select it (↑ ↓ ← →, Backspace, Delete).
+    accessible-item-selectable: true;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.clicked(false); }
+
+    frame := Rectangle {
+        x: 6px; y: 4px;
+        width: root.resizing ? root.live-w : root.pic-w;
+        height: root.resizing && root.pic-w > 0px ? root.live-w * (root.pic-h / root.pic-w) : root.pic-h;
+        border-radius: Theme.button-radius;
+        clip: true;
+        // Moved, it stays dimmed in its place; the column's drop line shows where it goes.
+        opacity: root.moving ? 0.45 : 1;
+        background: root.loaded ? transparent : Theme.hover;
+        if root.loaded: Image {
+            width: parent.width; height: parent.height;
+            source: root.source;
+            image-fit: fill;
+            accessible-role: none;
+        }
+    }
+    // Hovered: a subtle outline.
+    if root.hovered && !root.selected: Rectangle {
+        x: frame.x - 1px; y: frame.y - 1px;
+        width: frame.width + 2px; height: frame.height + 2px;
+        border-radius: Theme.button-radius + 1px;
+        border-width: 1px;
+        border-color: Theme.hairline;
+    }
+    // The keyboard selected it: a focus ring around the picture.
+    if root.selected: Rectangle {
+        x: frame.x - 3px; y: frame.y - 3px;
+        width: frame.width + 6px; height: frame.height + 6px;
+        border-radius: Theme.button-radius + 3px;
+        border-width: 2px;
+        border-color: Theme.selection;
+    }
+    function end-move(drop: bool) {
+        if (root.moving) {
+            root.moving = false;
+            root.move-end(drop);
+        }
+    }
+    ta := TouchArea {
+        x: frame.x; y: frame.y; width: frame.width; height: frame.height;
+        mouse-cursor: root.moving ? MouseCursor.grabbing : root.held ? MouseCursor.grab : MouseCursor.default;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.alt = e.modifiers.alt;
+                root.dragged = false;
+                root.held = false;
+            } else if ((e.kind == PointerEventKind.up && e.button == PointerEventButton.left) || e.kind == PointerEventKind.cancel) {
+                root.held = false;
+                root.end-move(e.kind == PointerEventKind.up);
+            }
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                root.menu(self.x + self.mouse-x, self.y + self.mouse-y);
+            }
+        }
+        // (`moved` comes for a right-button drag too: only the left button's press counts.)
+        moved => {
+            if (self.pressed && !root.dragged && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px)) {
+                root.dragged = true;
+                // Held still first, the drag moves the picture; a quicker one does nothing.
+                root.moving = root.held;
+            }
+            if (root.moving) {
+                root.move-drag(self.y + self.mouse-y);
+            }
+        }
+        clicked => {
+            if (!root.dragged) { root.clicked(root.alt); }
+        }
+    }
+    hold := Timer {
+        interval: 300ms;
+        running: ta.pressed && !root.dragged && !root.held && root.editable;
+        triggered => { root.held = true; }
+    }
+    // The grip: a drag on it moves the picture at once.
+    grip-ta := TouchArea {
+        x: frame.x + 4px; y: max(0px, frame.y + min(4px, frame.height - 18px));
+        width: 18px; height: 18px;
+        visible: (root.handles && root.hovered) || root.moving;
+        mouse-cursor: root.moving ? MouseCursor.grabbing : MouseCursor.grab;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.dragged = false;
+            } else if ((e.kind == PointerEventKind.up && e.button == PointerEventButton.left) || e.kind == PointerEventKind.cancel) {
+                root.end-move(e.kind == PointerEventKind.up);
+            }
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                root.menu(self.x + self.mouse-x, self.y + self.mouse-y);
+            }
+        }
+        moved => {
+            if (self.pressed && !root.moving && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px)) {
+                root.dragged = true;
+                root.moving = true;
+            }
+            if (root.moving) {
+                root.move-drag(self.y + self.mouse-y);
+            }
+        }
+        Rectangle {
+            border-radius: 4px;
+            background: Theme.tip-bg;
+            border-width: 1px;
+            border-color: Theme.tip-border;
+            opacity: 0.9;
+        }
+        // Six dots, two columns of three.
+        for k in 6: Rectangle {
+            x: 6px + mod(k, 2) * 4px;
+            y: 5px + floor(k / 2) * 4px;
+            width: 2px; height: 2px;
+            border-radius: 1px;
+            background: Theme.dim;
+        }
+    }
+    // The corner handle: a drag on it resizes the picture, its aspect kept, the width shown as it goes.
+    corner-ta := TouchArea {
+        x: frame.x + frame.width - 14px; y: max(0px, frame.y + frame.height - 14px);
+        width: 14px; height: 14px;
+        visible: (root.handles && root.hovered) || root.resizing;
+        mouse-cursor: MouseCursor.nwse-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.start-w = frame.width;
+                root.start-x = self.absolute-position.x + self.mouse-x;
+                root.start-y = self.absolute-position.y + self.mouse-y;
+                root.live-w = frame.width;
+            } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left && root.resizing) {
+                root.resizing = false;
+                root.resize-done(root.live-w);
+            } else if (e.kind == PointerEventKind.cancel) {
+                root.resizing = false;
+            }
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                root.menu(self.x + self.mouse-x, self.y + self.mouse-y);
+            }
+        }
+        moved => {
+            // The pointer in the window: the handle itself moves as the picture resizes.
+            let dx = self.absolute-position.x + self.mouse-x - root.start-x;
+            let dy = self.absolute-position.y + self.mouse-y - root.start-y;
+            if (self.pressed && !root.resizing && (abs(dx) > 4px || abs(dy) > 4px)) {
+                root.resizing = true;
+            }
+            if (root.resizing) {
+                // Along whichever way it went further, in width.
+                let aspect = root.pic-h > 0px ? root.pic-w / root.pic-h : 1;
+                root.live-w = root.resize-to(root.start-w + (abs(dx) >= abs(dy * aspect) ? dx : dy * aspect));
+            }
+        }
+        Rectangle {
+            x: 3px; y: 3px;
+            width: 9px; height: 9px;
+            border-radius: 2px;
+            background: Theme.tip-bg;
+            border-width: 1px;
+            border-color: Theme.tip-border;
+            opacity: 0.9;
+        }
+    }
+    // While it resizes: the width it shows at (at the widest, it stores none).
+    if root.resizing: Rectangle {
+        x: frame.x + max(4px, frame.width - self.width - 22px);
+        y: frame.y + max(4px, frame.height - self.height - 6px);
+        width: size-label.preferred-width + 10px;
+        height: 18px;
+        border-radius: 4px;
+        background: Theme.tip-bg;
+        size-label := Text {
+            text: round(root.live-w / 1px) + " px";
+            color: Theme.fg;
+            font-family: Theme.font;
+            font-size: 11px;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+// A note as a column: an editor per run of text, a block per picture, scrolled as one. `ColumnCtl` owns the pieces;
+// a run's text goes back to its row as it is typed (the row is never replaced while it is being typed in).
+export component NoteColumn inherits Rectangle {
+    in property <[PieceRow]> pieces;
+    in property <bool> read-only;
+    // The column's natural height (the card sizes the note view by it), and the widest a picture may show.
+    out property <length> content-h: lay.preferred-height;
+    out property <length> column-w: max(0px, root.width - 6px);
+    // The run that has, or last had, the keyboard (-1: none yet), and its caret (a byte offset in its text), the other
+    // end of its selection (`run-anchor`, the caret's offset when nothing is selected), its caret's top-left in the
+    // column (it follows scrolling: what the `#` popup anchors to), and a pending IME composition in it.
+    out property <int> focused-run: -1;
+    out property <int> run-caret;
+    out property <int> run-anchor;
+    out property <length> caret-x: root.caret-cx;
+    out property <length> caret-y: root.caret-cy + flick.content-y;
+    out property <string> preedit;
+    // The keyboard is in the column: a run took it, and nothing else in the window took it since (`keyboard-left`).
+    // The window going inactive doesn't count: the run gets the keyboard back when it is active again.
+    out property <bool> has-keyboard;
+    // A picture is being dragged to move it (Esc cuts the drag off).
+    out property <bool> dragging: root.drag-i >= 0;
+    // Files dragged over the window: the pointer's y in the window (logical px), or -1px while none hover. The drop
+    // line shows where they would land (`files-hover`).
+    in property <length> files-y: -1px;
+
+    callback run-edited(int, string);
+    callback run-focused(int);
+    // A click on picture `i`; `true` when ⌥ was held.
+    callback picture-clicked(int, bool);
+    // A right click on picture `i`, at a point in the column: Rust makes room for its menu, then calls
+    // `show-picture-menu`.
+    callback picture-menu(int, length, length);
+    // A choice from the picture menu (Rust knows which picture it is for: the one `picture-menu` reported).
+    callback picture-action(PictureAction);
+    // Run `i` has the keyboard, its caret at byte `caret` of `text`, the run's text now (while an edit is reported, it
+    // is ahead of the run's row).
+    callback run-caret-moved(int, int, string);
+    // A key, before the run that has the keyboard sees it, or with the column's own keyboard while a picture is selected
+    // (Rust moves across runs and pictures, and acts on the picture selected): true when Rust took it.
+    callback column-key(ColumnKey) -> bool;
+    // What was typed, composed or pasted while a picture is selected (the column's catcher took it in).
+    callback column-typed(string);
+    // Picture `i` is dragged to move it, the pointer at a point in the column's rows (from the first row's top): where
+    // the drop line shows (in the same coordinates), or below 0 for none. Then the drag ends: let go (`true`), or cut off.
+    callback picture-drag(int, length) -> length;
+    callback picture-dropped(bool);
+    // Picture `i`'s corner handle is dragged: the width it shows at for the width the pointer asks for; then let go at
+    // a width.
+    callback picture-resizing(int, length) -> length;
+    callback picture-resized(int, length);
+    // Files hover over the window, the pointer at a point in the column's rows (from the first row's top): where the drop
+    // line shows (in the same coordinates), or below 0 for none.
+    callback files-hover(length) -> length;
+    // The picture menu or a run's spelling menu is open; the height the picture menu needs (fixed rows, so it can be kept
+    // inside the window).
+    out property <bool> menu-open: picture-pop.is-open || root.run-menu >= 0;
+    out property <length> picture-menu-h: 10px + (root.menu-has-width ? 5 : 4) * 22px;
+
+    // Puts the keyboard in run `i` with the caret at byte `at` (`at` < 0 keeps the run's caret). A run that doesn't
+    // exist yet takes it once it does.
+    public function focus-run(i: int, at: int) {
+        root.select-run(i, at, at);
+    }
+    // As `focus-run`, with the text from byte `anchor` to the caret selected.
+    public function select-run(i: int, anchor: int, at: int) {
+        root.want-i = i;
+        root.want-anchor = anchor;
+        root.want-at = at;
+        root.want-n += 1;
+    }
+    // Places the twin's caret at byte `at` of run `i`'s text; the position arrives through `EditorBridge.twin-pos`.
+    // `other` is any other valid offset: the twin visits it first, so probing where it already sits still reports.
+    public function probe-run(i: int, at: int, other: int) {
+        twin.text = root.pieces[i].text;
+        twin.set-selection-offsets(other, other);
+        twin.set-selection-offsets(at, at);
+    }
+    // Opens run `i`'s spelling menu at its right click (Rust filled the menu and made room for it).
+    public function show-run-menu(i: int) {
+        root.menu-run-i = i;
+        root.menu-run-n += 1;
+    }
+    // The run that last had the keyboard takes it back, its caret where it was; else the last row.
+    public function focus-current() {
+        if (root.focused-run >= 0) {
+            root.focus-run(root.focused-run, root.run-caret);
+        } else {
+            root.focus-run(root.pieces.length - 1, -1);
+        }
+    }
+    // The column itself takes the keyboard: a picture is selected (its row says which). Its keys go to `column-key`, and
+    // what it takes in (typed, composed or pasted) to `column-typed`.
+    public function focus-column() {
+        catcher.text = "";
+        root.preedit = "";
+        root.catching = true;
+        catcher.focus();
+    }
+    // Where the caret shows at byte `at` of run `i`'s text, in the text: the twin measures it, as for `probe-run`, but
+    // reports here.
+    public function caret-point(i: int, at: int) -> Point {
+        root.measuring = true;
+        twin.text = root.pieces[i].text;
+        twin.set-selection-offsets(at, at);
+        root.measuring = false;
+        root.measured
+    }
+    // Row `i`'s height, as the column lays it out: a run's text measured by the twin, with the 4 px `EditorView` puts
+    // above and below it; a picture's block (`PictureBlock`: 4 px above and below the picture).
+    public function row-height(i: int) -> length {
+        if (root.pieces[i].kind == 1) {
+            return root.pieces[i].h + 8px;
+        }
+        root.measuring = true;
+        twin.text = root.pieces[i].text;
+        root.measuring = false;
+        twin.preferred-height + 8px
+    }
+    // Where the line holding byte `at` of run `i`'s text starts, from the top of the run's row.
+    public function line-top(i: int, at: int) -> length {
+        4px + root.caret-point(i, at).y
+    }
+    // Something else in the window took the keyboard.
+    public function keyboard-left() {
+        root.has-keyboard = false;
+        root.catching = false;
+    }
+    // The rows moved: the run that last had the keyboard is row `i` now, its caret at `caret`. Nothing is focused.
+    public function renumber(i: int, caret: int) {
+        root.focused-run = i;
+        root.run-caret = caret;
+    }
+    // Opens the menu of the picture right-clicked last at the click, kept inside the window (grown for it by now). A run's
+    // spelling menu open, or still on its way, closes.
+    public function show-picture-menu() {
+        root.close-run-menu();
+        root.pop-x = max(4px, min(root.absolute-position.x + root.menu-x, EditorBridge.window-w - root.menu-w - 4px)) - root.absolute-position.x;
+        root.pop-y = max(4px, min(root.absolute-position.y + root.menu-y, EditorBridge.window-h - root.picture-menu-h - 4px)) - root.absolute-position.y;
+        picture-pop.show();
+    }
+    // Closes the picture menu and a run's spelling menu (or one about to show).
+    public function close-menu() {
+        picture-pop.close();
+        root.close-run-menu();
+    }
+    // Back at the top, with no run focused yet (a new note).
+    public function reset() {
+        flick.content-y = 0px;
+        root.focused-run = -1;
+        root.has-keyboard = false;
+        root.catching = false;
+        // No drag goes on in a column built again (its auto-scroll stops with it).
+        root.drag-i = -1;
+        root.drop-y = -1px;
+        root.drag-off = false;
+        root.files-drop-y = -1px;
+        root.close-run-menu();
+    }
+
+    // The pending `focus-run` / `select-run`: the run, its selection, and a counter each run watches.
+    property <int> want-i: -1;
+    property <int> want-anchor: -1;
+    property <int> want-at: -1;
+    property <int> want-n;
+    // The focused run's caret in the column (`caret-x`), and in the runs' layout (`caret-y` adds the scroll), and whether
+    // it is on the run's first or last line.
+    property <length> caret-cx;
+    property <length> caret-cy;
+    property <bool> caret-first;
+    property <bool> caret-last;
+    // The focused run's caret x in its text.
+    property <length> caret-tx;
+    // The column itself has the keyboard (its catcher): a picture is selected (and shows its ring).
+    out property <bool> picking: catcher.has-focus;
+    // The twin measures for `caret-point` (not for the bridge), and what it measured.
+    property <bool> measuring;
+    property <Point> measured;
+    // Where the catcher sits: under the picture selected.
+    property <length> catcher-y;
+    // The catcher may take the keyboard: from `focus-column` until a run or something outside the column takes it (the
+    // window going inactive and back doesn't count). Otherwise it is disabled, so Tab and Shift+Tab pass it by (a
+    // TextInput has no `focus-on-tab-navigation`).
+    property <bool> catching;
+    // A picture dragged to move it (-1: none), the pointer in the column's view, where the drop line shows in the rows
+    // (below 0: none), and a drag cut off by Esc (its release drops nothing).
+    property <int> drag-i: -1;
+    property <length> drag-view-y;
+    property <length> drop-y: -1px;
+    property <bool> drag-off;
+    function update-drop() {
+        root.drop-y = root.picture-drag(root.drag-i, root.drag-view-y - flick.content-y);
+    }
+    function end-drag(drop: bool) {
+        let go = drop && !root.drag-off;
+        root.drag-i = -1;
+        root.drop-y = -1px;
+        root.drag-off = false;
+        root.picture-dropped(go);
+    }
+    // Where the drop line shows for files hovering, in the rows (below 0: none); a picture's drag keeps its own
+    // (`drop-y`). The pointer in the window is in the rows as `picture-drag` takes it.
+    property <length> files-drop-y: -1px;
+    changed files-y => {
+        root.files-drop-y = root.files-y < 0px ? -1px : root.files-hover(root.files-y - root.absolute-position.y - flick.content-y);
+    }
+    // Dragged near the view's top or bottom, the column scrolls that way (by at most what is left to scroll).
+    property <length> drag-scroll: root.drag-i < 0 ? 0px
+        : root.drag-view-y < 24px ? min(8px, -flick.content-y)
+        : root.drag-view-y > root.height - 24px ? -min(8px, max(0px, flick.content-height - flick.height + flick.content-y))
+        : 0px;
+    Timer {
+        interval: 16ms;
+        running: root.drag-scroll != 0px;
+        triggered => {
+            flick.content-y += root.drag-scroll;
+            root.update-drop();
+        }
+    }
+    // A run's spelling menu is on its way or open: the right-clicked run took the keyboard, but the line whose link is
+    // edited isn't left (`run-caret-moved`) until the menu closes, so no row moves under the menu.
+    property <bool> hold-caret;
+
+    // A run's spelling menu: the pending `show-run-menu` (the run and a counter each run watches), a counter each run
+    // watches to close its menu, and the run whose menu is open (-1: none). Each run has a menu of its own, as the
+    // single editor has.
+    property <int> menu-run-i: -1;
+    property <int> menu-run-n;
+    property <int> close-run-n;
+    property <int> run-menu: -1;
+    function close-run-menu() {
+        root.menu-run-i = -1;
+        root.hold-caret = false;
+        if (root.run-menu >= 0) {
+            root.run-menu = -1;
+            root.close-run-n += 1;
+        }
+    }
+    // Rows that came or went may have taken an open menu's run with them: no menu stays open for one.
+    property <int> row-count: root.pieces.length;
+    changed row-count => { root.close-run-menu(); root.drop-drag(); }
+    // Rows that came or went, or the dragged picture's row that is no picture now (its thumbnail couldn't be read), may
+    // have taken the dragged block with them, and with it the release that ends the drag: the drag ends here, dropping
+    // nothing (`ColumnCtl` forgets it too). A block still dragged picks it up again on its next move.
+    property <bool> drag-on-picture: root.drag-i >= 0 && root.drag-i < root.pieces.length && root.pieces[root.drag-i].kind == 1;
+    changed drag-on-picture => { if !self.drag-on-picture { root.drop-drag(); } }
+    function drop-drag() {
+        if (root.drag-i >= 0) {
+            root.end-drag(false);
+        }
+    }
+
+    // Run `i` has the keyboard, the selection from `anchor` to its caret at `caret` in `text`.
+    function took(i: int, anchor: int, caret: int, text: string) {
+        root.has-keyboard = true;
+        root.catching = false;
+        root.run-anchor = anchor;
+        root.run-caret = caret;
+        if (root.focused-run != i) {
+            root.focused-run = i;
+            root.run-focused(i);
+        }
+        if (!root.hold-caret) {
+            root.run-caret-moved(i, caret, text);
+        }
+    }
+
+    // The row of the picture the menu is for, as it was at the right click (Reset Size shows by it), the right click in
+    // the column, and where the menu shows.
+    property <int> menu-i: -1;
+    property <length> menu-x;
+    property <length> menu-y;
+    property <length> menu-w: 190px;
+    property <length> pop-x;
+    property <length> pop-y;
+    property <bool> menu-has-width: root.menu-i >= 0 && root.menu-i < root.pieces.length && root.pieces[root.menu-i].has-width;
+    // The picture menu tells the bridge it opened or closed (a run's spelling menu tells it itself, as `EditorView` does).
+    property <bool> picture-open: picture-pop.is-open;
+    changed picture-open => { EditorBridge.menu-open-changed(self.picture-open); }
+    function pick(a: PictureAction) {
+        picture-pop.close();
+        root.picture-action(a);
+    }
+    // Keeps a caret line whose top is at `top` (in the column's content) in view.
+    function follow(top: length) {
+        root.follow-span(top, 21px);
+    }
+    // Keeps `h` from `top` (in the column's content) in view; its top, when it is taller than the view.
+    function follow-span(top: length, h: length) {
+        if (top + flick.content-y < 0px) {
+            flick.content-y = -top;
+        } else if (top + h + flick.content-y > flick.height) {
+            flick.content-y = min(0px, max(-top, flick.height - top - h));
+        }
+    }
+
+    clip: true;
+
+    // Hidden twin: the runs' `Ed` at their text's width (a run's text sits 6 px in); it only measures caret positions in
+    // a run (`probe-run`), under the column and never drawn.
+    twin := Ed {
+        x: 6px;
+        width: max(0px, root.width - 6px);
+        height: self.preferred-height;
+        opacity: 0;
+        enabled: false;
+        accessible-role: none;
+        cursor-position-changed(p) => {
+            if (root.measuring) { root.measured = p; } else { EditorBridge.twin-pos(p); }
+        }
+    }
+
+    // The column's key scope: it sees each key before the run that has the keyboard, or the catcher while a picture is
+    // selected. A click never focuses it.
+    scope := FocusScope {
+        x: 0px; y: 0px;
+        width: root.width; height: root.height;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(e) => {
+            // Esc while a picture is dragged cuts the drag off: its release drops nothing.
+            if root.drag-i >= 0 && e.text == Key.Escape {
+                root.drag-off = true;
+                root.drag-i = -1;
+                root.drop-y = -1px;
+                return accept;
+            }
+            // ⌘V: the pictures on the pasteboard are attached (`EditorBridge.paste-pictures`); anything else is the run's
+            // or the catcher's paste, as ever.
+            if e.modifiers.control && !e.modifiers.shift && !e.modifiers.alt && (e.text == "v" || e.text == "V")
+                    && (root.picking ? catcher.preedit-text : root.preedit) == "" && EditorBridge.paste-pictures() {
+                return accept;
+            }
+            // ⌘ and Ctrl are the card's and the panel's (and the catcher's paste); a pending IME composition has its keys.
+            if e.modifiers.control || e.modifiers.meta || (root.picking ? catcher.preedit-text : root.preedit) != "" { return reject; }
+            if root.column-key({
+                text: e.text, alt: e.modifiers.alt, shift: e.modifiers.shift, repeat: e.repeat, picking: root.picking,
+                first-line: root.caret-first, last-line: root.caret-last, x: root.caret-tx,
+            }) {
+                return accept;
+            }
+            reject
+        }
+
+        // While a picture is selected the keyboard sits here, unseen and outside the layout, so that an input method, a
+        // dead key and a paste work as in a run: what it takes in goes on a new line after the picture (`column-typed`).
+        catcher := TextInput {
+            // Under the picture selected: an input method's window shows by it.
+            x: 6px; y: max(0px, min(root.height - 1px, root.catcher-y));
+            width: 1px; height: 1px;
+            opacity: 0;
+            single-line: false;
+            read-only: root.read-only;
+            enabled: root.catching;
+            accessible-role: none;
+            changed preedit-text => { if self.has-focus { root.preedit = self.preedit-text; } }
+            edited => {
+                if self.text != "" {
+                    root.column-typed(self.text);
+                }
+                self.text = "";
+            }
+        }
+
+        flick := Flickable {
+            interactive: false;
+            content-height: max(self.height, lay.preferred-height);
+
+            lay := VerticalLayout {
+                // At the top, as the single editor's text, when the column is shorter than its view.
+                y: 0px;
+                width: flick.width;
+                height: self.preferred-height;
+                alignment: start;
+                spacing: 0px;
+                for p[i] in root.pieces: VerticalLayout {
+                    if p.kind == 0: run := EditorView {
+                        height: self.content-h;
+                        text <=> p.text;
+                        segs: p.segs;
+                        read-only: root.read-only;
+                        bridged: false;
+                        // The run right-clicked takes the keyboard (its caret where it was) before its menu opens: the menu
+                        // gives it back to that run when it closes, as to the single editor. Until then the rows hold still
+                        // (`hold-caret`): this run's `i` is the menu's.
+                        right-click(x, y) => {
+                            root.hold-caret = true;
+                            self.focus-editor();
+                            self.report();
+                            if (EditorBridge.run-right-click(i, x, y)) {
+                                return true;
+                            }
+                            root.hold-caret = false;
+                            self.report();
+                            return false;
+                        }
+                        property <int> want: root.want-n;
+                        // Where its caret is in the runs' layout: rows above it that grow or shrink move it.
+                        property <length> caret-top: self.absolute-position.y - lay.absolute-position.y + self.caret-view-y;
+                        changed caret-top => {
+                            if (root.focused-run == i) {
+                                root.caret-cy = self.caret-top;
+                                root.caret-first = self.caret-first-line;
+                                root.caret-last = self.caret-last-line;
+                            }
+                        }
+                        // This run has the keyboard: the column takes its selection and where its caret shows.
+                        function report() {
+                            root.caret-cx = self.absolute-position.x - root.absolute-position.x + self.caret-view-x;
+                            root.caret-cy = self.caret-top;
+                            root.caret-first = self.caret-first-line;
+                            root.caret-last = self.caret-last-line;
+                            root.caret-tx = self.caret-lx;
+                            root.preedit = self.preedit;
+                            root.took(i, self.sel-start, self.sel-end, self.text);
+                        }
+                        // A pending focus for this run lands once the run shows its row: a run that shows another row's text
+                        // (a new column's rows not in it yet) would clamp the caret into the wrong text.
+                        function grab() {
+                            if (root.want-i == i && self.text == root.pieces[i].text) {
+                                root.want-i = -1;
+                                self.focus-editor();
+                                if (root.want-at >= 0) {
+                                    self.set-selection(root.want-anchor, root.want-at);
+                                }
+                                self.report();
+                            }
+                        }
+                        init => { self.grab(); }
+                        changed want => { self.grab(); }
+                        changed text => { self.grab(); }
+                        changed has-focus => {
+                            if (self.has-focus) { self.report(); }
+                        }
+                        caret-moved => {
+                            if (self.has-focus) {
+                                self.report();
+                                root.follow(self.absolute-position.y - lay.absolute-position.y + self.caret-view-y);
+                            }
+                        }
+                        changed preedit => {
+                            if (self.has-focus) { root.preedit = self.preedit; }
+                        }
+                        edited => { root.run-edited(i, self.text); }
+                        property <int> menu-want: root.menu-run-n;
+                        changed menu-want => {
+                            if (root.menu-run-i == i) {
+                                root.menu-run-i = -1;
+                                self.show-menu();
+                                root.run-menu = i;
+                            }
+                        }
+                        property <int> close-want: root.close-run-n;
+                        changed close-want => { self.close-menu(); }
+                        changed menu-open => {
+                            if (!self.menu-open) {
+                                if (root.run-menu == i) { root.run-menu = -1; }
+                                // The menu closed: the caret's place counts again (it may leave the line whose link is edited).
+                                if (root.hold-caret) {
+                                    root.hold-caret = false;
+                                    if (self.has-focus) { self.report(); }
+                                }
+                            }
+                        }
+                    }
+                    if p.kind == 1: PictureBlock {
+                        label: p.label;
+                        source: p.image;
+                        loaded: p.loaded;
+                        selected: p.selected && root.picking;
+                        // Selected, it scrolls into view.
+                        changed selected => {
+                            if (self.selected) {
+                                root.follow-span(self.absolute-position.y - lay.absolute-position.y, self.height);
+                                root.catcher-y = self.absolute-position.y - root.absolute-position.y + self.height;
+                            }
+                        }
+                        pic-w: p.w;
+                        pic-h: p.h;
+                        editable: !root.read-only;
+                        clicked(alt) => { root.picture-clicked(i, alt); }
+                        move-drag(y) => {
+                            if (!root.drag-off) {
+                                root.drag-i = i;
+                                root.drag-view-y = self.absolute-position.y - root.absolute-position.y + y;
+                                root.update-drop();
+                            }
+                        }
+                        move-end(drop) => { root.end-drag(drop); }
+                        resize-to(w) => { root.picture-resizing(i, w) }
+                        resize-done(w) => { root.picture-resized(i, w); }
+                        menu(x, y) => {
+                            root.menu-i = i;
+                            root.menu-x = self.absolute-position.x - root.absolute-position.x + x;
+                            root.menu-y = self.absolute-position.y - root.absolute-position.y + y;
+                            root.picture-menu(i, root.menu-x, root.menu-y);
+                        }
+                    }
+                }
+            }
+            // Where a picture dragged to move it goes, or files hovering land: a line between two lines, in any run, or by
+            // a picture.
+            if root.drop-y >= 0px || root.files-drop-y >= 0px: drop-line := Rectangle {
+                x: 4px; y: (root.drop-y >= 0px ? root.drop-y : root.files-drop-y) - 1px;
+                width: max(0px, root.width - 8px); height: 2px;
+                border-radius: 1px;
+                background: Theme.selection;
+            }
+        }
+    }
+
+    // The picture menu. A note that can't be edited offers only Open Full Size and Open in Preview.
+    picture-pop := PopupWindow {
+        x: root.pop-x; y: root.pop-y;
+        width: root.menu-w;
+        height: root.picture-menu-h;
+        Rectangle {
+            background: Theme.tip-bg; border-radius: 8px; border-width: 1px; border-color: Theme.tip-border;
+            VerticalLayout {
+                padding: 5px; spacing: 0px;
+                MenuItem { label: "Open Full Size"; clicked => { root.pick(PictureAction.open-full-size); } }
+                MenuItem { label: "Open in Preview"; clicked => { root.pick(PictureAction.open-in-preview); } }
+                MenuItem { label: "Edit Link"; disabled: root.read-only; clicked => { root.pick(PictureAction.edit-link); } }
+                if root.menu-has-width: MenuItem {
+                    label: "Reset Size"; disabled: root.read-only;
+                    clicked => { root.pick(PictureAction.reset-size); }
+                }
+                MenuItem { label: "Remove from Note"; disabled: root.read-only; clicked => { root.pick(PictureAction.remove); } }
+            }
+        }
+    }
+}

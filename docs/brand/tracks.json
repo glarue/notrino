@@ -1,0 +1,65 @@
+{
+ "photo": {
+  "file": "FirstNeutrinoEventAnnotated.jpg",
+  "size": [
+   675,
+   506
+  ],
+  "source": "https://commons.wikimedia.org/wiki/File:FirstNeutrinoEventAnnotated.jpg",
+  "license": "public domain (Argonne National Laboratory)"
+ },
+ "units": "photo pixels; y down; pixel i spans [i, i+1)",
+ "muon": {
+  "fit": "y = a + b*x + c*x^2",
+  "coef": [
+   -12.776368654292114,
+   0.6760243900834667,
+   -0.0002448703811722189
+  ],
+  "rms_px": 0.15
+ },
+ "pion": {
+  "fit": "y = a + b*x + c*x^2",
+  "coef": [
+   696.3752939790355,
+   -1.2351472611986969,
+   0.0009118239238122129
+  ],
+  "rms_px": 0.32
+ },
+ "proton": {
+  "fit": "x = a + b*u + c*u^2 + d*u^3, u = y - 230",
+  "coef": [
+   526.2123696790221,
+   0.7325744060497567,
+   -0.003177158439981334,
+   1.722650909408321e-05
+  ],
+  "rms_px": 0.17,
+  "end_y": 181.5
+ },
+ "vertex": [
+  562.5,
+  290.1
+ ],
+ "vertex_residual_px": 0.05,
+ "to_mark": {
+  "rotate_deg_clockwise": 36.8,
+  "scale": 0.4571,
+  "vertex_in_mark": [
+   72,
+   80
+  ],
+  "tile": 100
+ },
+ "mark_paths": {
+  "tracks": "M36.74 18.00Q53.70 49.90 72.02 79.97C74.80 61.42 77.49 42.77 72.00 18.00",
+  "pion": "M72.00 80.00Q49.75 69.64 24.74 62.96",
+  "added_stem": "M36.74 18.00L36.74 66.43"
+ },
+ "photo_space_paths": {
+  "muon": "M419.48 227.71Q490.99 261.37 562.50 290.01",
+  "proton": "M562.50 290.10C543.05 253.90 523.32 217.70 481.24 181.50",
+  "pion": "M562.50 290.11Q509.94 301.11 457.38 322.19"
+ }
+}

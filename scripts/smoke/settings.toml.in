@@ -1,0 +1,9 @@
+root = "@NOTES@"
+hotkey = ""
+hotkey_screenshot = ""
+precapture = false
+screenshot_default = false
+ocr_enabled = false
+menu_bar_icon = true
+window_behavior = "normal"
+panel_position = "center"

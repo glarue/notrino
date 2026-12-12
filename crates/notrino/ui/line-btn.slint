@@ -1,0 +1,25 @@
+import { Theme } from "theme.slint";
+
+// A status line's button (browse's Undo and Show, the panel footer's Undo): its word on a faint pill, as a page's
+// buttons are drawn, smaller.
+export component LineBtn inherits Rectangle {
+    in property <string> label;
+    callback clicked;
+
+    width: t.preferred-width + 16px;
+    border-radius: Theme.button-radius - 2px;
+    background: ta.pressed ? Theme.pressed : ta.has-hover ? Theme.hover : Theme.row-hover;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    t := Text {
+        text: root.label;
+        color: Theme.fg;
+        font-size: 12px;
+        font-weight: 600;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        accessible-role: none;
+    }
+}

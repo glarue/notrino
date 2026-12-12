@@ -1,0 +1,117 @@
+# Notrino motion params: every feel value. Edit and save; ranges are sane limits, not enforced.
+# settings.toml wins where it sets results_placement, haptic or scrub_speed; the list height is its max_list_h.
+
+scrub_multiplier     = 8.0       # scroll speed multiplier while Option is held; 1–30
+scrub_fade_delay_ms  = 400.0     # the scrub date callout stays this long after Option-scrolling stops, ms; 0–2000
+scrub_fade_ms        = 200.0     # ... then fades out over this, ms; 0–1000
+
+[edge]  # one commit rule for both edges: open (pull at compose) and close (pull at the newest row)
+detent_px            = 25.0      # px of finger travel in the resistance zone; 0–250
+detent_give          = 0.35      # effective px per finger px inside the detent; 0.02–1
+gain                 = 1.4       # effective px per finger px after the detent; 0.3–4
+commit_px            = 118.0     # px of effective pull to arm; 60–200
+rubber_cap_px        = 70.0      # the rubber band never stretches this far, px; 30–150
+rubber_coef          = 0.55      # stiffness of the rubber-band curve (higher = reaches the cap sooner); 0.2–1.5
+band_stiffness       = 196.0     # rubber-band spring-back stiffness, 1/s^2; 50–600
+band_damping         = 28.0      # its damping, 1/s (about 2*sqrt(stiffness) = no overshoot); 10–60
+momentum_bounce      = 0.4       # momentum arriving at an edge bounces the band by this fraction of its distance; 0–1
+blocked_feed         = 0.5       # a pull the guard blocked travels at this fraction and can never commit; 0–1
+top_bounce           = 0.5       # momentum into the oldest edge stretches the list band by this fraction of the overshoot; 0–1
+ceiling              = "push"    # the drawer near the menu bar: "push" moves the card down, "shorten" caps the list; push | shorten
+push_knee_px         = 64.0      # near the menu bar the edge eases into the bar over this many px as the card starts down (0 = at once); 0–128
+
+[settle]  # drawer animation after a commit (same for open and close)
+kind                 = "coast"   # "coast" | "spring" | "ease"
+stiffness            = 220.0     # pull toward the end state, 1/s^2; 0–400
+damping              = 25.0      # spring damping or coast friction, 1/s; 1–60
+ease_ms              = 220.0     # duration when kind = "ease", ms; 0–800
+wall_bounce          = 0.0       # rebound off the open/closed wall; 0–0.9
+open_overflow        = "absorb"  # leftover momentum once open: "absorb" | "damp" | "pass"
+damp_factor          = 0.25      # scroll speed fraction after an open when open_overflow = "damp"; 0–1
+reduce_fade_ms       = 120.0     # Reduced Motion: the list fades in over this instead of sliding (and out, on a close), ms; 0–400
+rest_px              = 0.5       # at rest this close to the end, px (0 = the old rule: 0.004 of the travel, 0.08 /s); 0 or 0.01–2
+rest_px_s            = 20.0      # ... and this slow, px/s; 1–100
+land_px_s            = 60.0      # never approach the end slower than this, px/s (0 = off); 0–200
+snap_px              = true      # the drawer's height lands on whole device pixels
+idle_tick_frames     = 1.0       # the first tick after idle steps at most this many 60 Hz frames (3 = the old 50 ms jump); 0–3
+key_v0               = 0.0       # a key or button move from rest starts at this speed, drawer heights/s; 0–20
+gate_hold_ms         = 100.0     # an opening settle waits at most this long for the window to have room, ms (0 = no wait); 0–500
+reverse_keep         = 1.0       # fraction of its speed a settle keeps when a key reverses it (0 = stops dead); 0–1
+reduce_close_fade    = true      # Reduced Motion: the close fades the list out over reduce_fade_ms, then drops (false = a cut)
+label_print_px       = 6.0       # the pinned day label fades in over the last this many px of an open (0 = always shown); 0–24
+
+[guard]  # protects both edges from follow-up flicks; evaluated when a gesture begins at an edge
+timer_ms             = 0.0       # block if any scroll input was this recent, ms (0 = off); 0–1500
+arrival_lock_ms      = 350.0     # lock after a fast arrival, x min(1, speed/ref), ms (0 = off); 0–800
+arrival_ref_px_s     = 1500.0    # arrival speed giving the full lock, px/s; 200–5000
+rescue_px_s          = 1200.0    # a blocked pull still arms if slower than this, px/s (0 = off); 0–3000
+rescue_ms            = 60.0      # ... for at least this long, ms; 20–500
+cadence_ms           = 800.0     # a same-direction gesture started within this is rapid, ms (0 = off); 0–3000
+cadence_hold_ms      = 150.0     # rapid: a lift commits only after holding this long past commit, ms; 0–800
+idle_lift_ms         = 110.0     # mouse wheel (no lift event): this much silence counts as the lift, ms; 50–400
+gesture_gap_ms       = 150.0     # mouse wheel: a gap this long starts a new gesture, ms; 50–500
+wheel_line_px        = 40.0      # px per wheel line for non-precise devices; 10–80
+
+[indicator]  # hairline "keep going": length = progress; armed = chevron at the center (^ open, v close)
+haptic               = true      # trackpad tick when the pull becomes / stops being releasable
+ease_exponent        = 1.0       # fill = 1-(1-p)^exponent, p = pull/commit; 1–4
+follow_stiffness     = 1200.0    # spring chasing the target fill, 1/s^2; 100–8000
+follow_damping       = 70.0      # its damping, 1/s (about 2*sqrt(stiffness) = no overshoot); 10–200
+alpha                = 0.55      # line opacity while pulling; 0–1
+armed_alpha          = 0.9       # opacity when armed; 0–1
+thickness            = 2.0       # line thickness while pulling, device px; 0.5–4
+armed_thickness      = 3.0       # thickness when armed, device px; 0.5–4
+max_width_fraction   = 0.85      # longest line, fraction of the card width; 0.2–1
+chevron_px           = 14.0      # chevron width at armed, px; 6–40
+chevron_angle_deg    = 35.0      # chevron arm angle, degrees; 10–60
+wink_ms              = 120.0     # commit: close chevron folds flat, open chevron lifts, ms; 40–400
+lift_px              = 3.0       # commit: the open chevron lifts this far, px; 0–10
+chevron_thickness_px = 4.0       # chevron stroke, device px; 1–6
+gap_start_p          = 0.75      # progress at which the open line splits in the middle; 0.3–0.95
+gap_spacing_px       = 6.0       # clear space either side of the chevron, px; 0–20
+arm_ms               = 120.0     # chevron stroke-on duration, ms; 40–400
+hold_floor           = 0.94      # fill fraction shown while a rhythm hold is pending; 0.8–1.0
+snap_px              = true      # snap geometry to whole device pixels
+exit_ms              = 60.0      # stepped disappearance after commit / full retract (1 -> 0.5 -> 0), ms; 20–200
+preset               = "shutter" # the indicator at launch: "shutter" | "dash" | "custom" (the keys below as written; as shipped, the original indicator)
+preset_keys          = true      # Cmd-Shift-P / Cmd-Shift-O step through the presets in the running app
+arm_line             = "cut"     # the line when the pull arms: "cut" (open fades, close is removed) | "fade" (both fade at their own weight) | "part" (the ends run, no fade) | "tear" (a dashed line: the dashes cut out one by one)
+pattern              = "solid"   # what the line is made of: "solid" | "dash" (dashes chevron_px long, gap_spacing_px apart; the middle one is the chevron)
+chevron_cap          = "square"  # the chevron's stroke ends: "square" | "butt"
+stroke_grows         = false     # a folded chevron's stroke steps from `thickness` to `chevron_thickness_px` as it arms
+arm_curve            = "ramp"    # the arm value: "ramp" (arm_ms, eased) | "chase" (fast start both ways, time constant arm_ms / 4)
+cancel_exit          = false     # a pull that ends armed without committing steps out at once
+wink_curve           = "linear"  # the commit lift and fold: "linear" | "ease"
+fold_fade            = 1.0       # how much the close chevron fades while it folds; 0–1
+enter_p              = 0.0       # the line reaches full opacity at this fill (0.074 = the end of the detent; 0 = at once); 0–0.5
+commit_arms          = false     # a commit always ends on the chevron, even if no frame saw the pull armed
+gap_retracts         = false     # the open gap closes as a released line retracts
+follow_max_lag       = 1.0       # the fill is never further than this from the finger (1 = no limit); 0.005–1
+retract_stiffness    = 0.0       # spring when no finger is down, 1/s^2 (0 = the follow spring); 0–8000
+retract_damping      = 0.0       # its damping, 1/s; 0–200
+open_chevron         = "stroke"  # the open ^: "stroke" (drawn from its apex into the gap) | "fold" (the center of the line folds up)
+vertex               = false     # the mark's amber point on the chevron's apex while armed
+
+[views]  # search, note and popup views
+fade_ms              = 120.0     # enter / exit fade and the Reduce Motion fade, ms; 0–400
+slide_px             = 8.0       # enter offset, px (0 under Reduce Motion); 0–24
+# results_ceiling: the search results near the menu bar (applies on the next ⌘F)
+#   "push"       always above; what overflows the room above pushes the card down
+#   "shorten"    always above, capped at the room above; the card never moves
+#   "flip"       side picked once at ⌘F: above if they fit at their tallest, else the roomier side
+#   "flip-live"  opens above; the first time they outgrow the room there, fades over to below
+#                for the rest of that search (no flip back until search closes)
+results_ceiling      = "flip-live" # "push" | "shorten" | "flip" | "flip-live" (see above)
+results_settle       = "spring"  # the results open / close and the card yields on: "spring" (like the drawer) | "ease"
+results_stiff        = 220.0     # its spring: pull toward the results' height, 1/s^2; 50–600
+results_damp         = 25.0      # its damping, 1/s (about 2*sqrt(stiffness) = no overshoot); 10–60
+results_ease_ms      = 200.0     # duration when results_settle = "ease", ms; 0–800
+flip_speed           = 2.0       # "flip-live" runs its flip's settles this many times faster; 1–4
+
+[settings]  # the Settings window
+jump_stiff           = 420.0     # an index click springs to its section: pull, 1/s^2; 50–1000
+jump_damp            = 29.5      # its damping, 1/s (about 2*sqrt(stiffness) = no overshoot); 10–60
+
+[viewer]  # the picture viewer
+zoom_stiff           = 900.0     # a zoom springs to its target: pull, 1/s^2; 50–10000
+zoom_damp            = 60.0      # its damping, 1/s (about 2*sqrt(stiffness) = no overshoot); 5–200

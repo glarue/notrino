@@ -1,0 +1,537 @@
+diff --git a/items/text.rs b/items/text.rs
+index 4115347..f2426dc 100644
+--- a/items/text.rs
++++ b/items/text.rs
+@@ -88,13 +88,17 @@ impl Item for ComplexText {
+         )
+     }
+ 
++    #[cfg_attr(not(feature = "shared-parley"), allow(unused))]
+     fn input_event_filter_before_children(
+         self: Pin<&Self>,
+-        _: &MouseEvent,
+-        _window_adapter: &Rc<dyn WindowAdapter>,
+-        _self_rc: &ItemRc,
++        event: &MouseEvent,
++        window_adapter: &Rc<dyn WindowAdapter>,
++        self_rc: &ItemRc,
+         _: &mut super::MouseCursorInner,
+     ) -> InputEventFilterResult {
++        // NOTRINO PATCH
++        #[cfg(feature = "shared-parley")]
++        record_press_offset(self, event, window_adapter, self_rc);
+         InputEventFilterResult::ForwardAndIgnore
+     }
+ 
+@@ -274,13 +278,17 @@ impl Item for StyledTextItem {
+         )
+     }
+ 
++    #[cfg_attr(not(feature = "shared-parley"), allow(unused))]
+     fn input_event_filter_before_children(
+         self: Pin<&Self>,
+-        _: &MouseEvent,
+-        _window_adapter: &Rc<dyn WindowAdapter>,
+-        _self_rc: &ItemRc,
++        event: &MouseEvent,
++        window_adapter: &Rc<dyn WindowAdapter>,
++        self_rc: &ItemRc,
+         _: &mut super::MouseCursorInner,
+     ) -> InputEventFilterResult {
++        // NOTRINO PATCH
++        #[cfg(feature = "shared-parley")]
++        record_press_offset(self, event, window_adapter, self_rc);
+         InputEventFilterResult::ForwardEvent
+     }
+ 
+@@ -307,26 +315,25 @@ impl Item for StyledTextItem {
+             )
+         };
+         match event {
++            // NOTRINO PATCH: only a left press or release over a link, and a move over one, is the text's. Everything
++            // else is ignored, so what is under the text gets it; and a link opens on a single click only
++            // (`click_count` 0), so a double click opens it once.
+             #[cfg(feature = "shared-parley")]
+-            MouseEvent::Released {
+-                position,
+-                button: PointerEventButton::Left,
+-                click_count: _,
+-                touch_finger_id: _,
+-            } => {
+-                if let Some(link) = find_link(position) {
+-                    *cursor = super::MouseCursorInner::BuiltIn(super::BuiltInMouseCursor::Pointer);
++            MouseEvent::Released { position, button: PointerEventButton::Left, click_count, .. } => {
++                let Some(link) = find_link(position) else { return InputEventResult::EventIgnored };
++                *cursor = super::MouseCursorInner::BuiltIn(super::BuiltInMouseCursor::Pointer);
++                if *click_count == 0 {
+                     Self::FIELD_OFFSETS.link_clicked().apply_pin(self).call(&(link.into(),));
+                 }
+                 InputEventResult::EventAccepted
+             }
+             #[cfg(feature = "shared-parley")]
+             MouseEvent::Moved { position, .. }
+-            | MouseEvent::Pressed { position, .. }
+-            | MouseEvent::Released { position, .. } => {
+-                if find_link(position).is_some() {
+-                    *cursor = super::MouseCursorInner::BuiltIn(super::BuiltInMouseCursor::Pointer);
++            | MouseEvent::Pressed { position, button: PointerEventButton::Left, .. } => {
++                if find_link(position).is_none() {
++                    return InputEventResult::EventIgnored;
+                 }
++                *cursor = super::MouseCursorInner::BuiltIn(super::BuiltInMouseCursor::Pointer);
+                 InputEventResult::EventAccepted
+             }
+             _ => InputEventResult::EventIgnored,
+@@ -434,12 +441,14 @@ impl RenderText for StyledTextItem {
+         (self.horizontal_alignment(), self.vertical_alignment())
+     }
+ 
++    // NOTRINO PATCH: with `max-lines: 1`, a styled text is one line that elides, as a `Text` with `wrap: no-wrap;
++    // overflow: elide` is. Otherwise it word-wraps and clips, as upstream.
+     fn wrap(self: Pin<&Self>) -> TextWrap {
+-        TextWrap::WordWrap
++        if self.is_one_line() { TextWrap::NoWrap } else { TextWrap::WordWrap }
+     }
+ 
+     fn overflow(self: Pin<&Self>) -> TextOverflow {
+-        TextOverflow::Clip
++        if self.is_one_line() { TextOverflow::Elide } else { TextOverflow::Clip }
+     }
+ 
+     fn is_markdown(self: Pin<&Self>) -> bool {
+@@ -448,6 +457,11 @@ impl RenderText for StyledTextItem {
+ }
+ 
+ impl StyledTextItem {
++    // NOTRINO PATCH: see `RenderText::wrap` above.
++    fn is_one_line(self: Pin<&Self>) -> bool {
++        Self::FIELD_OFFSETS.max_lines().apply_pin(self).get() == 1
++    }
++
+     pub fn font_metrics(
+         self: Pin<&Self>,
+         window_adapter: &Rc<dyn WindowAdapter>,
+@@ -498,13 +512,17 @@ impl Item for SimpleText {
+         )
+     }
+ 
++    #[cfg_attr(not(feature = "shared-parley"), allow(unused))]
+     fn input_event_filter_before_children(
+         self: Pin<&Self>,
+-        _: &MouseEvent,
+-        _window_adapter: &Rc<dyn WindowAdapter>,
+-        _self_rc: &ItemRc,
++        event: &MouseEvent,
++        window_adapter: &Rc<dyn WindowAdapter>,
++        self_rc: &ItemRc,
+         _: &mut super::MouseCursorInner,
+     ) -> InputEventFilterResult {
++        // NOTRINO PATCH
++        #[cfg(feature = "shared-parley")]
++        record_press_offset(self, event, window_adapter, self_rc);
+         InputEventFilterResult::ForwardAndIgnore
+     }
+ 
+@@ -638,6 +656,43 @@ impl SimpleText {
+     }
+ }
+ 
++/// NOTRINO PATCH: a left press over a `Text` or `StyledText` records where in the item's plain text it landed, for
++/// [`crate::styled_text::take_press_offset`]; any other event records nothing. The items call this from
++/// `input_event_filter_before_children`, which sees every event over the item before anything handles it (a `Text`'s
++/// `input_event` is never called), and return what they did before: recording changes nothing about the event.
++#[cfg(feature = "shared-parley")]
++fn record_press_offset(
++    text: Pin<&dyn RenderText>,
++    event: &MouseEvent,
++    window_adapter: &Rc<dyn WindowAdapter>,
++    self_rc: &ItemRc,
++) {
++    let MouseEvent::Pressed { position, button: PointerEventButton::Left, .. } = event else {
++        return;
++    };
++    let window = window_adapter.window();
++    let scale_factor =
++        crate::lengths::ScaleFactor::new(WindowInner::from_pub(window).scale_factor());
++    let offset = crate::textlayout::sharedparley::byte_offset_under_cursor(
++        scale_factor,
++        text,
++        self_rc,
++        text.target_size(),
++        *position * scale_factor,
++        window,
++        None,
++    );
++    let plain = || match text.text() {
++        PlainOrStyledText::Plain(plain) => plain,
++        PlainOrStyledText::Styled(styled) => {
++            crate::styled_text::get_raw_text(&styled).as_ref().into()
++        }
++    };
++    crate::styled_text::set_press_offset(
++        offset.map(|offset| crate::styled_text::PressOffset { text: plain(), offset }),
++    );
++}
++
+ /// The height of a plain single-line `NoWrap` text, when it can be computed without shaping.
+ fn single_line_height(
+     window_adapter: &Rc<dyn WindowAdapter>,
+diff --git a/styled_text.rs b/styled_text.rs
+index 7d7dbd6..c736ef0 100644
+--- a/styled_text.rs
++++ b/styled_text.rs
+@@ -80,6 +80,32 @@ pub fn get_raw_text(styled_text: &StyledText) -> alloc::borrow::Cow<'_, str> {
+     }
+ }
+ 
++// NOTRINO PATCH: where the last left press over a `Text` or `StyledText` landed, recorded by the item
++// (`record_press_offset` in `items/text.rs`) and taken by the app.
++
++/// Where a left press over a `Text` or `StyledText` landed.
++#[derive(Debug, Clone, PartialEq)]
++pub struct PressOffset {
++    /// The item's plain text: a `Text`'s `text`, or [`get_raw_text`] of a `StyledText`'s.
++    pub text: crate::SharedString,
++    /// The byte offset in `text` of the caret spot nearest the press.
++    pub offset: usize,
++}
++
++crate::thread_local! {
++    static PRESS_OFFSET: core::cell::RefCell<Option<PressOffset>> = Default::default();
++}
++
++/// Takes where the last left press over a `Text` or `StyledText` landed, if one has since the last take. The next press
++/// replaces it.
++pub fn take_press_offset() -> Option<PressOffset> {
++    PRESS_OFFSET.with(|press| press.borrow_mut().take())
++}
++
++pub(crate) fn set_press_offset(press: Option<PressOffset>) {
++    PRESS_OFFSET.with(|slot| *slot.borrow_mut() = press);
++}
++
+ /// Bindings for cbindgen
+ #[cfg(feature = "ffi")]
+ pub mod ffi {
+diff --git a/textlayout/sharedparley.rs b/textlayout/sharedparley.rs
+index e2957f4..f06a3e9 100644
+--- a/textlayout/sharedparley.rs
++++ b/textlayout/sharedparley.rs
+@@ -264,6 +264,59 @@ pub fn link_under_cursor(
+     .flatten()
+ }
+ 
++/// NOTRINO PATCH: the byte offset in the item's plain text (its `text`, or `get_raw_text` of its styled text) of the
++/// caret spot nearest `cursor`, laid out as `link_under_cursor` lays it out. `None` where the text shows nothing: below
++/// a `max-lines` cut, or in a styled text without paragraphs.
++#[cfg(feature = "std")]
++pub fn byte_offset_under_cursor(
++    scale_factor: ScaleFactor,
++    text: Pin<&dyn crate::item_rendering::RenderText>,
++    item_rc: &crate::item_tree::ItemRc,
++    size: LogicalSize,
++    cursor: PhysicalPoint,
++    window: &crate::api::Window,
++    cache: Option<&TextLayoutCache>,
++) -> Option<usize> {
++    let layout_builder = shaping_builder(text, Some(item_rc), text.wrap(), scale_factor);
++
++    let (horizontal_align, vertical_align) = text.alignment();
++    let content = text.text();
++
++    with_text_layout(
++        cache,
++        Some(item_rc),
++        text,
++        &layout_builder,
++        LayoutOptions {
++            horizontal_align,
++            vertical_align,
++            max_height: Some(size.height_length()),
++            max_width: Some(size.width_length()),
++            max_lines: text.line_limit(),
++            text_overflow: text.overflow(),
++        },
++        window,
++        |layout| {
++            let paragraph = layout.paragraph_by_y(cursor.y_length())?;
++            let index = layout.paragraphs.iter().position(|p| core::ptr::eq(p, paragraph))?;
++            let start = match &content {
++                PlainOrStyledText::Plain(_) => paragraph.range.start,
++                // A styled paragraph's `range` is `0..0`: `get_raw_text` joins the paragraphs with '\n'.
++                PlainOrStyledText::Styled(styled) => {
++                    styled.paragraphs.iter().take(index).map(|p| p.text.len() + 1).sum()
++                }
++            };
++            let caret = parley::editing::Cursor::from_point(
++                &paragraph.layout,
++                cursor.x,
++                (cursor.y_length() - layout.y_offset - paragraph.y).get(),
++            );
++            Some(start + caret.index())
++        },
++    )
++    .flatten()
++}
++
+ fn link_in_layout(layout: &Layout, cursor: PhysicalPoint) -> Option<std::string::String> {
+     layout.paragraph_by_y(cursor.y_length()).and_then(|paragraph| {
+         let paragraph_y: f64 = paragraph.y.cast::<f64>().get();
+diff --git a/textlayout/sharedparley/draw.rs b/textlayout/sharedparley/draw.rs
+index f060088..eb7223c 100644
+--- a/textlayout/sharedparley/draw.rs
++++ b/textlayout/sharedparley/draw.rs
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: GPL-3.0-only OR LicenseRef-Slint-Royalty-free-2.0 OR LicenseRef-Slint-Software-3.0
+ 
+ //! Painting a [`Layout`] through a [`GlyphRenderer`]: glyph runs, decorations, inline-code
+-//! capsules, and the clip-based recoloring of selected glyphs.
++//! tints, and the clip-based recoloring of selected glyphs.
+ 
+ use super::layout::ElisionCut;
+ use super::selection::{RunCoverage, SelectionSpan, run_coverage};
+@@ -133,7 +133,13 @@ impl TextParagraph {
+             _ => (line_count.saturating_sub(1), false),
+         };
+ 
+-        self.draw_inline_code_backgrounds(item_renderer, para_y, default_text_color, last_drawn);
++        self.draw_inline_code_backgrounds(
++            item_renderer,
++            layout,
++            para_y,
++            default_text_color,
++            last_drawn,
++        );
+ 
+         for (index, line) in self.layout.lines().enumerate() {
+             // Stop once we are past the last kept line of the last kept paragraph.
+@@ -248,13 +254,15 @@ impl TextParagraph {
+         }
+     }
+ 
+-    /// Paints a translucent rounded capsule under every glyph run that lies inside one of
+-    /// this paragraph's `Style::Code` ranges. Capsule colors are derived from the luminance
+-    /// of `default_text_color`, so light and dark themes both get a sensible default
+-    /// without any user-facing styling property.
++    /// Paints a faint rounded tint, with no outline, under every glyph run that lies inside
++    /// one of this paragraph's `Style::Code` ranges. NOTRINO PATCH: it reaches 2 logical px
++    /// past the run on each side. Its color is white (light text) or black (dark text) at low
++    /// alpha, by the luminance of `default_text_color`, so light and dark themes both get a
++    /// sensible default without any user-facing styling property.
+     fn draw_inline_code_backgrounds<R: GlyphRenderer>(
+         &self,
+         item_renderer: &mut R,
++        layout: &Layout,
+         para_y: PhysicalLength,
+         default_text_color: Color,
+         last_drawn: usize,
+@@ -263,36 +271,34 @@ impl TextParagraph {
+             return;
+         }
+ 
+-        // Neutral gray fill (low alpha) on both themes — contrast against the page
+-        // background carries the "this is code" cue. The border picks up the same hue
+-        // but a higher alpha so the rounded outline stays visible against the fill.
+-        // Pick brighter values on dark backgrounds (luminance of the text gives us
+-        // that signal without poking at the window background).
++        // NOTRINO PATCH: fill only. White at alpha 20 on light text (`Theme.row-hover`,
++        // `#ffffff0f`, is 15; this is a touch stronger as it sits under glyphs), black at
++        // alpha 16 on dark text. The luminance of the text gives the signal without poking at
++        // the window background.
+         let fg_luminance = 0.299 * default_text_color.red() as f32
+             + 0.587 * default_text_color.green() as f32
+             + 0.114 * default_text_color.blue() as f32;
+-        let fill = Color::from_argb_u8(28, 128, 128, 128);
+-        let border = if fg_luminance > 140.0 {
+-            Color::from_argb_u8(88, 170, 170, 170)
++        let fill = if fg_luminance > 140.0 {
++            Color::from_argb_u8(20, 255, 255, 255)
+         } else {
+-            Color::from_argb_u8(56, 128, 128, 128)
++            Color::from_argb_u8(16, 0, 0, 0)
+         };
+-        // Border width and radius bounds are logical so that the capsule looks the
+-        // same at every DPI; the part of the radius derived from the capsule height
+-        // already scales with the (physical) font size.
+-        const BORDER_WIDTH: LogicalLength = LogicalLength::new(1.0);
++        // Radius bounds are logical so that the tint looks the same at every DPI; the
++        // part of the radius derived from its height already scales with the (physical)
++        // font size.
++        const SIDE_PADDING: LogicalLength = LogicalLength::new(2.0);
+         const MIN_RADIUS: LogicalLength = LogicalLength::new(2.0);
+         const MAX_RADIUS: LogicalLength = LogicalLength::new(5.0);
+         // A touch of vertical padding above and below the cap-height / descender band
+-        // so the capsule edge doesn't sit flush against tall glyphs.
++        // so the tint edge doesn't sit flush against tall glyphs.
+         const VERTICAL_PADDING_RATIO: f32 = 0.15;
+ 
+         let scale_factor = item_renderer.scale_factor();
+-        let border_width = BORDER_WIDTH * scale_factor;
++        let side_padding = (SIDE_PADDING * scale_factor).get();
+ 
+-        // Capsules only under lines that are drawn: lines past the visible-extent cut
++        // Tints only under lines that are drawn: lines past the visible-extent cut
+         // (`overflow: elide` height limit or `max-lines`) don't render their glyphs either.
+-        for line in self.layout.lines().take(last_drawn + 1) {
++        for (line_index, line) in self.layout.lines().enumerate().take(last_drawn + 1) {
+             for item in line.items() {
+                 let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                     continue;
+@@ -318,7 +324,7 @@ impl TextParagraph {
+                 let descent = metrics.descent;
+                 let cap_height = metrics.cap_height.unwrap_or(ascent * 0.72);
+ 
+-                // Center the capsule on the midpoint between cap-top and a shallow
++                // Center the tint on the midpoint between cap-top and a shallow
+                 // approximation of the descender bottom (roughly where parens, commas
+                 // and dots reach). This gives equal visible padding above and below
+                 // for typical code text (which has caps but rarely real descenders).
+@@ -331,15 +337,41 @@ impl TextParagraph {
+                 let bg_height = (half_height * 2.0).max(1.0);
+                 let bg_top = center - half_height;
+ 
+-                // Width hugs the glyphs tightly — `glyph_run.advance()` is exactly
+-                // the horizontal extent of the rendered run. The underlying text is
+-                // not modified, so selection, hit-testing and copy/paste keep working
+-                // on the underlying characters.
+-                let bg_width = glyph_run.advance().max(0.0);
++                // The tint lies under the glyphs the run draws, whose width is
++                // `glyph_run.advance()`. The underlying text is not modified, so selection,
++                // hit-testing and copy/paste keep working on the underlying characters.
++                //
++                // NOTRINO PATCH: it reaches `side_padding` past the run on each side, but
++                // stays inside the box (a clipping text cuts what overhangs it, which would
++                // flatten the rounded corners), and ends where the horizontal "…" cuts the
++                // last drawn line (a run past the cut gets none).
++                let mut run_right = glyph_run.offset() + glyph_run.advance().max(0.0);
++                let mut padded_right = true;
++                if line_index == last_drawn {
++                    let Some(drawn_end) = layout.drawn_run_end(&glyph_run) else {
++                        continue;
++                    };
++                    if drawn_end < run_right {
++                        run_right = drawn_end;
++                        padded_right = false;
++                    }
++                }
++                // Nothing of the run is drawn: no tint, not even its padding.
++                if run_right <= glyph_run.offset() {
++                    continue;
++                }
++                if padded_right {
++                    run_right += side_padding;
++                    if let Some(box_width) = layout.box_width() {
++                        let run_end = glyph_run.offset() + glyph_run.advance();
++                        run_right = run_right.min(box_width.max(run_end));
++                    }
++                }
++                let bg_left = (glyph_run.offset() - side_padding).max(0.0);
++                let bg_width = run_right - bg_left;
+                 if bg_width <= 0.0 {
+                     continue;
+                 }
+-                let bg_left = glyph_run.offset();
+ 
+                 let bg_rect = PhysicalRect::new(
+                     PhysicalPoint::from_lengths(
+@@ -354,10 +386,8 @@ impl TextParagraph {
+                 let Some(fill_brush) = item_renderer.platform_brush_for_color(&fill) else {
+                     continue;
+                 };
+-                let border_brush = item_renderer
+-                    .platform_brush_for_color(&border)
+-                    .map(|brush| RectangleBorder { brush, width: border_width });
+-                item_renderer.fill_rectangle(bg_rect, fill_brush, radius, border_brush);
++                // NOTRINO PATCH: no outline.
++                item_renderer.fill_rectangle(bg_rect, fill_brush, radius, None);
+             }
+         }
+     }
+diff --git a/textlayout/sharedparley/layout.rs b/textlayout/sharedparley/layout.rs
+index 88ce2a9..8622b09 100644
+--- a/textlayout/sharedparley/layout.rs
++++ b/textlayout/sharedparley/layout.rs
+@@ -521,6 +521,35 @@ impl Layout {
+         )
+     }
+ 
++    /// NOTRINO PATCH: the width of the text's box, `None` when it has none (a line with no width).
++    pub(super) fn box_width(&self) -> Option<f32> {
++        self.line_breaking_inputs.max_physical_width.map(|width| width.get())
++    }
++
++    /// NOTRINO PATCH: where the horizontal "…" cuts a glyph run on the last drawn line, for the
++    /// inline code tint: `None` when the run starts past the cut (no glyphs are drawn for it),
++    /// else the x where its drawn glyphs end (the ellipsis position when it is cut, else the
++    /// run's end). Mirrors the horizontal test of [`Self::glyphs_with_elision`].
++    pub(super) fn drawn_run_end(&self, glyph_run: &parley::layout::GlyphRun<Brush>) -> Option<f32> {
++        let run_end = glyph_run.offset() + glyph_run.advance();
++        let Some(info) = &self.elision_info else { return Some(run_end) };
++        let max_width = info.max_physical_width.get();
++        if glyph_run.offset() > max_width {
++            return None;
++        }
++        if run_end.floor() <= max_width.ceil() {
++            return Some(run_end);
++        }
++        let ellipsis_advance = info.ellipsis_glyph.advance;
++        Some(
++            glyph_run
++                .positioned_glyphs()
++                .find(|glyph| glyph.x + glyph.advance + ellipsis_advance > max_width)
++                .map(|g| g.x)
++                .unwrap_or(run_end),
++        )
++    }
++
+     /// Returns an iterator over the run's glyphs, truncated if necessary to fit within the max width,
+     /// plus an optional ellipsis glyph with its font and size to be drawn separately.
+     /// Call this function only for the last line of the layout.
+diff --git a/textlayout/sharedparley/shaping.rs b/textlayout/sharedparley/shaping.rs
+index a3dc475..2f0d151 100644
+--- a/textlayout/sharedparley/shaping.rs
++++ b/textlayout/sharedparley/shaping.rs
+@@ -12,10 +12,16 @@
+ use super::*;
+ 
+ /// Font size of inline `code` runs, as a fraction of the surrounding body
+-/// text. Matches the convention used by GitHub-style markdown renderers — the
+-/// glyphs sit a little smaller than body text, inside a translucent capsule
+-/// that visually marks them as code.
+-const INLINE_CODE_FONT_SCALE: f32 = 0.85;
++/// text. NOTRINO PATCH: 13/15, as the app's fenced code blocks (Menlo 13px)
++/// sit beside 15px text; the glyphs sit a little smaller than body text, on a
++/// faint tint that visually marks them as code.
++const INLINE_CODE_FONT_SCALE: f32 = 13.0 / 15.0;
++
++/// NOTRINO PATCH: the family list of inline `code`: Menlo, then the generic monospace.
++static INLINE_CODE_FAMILIES: &[parley::style::FontFamilyName<'static>] = &[
++    parley::style::FontFamilyName::Named(std::borrow::Cow::Borrowed("Menlo")),
++    parley::style::FontFamilyName::Generic(parley::style::GenericFamily::Monospace),
++];
+ 
+ std::thread_local! {
+     static LAYOUT_CONTEXT: RefCell<parley::LayoutContext<Brush>> = Default::default();
+@@ -190,17 +196,15 @@ impl LayoutWithoutLineBreaksBuilder {
+                         );
+                     }
+                     Style::Code => {
++                        // NOTRINO PATCH: Menlo, falling back to the generic monospace.
+                         builder.push(
+-                            parley::StyleProperty::FontFamily(parley::style::FontFamily::Single(
+-                                parley::style::FontFamilyName::Generic(
+-                                    parley::style::GenericFamily::Monospace,
+-                                ),
++                            parley::StyleProperty::FontFamily(parley::style::FontFamily::List(
++                                std::borrow::Cow::Borrowed(INLINE_CODE_FAMILIES),
+                             )),
+                             span.range.clone(),
+                         );
+-                        // Inline `code` reads as slightly smaller text on top of a
+-                        // translucent capsule (drawn separately in `TextParagraph::draw`),
+-                        // matching the convention used by common markdown renderers.
++                        // Inline `code` reads as slightly smaller text on a faint tint
++                        // (drawn separately in `TextParagraph::draw`).
+                         builder.push(
+                             parley::StyleProperty::FontSize(
+                                 self.pixel_size.get() * INLINE_CODE_FONT_SCALE,

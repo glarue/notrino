@@ -1,0 +1,181 @@
+import { Theme } from "theme.slint";
+
+// The picture viewer (`ViewerCtl` drives it): one picture on a card, no title bar. Rust sizes and places the window,
+// and owns the picture's rect (`pic-*`), so the zoom and pan clamps are Rust's alone; this file reports the keys and
+// the pointer. Esc, Space and ⌘W close it (a held one once), never quit; ⌘Q quits.
+export component ViewerWindow inherits Window {
+    title: "Picture";
+    no-frame: true;
+    background: transparent;
+    default-font-family: Theme.font;
+
+    // The picture at full size (as the decoder caps it), only while zoomed past fit; the copy shown at fit; and the
+    // largest cached thumbnail until that copy arrives.
+    in property <image> full;
+    in property <image> fit-copy;
+    in property <image> placeholder;
+    // The picture's rect in the window.
+    in property <length> pic-x;
+    in property <length> pic-y;
+    in property <length> pic-w;
+    in property <length> pic-h;
+    // Why the picture can't be shown, in place of it; empty while it can.
+    in property <string> error;
+    // What VoiceOver reads for the picture: its alt or name and its place ("shot, picture 2 of 5").
+    in property <string> label;
+
+    // Esc, Space or ⌘W (never their repeats).
+    callback close-requested();
+    // ⌘Q.
+    callback quit();
+    // ← (-1) or → (1).
+    callback step(int);
+    // ⌘+ or ⌘=, ⌘−, ⌘0.
+    callback zoom-in();
+    callback zoom-out();
+    callback zoom-fit();
+    // A press and release that didn't drag, where it was released.
+    callback clicked(length, length);
+    // A drag's or a scroll's move since the last.
+    callback dragged(length, length);
+    callback scrolled(length, length);
+    // A pinch: it began; its scale since it began and its center; it ended (or was cancelled).
+    callback pinch-started();
+    callback pinch-updated(float, length, length);
+    callback pinch-ended();
+
+    // Gives the window's key handling the keyboard (on every show).
+    public function focus-root() {
+        keys.focus();
+    }
+
+    // The press moved more than 4 px: it pans, and its release is no click.
+    property <bool> dragging;
+    // Where the drag was at its last move.
+    property <length> last-x;
+    property <length> last-y;
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            // Slint reports ⌘ as `control` on macOS (and Ctrl as `control` on Windows).
+            // A held close key closes once: its repeats would close the viewer the same key opened again.
+            if e.text == Key.Escape || e.text == " " || (e.modifiers.control && e.text == "w") {
+                if !e.repeat {
+                    root.close-requested();
+                }
+                return accept;
+            }
+            if e.modifiers.control && e.text == "q" {
+                root.quit();
+                return accept;
+            }
+            if e.text == Key.LeftArrow {
+                root.step(-1);
+                return accept;
+            }
+            if e.text == Key.RightArrow {
+                root.step(1);
+                return accept;
+            }
+            if e.modifiers.control && (e.text == "+" || e.text == "=") {
+                root.zoom-in();
+                return accept;
+            }
+            if e.modifiers.control && e.text == "-" {
+                root.zoom-out();
+                return accept;
+            }
+            if e.modifiers.control && e.text == "0" {
+                root.zoom-fit();
+                return accept;
+            }
+            reject
+        }
+
+        card := Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            background: Theme.card;
+            border-radius: Theme.card-radius;
+            clip: true;
+
+            picture := Rectangle {
+                x: root.pic-x;
+                y: root.pic-y;
+                width: root.pic-w;
+                height: root.pic-h;
+                visible: root.error == "";
+                accessible-role: image;
+                accessible-label: root.label;
+                Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.full.width > 0 ? root.full : (root.fit-copy.width > 0 ? root.fit-copy : root.placeholder);
+                    image-fit: fill;
+                    image-rendering: smooth;
+                    // The rect above is the picture VoiceOver reads.
+                    accessible-role: none;
+                }
+            }
+
+            if root.error != "": error-line := Text {
+                x: 16px;
+                y: 0;
+                width: parent.width - 32px;
+                height: parent.height;
+                text: root.error;
+                font-size: 13px;
+                color: Theme.dim;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+
+            ScaleRotateGestureHandler {
+                started => {
+                    root.pinch-started();
+                }
+                updated => {
+                    root.pinch-updated(self.scale, self.center.x, self.center.y);
+                }
+                ended => {
+                    root.pinch-ended();
+                }
+                cancelled => {
+                    root.pinch-ended();
+                }
+
+                TouchArea {
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                            root.dragging = false;
+                        }
+                    }
+                    moved => {
+                        if self.pressed && !root.dragging && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px) {
+                            root.dragging = true;
+                            root.last-x = self.pressed-x;
+                            root.last-y = self.pressed-y;
+                        }
+                        if root.dragging {
+                            root.dragged(self.mouse-x - root.last-x, self.mouse-y - root.last-y);
+                            root.last-x = self.mouse-x;
+                            root.last-y = self.mouse-y;
+                        }
+                    }
+                    clicked => {
+                        if !root.dragging {
+                            root.clicked(self.mouse-x, self.mouse-y);
+                        }
+                    }
+                    scroll-event(e) => {
+                        root.scrolled(e.delta-x, e.delta-y);
+                        accept
+                    }
+                }
+            }
+        }
+    }
+}

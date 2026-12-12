@@ -1,0 +1,37 @@
+[package]
+name = "notrino-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/glarue/notrino"
+
+[features]
+# The stall tests' seams (`seams`, `fsutil::hold_folder`, `Index::begin_held_write`, `Drafts::hold_writes`) and the
+# damaged-index ones (`Index::checkpoint_file`, `Index::touch_first_page`): built for this crate's tests anyway, and for
+# the app's through its dev-dependency.
+test-seams = []
+
+[dependencies]
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+serde_yaml = "0.9"
+thiserror = "1"
+dirs = "5"
+chrono = { version = "0.4", features = ["serde"] }
+ulid = { version = "1", features = ["serde"] }
+blake3 = "1"
+pulldown-cmark = "0.13"
+unicode-normalization = "0.1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+notify = "7"
+image = { version = "0.25", default-features = false, features = ["png"] }
+png = "0.18"
+base64 = "0.22"
+similar = "2.7"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

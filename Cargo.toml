@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/notrino-core", "crates/notrino"]
+exclude = ["vendor/i-slint-backend-winit", "vendor/i-slint-core"]
+
+# Proc-macro dylibs: with a MACOSX_DEPLOYMENT_TARGET of 14.0 or so,
+# the default release strip of build deps produces dylibs dyld rejects ("mis-aligned LINKEDIT string pool")
+# on the macOS 27 toolchain, so rustc "can't find crate". Build deps don't ship; skip stripping them.
+[profile.release.build-override]
+strip = false
+
+# Slint 1.18.1's winit backend retries a frame the window is too hidden to draw on every display refresh (up to 120 Hz)
+# for as long as the window stays hidden, at about 1.3% CPU. The vendored copy waits for the window to be visible again.
+# It also lets a window's GPU memory go (its drawables, device and textures) once it has stayed hidden for 30 s, and
+# rebuilds it on the next show.
+# Drop this once upstream fixes it. See vendor/i-slint-backend-winit/NOTRINO-PATCH.md.
+[patch.crates-io]
+i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }
+# Slint 1.18.1's StyledText accepts every press, release and move in its bounds, so nothing under it can be clicked or
+# hovered, and it opens a link on each click of a double click. The vendored copy leaves an event that isn't a left
+# click or a move over a link to what is under the text, and opens a link on a single click only.
+# Drop this once upstream has it. See vendor/i-slint-core/NOTRINO-PATCH.md.
+i-slint-core = { path = "vendor/i-slint-core" }

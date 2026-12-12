@@ -1,0 +1,1004 @@
+import { Theme } from "theme.slint";
+import { BRow, BrowseBlock, LinkText, Pg } from "browse-block.slint";
+import { BHeat, HeatShade } from "browse-sidebar.slint";
+import { ContextMenu, ContextMenuSize, MenuRow } from "menu.slint";
+import { BlockEditor } from "browse-editor.slint";
+import { PieceRow, PictureAction, ColumnKey } from "column.slint";
+import { TagItem } from "popup.slint";
+
+// The six-month strip's measures: a day's cell, and the step from one to the next.
+global Strip {
+    out property <length> cell: 8px;
+    out property <length> pitch: 10px;
+}
+
+// A button on the page (the first run's, a preview's banner, the Conflicts page's): its word, set off when `primary`.
+// One of a set to pick from is `checkable`, pressed in while it is the one picked (`on`). Disabled, it is dimmed and
+// does nothing; its `tip`, if any, shows after a short hover, and is its accessible description.
+export component PageButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary;
+    in property <bool> checkable;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback clicked();
+    property <bool> tip-on;
+
+    width: t.preferred-width + 24px;
+    height: 28px;
+    border-radius: Theme.button-radius;
+    opacity: root.enabled ? 1.0 : 0.4;
+    background: !root.enabled ? (root.primary ? Theme.accent : Theme.row-hover)
+        : ta.pressed || root.on ? Theme.pressed : ta.has-hover ? Theme.hover : root.primary ? Theme.accent : Theme.row-hover;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-description: root.tip;
+    accessible-enabled: root.enabled;
+    accessible-checkable: root.checkable;
+    accessible-checked: root.on;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    ta := TouchArea {
+        clicked => { if root.enabled { root.clicked(); } }
+        changed has-hover => { if !self.has-hover { root.tip-on = false; } }
+    }
+    Timer {
+        interval: 500ms;
+        running: ta.has-hover && root.tip != "";
+        triggered => { root.tip-on = true; }
+    }
+    t := Text {
+        text: root.label;
+        color: Theme.fg;
+        font-size: 13px;
+        font-weight: root.primary || root.on ? 600 : 400;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        accessible-role: none;
+    }
+    if root.tip-on && root.tip != "": Rectangle {
+        x: 0px;
+        y: -self.height - 4px;
+        width: tt.preferred-width + 16px;
+        height: 22px;
+        background: Theme.tip-bg;
+        border-radius: 5px;
+        border-width: 1px;
+        border-color: Theme.tip-border;
+        tt := Text { x: 8px; text: root.tip; font-size: 12px; color: Theme.fg; vertical-alignment: center; accessible-role: none; }
+    }
+}
+
+// One side of a region to choose on the Conflicts page: its label ("This computer · 10:42"), then its lines in a box.
+component SideBox inherits VerticalLayout {
+    in property <string> label;
+    in property <string> text;
+
+    spacing: 4px;
+    Text { text: root.label; color: Theme.time-fg; font-size: 11px; font-weight: 600; overflow: elide; min-width: 0px; }
+    Rectangle {
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: Theme.hairline;
+        background: Theme.row-hover;
+        VerticalLayout {
+            padding: 8px;
+            Text { text: root.text; color: Theme.fg; font-size: 13px; wrap: word-wrap; min-width: 0px; }
+        }
+    }
+}
+
+// A checkbox and its label (a preview's banner): a click on either toggles it.
+component CheckBox inherits Rectangle {
+    in property <string> label;
+    in property <bool> checked;
+    callback toggled();
+
+    width: lay.preferred-width;
+    height: max(20px, lay.preferred-height);
+    accessible-role: checkbox;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggled(); }
+    ta := TouchArea { clicked => { root.toggled(); } }
+    lay := HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 14px;
+                height: 14px;
+                border-radius: 3px;
+                border-width: 1px;
+                border-color: root.checked ? Theme.fg : Theme.dim;
+                background: root.checked ? Theme.accent : ta.has-hover ? Theme.hover : transparent;
+                if root.checked: Text {
+                    text: "✓";
+                    color: Theme.fg;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+        Text { text: root.label; color: Theme.fg; font-size: 13px; vertical-alignment: center; accessible-role: none; }
+    }
+}
+
+// A dense row's mark for its note's pictures: a slot for its first picture, then the count past one ("▣ 2"), dim. In
+// the Thumbnail style (`thumbs`) the slot holds the thumbnail, rounded and cropped to fill its box, and is as wide as
+// it (or as the glyph); until it arrives, and when it can't be read, the glyph shows in its place, so nothing moves
+// when it does. In the Icon style the slot holds the picture glyph. Never an accessible element: the row says how many
+// pictures it has.
+component RowPictureMark inherits Rectangle {
+    in property <BRow> item;
+    in property <bool> thumbs;
+    property <bool> shows-thumb: root.thumbs && root.item.thumb-loaded;
+
+    width: lay.preferred-width;
+    lay := HorizontalLayout {
+        spacing: 3px;
+        Rectangle {
+            width: root.thumbs ? max(root.item.thumb-w, 12px) : 12px;
+            if root.shows-thumb: thumb := Rectangle {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: root.item.thumb-w;
+                height: root.item.thumb-h;
+                border-radius: 4px;
+                clip: true;
+                background: Theme.hover;
+                Image {
+                    width: parent.width;
+                    height: parent.height;
+                    source: root.item.thumb;
+                    image-fit: cover;
+                    accessible-role: none;
+                }
+                Rectangle { border-radius: 4px; border-width: 1px; border-color: Theme.hairline; }
+            }
+            if !root.shows-thumb: glyph := Image {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                width: 12px;
+                height: 12px;
+                source: @image-url("icons/picture.svg");
+                colorize: Theme.time-fg;
+                accessible-role: none;
+            }
+        }
+        if root.item.pictures > 1: count := Text {
+            text: root.item.pictures;
+            color: Theme.time-fg;
+            font-size: 12px;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
+
+// One row of the stream, drawn by its kind (`BRow.kind`). A click on it is `clicked(1)`, a double click `clicked(2)`, a
+// right-click `note-menu` (where, in the window); what is inside a block (links, pills, pictures) acts on its own
+// click. The block being edited (`editing`) draws as a spacer `edit-height` tall, outlined: the editor sits over it.
+component PageRow inherits Rectangle {
+    in property <BRow> item;
+    in property <bool> selected;
+    in property <bool> editing;
+    in property <length> edit-height;
+    // A dense row with pictures shows its first one's thumbnail (else the picture glyph): `RowPictureMark`.
+    in property <bool> row-thumbs;
+    callback clicked(int);
+    callback picture-clicked(int);
+    callback more-lines-clicked();
+    callback tag-clicked(int);
+    callback chip-clicked(int);
+    // A link in a block's text: its target.
+    callback link-clicked(string);
+    callback candidate-clicked(int, int);
+    callback back-chip-clicked();
+    callback linked-from-clicked(int);
+    // The add row picked, or the first run's button (`BrowseCtl::add_here`).
+    callback add-here();
+    // The selected block's pin button (`BrowseCtl::toggle_pin`). Its ⋯ or a right-click on the row (the note's menu), a
+    // pill's right-click (its menu) and its ×, and `+ tag` (`BrowseCtl::note_menu` and the rest): where, in the window.
+    callback pin-toggled();
+    callback note-menu(length, length);
+    callback pill-menu(int, length, length);
+    callback pill-removed(int);
+    callback add-tag(length, length);
+    // A preview's banner (kind 11): its checkbox is on; its buttons and its checkbox.
+    in property <bool> tag-on;
+    callback banner-make();
+    callback banner-dismiss();
+    callback banner-tag-toggled();
+    // The Conflicts page: a region's button (0 "Keep this", 1 "Keep other", 2 "Keep both"), Save, a duplicate's button
+    // (0 "Merge", 1 "Keep as separate note", 2 "Move to Trash") and Undo.
+    callback conflict-pick(int);
+    callback conflict-save();
+    callback duplicate-action(int);
+    callback merged-undo();
+    // A Recently Deleted row's button: 0 "Restore", 1 "Delete Now".
+    callback deleted-action(int);
+
+    // The rows a click selects (a note's; on the Conflicts page a copy's note, a duplicate and a merge; a note in
+    // Recently Deleted), and those it acts on (Show newer, N more, the add row, the Ghost).
+    property <bool> picks: root.item.kind == 2 || root.item.kind == 3 || root.item.kind == 5 || root.item.kind == 6
+        || root.item.kind == 14 || root.item.kind == 18 || root.item.kind == 19 || root.item.kind == 20;
+    property <bool> acts: root.item.kind == 7 || root.item.kind == 8 || root.item.kind == 12 || root.item.kind == 13;
+    // The page is wide enough for a region's two sides side by side, and a duplicate's buttons after its text.
+    property <bool> wide: root.width >= 640px;
+
+    // A dense row's pictures, as said after its text.
+    property <string> pictures-said: root.item.pictures == 1 ? ", 1 picture"
+        : root.item.pictures > 1 ? ", " + root.item.pictures + " pictures" : "";
+
+    // A list item named by its block's first line, on one line (`label`; or its own text; a dense row's, with its
+    // pictures): VoiceOver follows the selection.
+    accessible-role: list-item;
+    accessible-label: root.item.kind == 2 && root.item.lines.length > 0 ? root.item.label
+        : root.item.kind == 3 ? root.item.title + root.pictures-said : root.item.title;
+    accessible-item-selectable: root.picks;
+    accessible-item-selected: root.selected;
+    accessible-action-default => { root.clicked(1); }
+
+    // Under the row's content: a selected or hovered row's tint, and its clicks.
+    Rectangle {
+        x: Pg.side - 4px;
+        width: parent.width - 2 * Pg.side + 8px;
+        border-radius: 8px;
+        border-width: root.editing ? 1px : 0px;
+        border-color: Theme.hairline;
+        background: root.selected ? Theme.row-selected : ta.has-hover && root.picks ? Theme.row-hover : transparent;
+    }
+    ta := TouchArea {
+        clicked => { root.clicked(1); }
+        double-clicked => { root.clicked(2); }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
+                root.note-menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+
+    // A note that left the page shows faint; the block being edited, only as its spacer.
+    content := Rectangle {
+        visible: !root.editing;
+        opacity: root.item.left && (root.item.kind == 2 || root.item.kind == 3) ? 0.55 : 1.0;
+        lay := VerticalLayout {
+            padding-left: Pg.side;
+            padding-right: Pg.side;
+            // ---- the block being edited: a spacer the editor's height
+            if root.editing: Rectangle { height: root.edit-height; }
+            // ---- a month (long pages)
+            if root.item.kind == 0: Text {
+                height: self.preferred-height + 24px;
+                vertical-alignment: bottom;
+                text: root.item.title;
+                color: Theme.fg;
+                font-size: 17px;
+                font-weight: 700;
+            }
+            // ---- a day's head, with its count
+            if root.item.kind == 1: HorizontalLayout {
+                padding-top: 14px;
+                padding-bottom: 2px;
+                padding-left: Pg.inset;
+                spacing: 8px;
+                Text { text: root.item.title; color: Theme.fg; font-size: 13px; font-weight: 600; }
+                Text { horizontal-stretch: 1; text: root.item.meta; color: Theme.time-fg; font-size: 12px; vertical-alignment: center; }
+            }
+            // ---- a note block
+            if !root.editing && root.item.kind == 2: BrowseBlock {
+                block: root.item;
+                selected: root.selected;
+                pin-toggled => { root.pin-toggled(); }
+                note-menu(x, y) => { root.note-menu(x, y); }
+                pill-menu(k, x, y) => { root.pill-menu(k, x, y); }
+                pill-removed(k) => { root.pill-removed(k); }
+                add-tag(x, y) => { root.add-tag(x, y); }
+                picture-clicked(j) => { root.picture-clicked(j); }
+                more-lines-clicked => { root.more-lines-clicked(); }
+                tag-clicked(k) => { root.tag-clicked(k); }
+                chip-clicked(k) => { root.chip-clicked(k); }
+                link-clicked(l) => { root.link-clicked(l); }
+                candidate-clicked(k, m) => { root.candidate-clicked(k, m); }
+                back-chip-clicked => { root.back-chip-clicked(); }
+                linked-from-clicked(m) => { root.linked-from-clicked(m); }
+            }
+            // ---- a dense row (Rows density): its first line (it elides first), its pictures' mark, then its time and
+            // the rest, dim. With thumbnails every dense row is 32 px, the thumbnail's 22 px between 5 px above and
+            // below; else 28 px, a line of text between 6 px.
+            if !root.editing && root.item.kind == 3: HorizontalLayout {
+                padding: root.row-thumbs ? 5px : 6px;
+                padding-left: Pg.inset;
+                padding-right: Pg.inset;
+                spacing: 10px;
+                dense-title := Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    min-height: root.row-thumbs ? 22px : 0px;
+                    text: root.item.title;
+                    color: root.item.dim ? Theme.dim : Theme.fg;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.item.pictures > 0: RowPictureMark { item: root.item; thumbs: root.row-thumbs; }
+                dense-meta := Text {
+                    text: root.item.meta;
+                    color: Theme.time-fg;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 0;
+                }
+            }
+            // ---- a section's head ("Linked here", "Added later", "Recent days")
+            if root.item.kind == 4: HorizontalLayout {
+                padding-top: 20px;
+                padding-left: Pg.inset;
+                Text {
+                    text: root.item.title;
+                    color: Theme.head-fg;
+                    font-size: 11px;
+                    font-weight: 600;
+                }
+            }
+            // ---- a note that links here, and a day of the digest
+            if root.item.kind == 5 || root.item.kind == 6: VerticalLayout {
+                padding: 6px;
+                padding-left: Pg.inset;
+                padding-right: Pg.inset;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.item.title;
+                        color: Theme.fg;
+                        font-size: 13px;
+                        font-weight: root.item.kind == 6 ? 600 : 400;
+                        overflow: elide;
+                    }
+                    Text { text: root.item.meta; color: Theme.time-fg; font-size: 12px; }
+                }
+                for line in root.item.lines: Text { text: line.text; color: Theme.dim; font-size: 13px; overflow: elide; }
+            }
+            // ---- "Show newer", "N more", "Write a note here" (the add row) and "Write about this page" (the Ghost): one
+            // line, as tall as its words
+            if !root.editing && root.acts: HorizontalLayout {
+                padding: 6px;
+                padding-left: Pg.inset;
+                LinkText { text: root.item.title; clicked => { root.clicked(1); } }
+            }
+            // ---- an empty page, or the first run (its `meta` the button: the add, written in this row's place)
+            if !root.editing && root.item.kind == 9: VerticalLayout {
+                padding-top: 40px;
+                padding-left: Pg.inset;
+                spacing: 6px;
+                Text { text: root.item.title; color: Theme.dim; font-size: 15px; }
+                for line in root.item.lines: Text { min-width: 0px; text: line.text; color: Theme.dim; font-size: 13px; wrap: word-wrap; }
+                if root.item.meta != "": HorizontalLayout {
+                    alignment: start;
+                    PageButton { label: root.item.meta; clicked => { root.add-here(); } }
+                }
+            }
+            // ---- the index being rebuilt
+            if root.item.kind == 10: HorizontalLayout {
+                padding-top: 8px;
+                padding-bottom: 8px;
+                padding-left: Pg.inset;
+                Text { text: root.item.title; color: Theme.dim; font-size: 13px; }
+            }
+            // ---- a preview's banner (spec §12): what would be on the page; the checkbox for the candidate's tag (`meta`
+            // its label, none without a tag); "Make a project" and "Not a project"
+            if root.item.kind == 11: VerticalLayout {
+                padding-top: 12px;
+                padding-bottom: 8px;
+                Rectangle {
+                    border-radius: 8px;
+                    background: Theme.row-hover;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 10px;
+                        Text { min-width: 0px; text: root.item.title; color: Theme.fg; font-size: 13px; wrap: word-wrap; }
+                        if root.item.meta != "": HorizontalLayout {
+                            alignment: start;
+                            CheckBox { label: root.item.meta; checked: root.tag-on; toggled => { root.banner-tag-toggled(); } }
+                        }
+                        HorizontalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            PageButton { label: "Make a project"; primary: true; clicked => { root.banner-make(); } }
+                            PageButton { label: "Not a project"; clicked => { root.banner-dismiss(); } }
+                        }
+                    }
+                }
+            }
+            // ---- a note waiting for a choice: its title, and its sides' labels, dim
+            if root.item.kind == 14: HorizontalLayout {
+                padding-top: 12px;
+                padding-bottom: 4px;
+                padding-left: Pg.inset;
+                padding-right: Pg.inset;
+                spacing: 10px;
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: root.item.title;
+                    color: Theme.fg;
+                    font-size: 13px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+                Text {
+                    min-width: 0px;
+                    text: root.item.meta;
+                    color: Theme.time-fg;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            // ---- lines both sides have, collapsed to their count
+            if root.item.kind == 15: HorizontalLayout {
+                padding: 2px;
+                padding-left: Pg.inset;
+                Text { text: root.item.title; color: Theme.dim; font-size: 12px; }
+            }
+            // ---- a region to choose: each side's lines in a box under its label, side by side on a wide page and the
+            // right under the left otherwise; then its buttons, the one picked pressed in (no "Keep both" on the front
+            // matter's region). The boxes are placed by hand: only their height may follow the page's width (a
+            // layout's width can't).
+            if root.item.kind == 16: VerticalLayout {
+                padding: 4px;
+                padding-left: Pg.inset;
+                padding-right: Pg.inset;
+                spacing: 8px;
+                Rectangle {
+                    height: root.wide ? max(left.height, right.height) : left.height + 8px + right.height;
+                    left := SideBox {
+                        x: 0px;
+                        y: 0px;
+                        width: root.wide ? (parent.width - 10px) / 2 : parent.width;
+                        height: self.preferred-height;
+                        label: root.item.meta;
+                        text: root.item.title;
+                    }
+                    right := SideBox {
+                        x: root.wide ? left.width + 10px : 0px;
+                        y: root.wide ? 0px : left.height + 8px;
+                        width: left.width;
+                        height: self.preferred-height;
+                        label: root.item.alt-meta;
+                        text: root.item.alt;
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    PageButton { label: "Keep this"; checkable: true; on: root.item.pick == 0; clicked => { root.conflict-pick(0); } }
+                    PageButton { label: "Keep other"; checkable: true; on: root.item.pick == 1; clicked => { root.conflict-pick(1); } }
+                    if !root.item.front-matter: PageButton { label: "Keep both"; checkable: true; on: root.item.pick == 2; clicked => { root.conflict-pick(2); } }
+                }
+            }
+            // ---- Save, at the right: off until every region is picked
+            if root.item.kind == 17: HorizontalLayout {
+                alignment: end;
+                padding-top: 4px;
+                padding-bottom: 8px;
+                padding-left: Pg.inset;
+                padding-right: Pg.inset;
+                PageButton { label: "Save"; primary: true; enabled: !root.item.dim; clicked => { root.conflict-save(); } }
+            }
+            // ---- a duplicate: what it is (elided), then its buttons after it on a wide page; under it (wrapped)
+            // otherwise. Placed by hand, as a region's boxes are.
+            if root.item.kind == 18: VerticalLayout {
+                padding: 6px;
+                padding-left: Pg.inset;
+                padding-right: Pg.inset;
+                Rectangle {
+                    height: root.wide ? max(dup-text.height, dup-buttons.height) : dup-text.height + 6px + dup-buttons.height;
+                    dup-text := Text {
+                        x: 0px;
+                        y: root.wide ? (parent.height - self.height) / 2 : 0px;
+                        width: root.wide ? max(0px, parent.width - dup-buttons.width - 8px) : parent.width;
+                        height: self.preferred-height;
+                        text: root.item.title;
+                        color: Theme.fg;
+                        font-size: 13px;
+                        overflow: elide;
+                        wrap: root.wide ? TextWrap.no-wrap : TextWrap.word-wrap;
+                    }
+                    dup-buttons := HorizontalLayout {
+                        x: root.wide ? parent.width - self.width : 0px;
+                        y: root.wide ? 0px : dup-text.height + 6px;
+                        width: self.preferred-width;
+                        height: self.preferred-height;
+                        spacing: 8px;
+                        PageButton { label: "Merge"; clicked => { root.duplicate-action(0); } }
+                        PageButton { label: "Keep as separate note"; clicked => { root.duplicate-action(1); } }
+                        PageButton { label: "Move to Trash"; clicked => { root.duplicate-action(2); } }
+                    }
+                }
+            }
+            // ---- an automatic merge: what it is, and Undo, off (with its tip) once the note changed since
+            if root.item.kind == 19: HorizontalLayout {
+                padding: 6px;
+                padding-left: Pg.inset;
+                padding-right: Pg.inset;
+                spacing: 8px;
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: root.item.title;
+                    color: Theme.fg;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                PageButton {
+                    label: "Undo";
+                    enabled: !root.item.dim;
+                    tip: root.item.dim ? "The note changed since" : "";
+                    clicked => { root.merged-undo(); }
+                }
+            }
+            // ---- a note in Recently Deleted: its name, then, dim, where it's from, when it was deleted and the days
+            // it has left, its Restore and Delete Now buttons after them; while it's selected, its text under them, as
+            // plain text (nothing to type in).
+            if root.item.kind == 20: VerticalLayout {
+                padding: 6px;
+                padding-left: Pg.inset;
+                padding-right: Pg.inset;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        spacing: 2px;
+                        Text {
+                            text: root.item.title;
+                            color: Theme.fg;
+                            font-size: 13px;
+                            font-weight: 600;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.item.meta;
+                            color: Theme.time-fg;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        HorizontalLayout {
+                            spacing: 6px;
+                            PageButton { label: "Restore"; clicked => { root.deleted-action(0); } }
+                            PageButton { label: "Delete Now"; clicked => { root.deleted-action(1); } }
+                        }
+                    }
+                }
+                if root.selected && root.item.alt != "": Text {
+                    text: root.item.alt;
+                    color: Theme.fg;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}
+
+// The page (spec §7): its header (kind, title, count and range, "N linked here", a Project page's ⋯ menu, and on a long
+// page the six-month strip), then the stream of rows in a `Flickable`, and the find bar over its top right. Every row
+// sends its place in the stream (`row-geometry`) as it is laid out and whenever it moves or grows: Rust anchors the
+// scroll by row, asks for pictures near the view, and loads older notes near the end.
+export component BrowsePage inherits Rectangle {
+    in property <[BRow]> rows;
+    // The selected row, or -1.
+    in property <int> sel: -1;
+    // Dense rows show their first picture's thumbnail (else the picture glyph and its count).
+    in property <bool> row-thumbs: true;
+    in property <string> page-kind;
+    in property <string> page-title;
+    in property <string> page-meta;
+    in property <string> page-linked;
+    // The header's ⋯ menu's items (none: no ⋯ button), each off while it can't run; a preview's banner checkbox is on.
+    in property <[MenuRow]> page-menu;
+    in property <bool> banner-tag-on;
+    // The six-month strip (`heat::strip`: 26 weeks of seven days, oldest first) and whether it shows.
+    in property <[BHeat]> strip-cells;
+    in property <bool> strip-shown;
+    // The find bar (⌘F): open, its text, and its count ("2 of 3", "No matches").
+    in property <bool> find-open;
+    in-out property <string> find-query <=> find-input.text;
+    in property <string> find-count;
+    // The find bar's name, and its placeholder.
+    property <string> find-hint: "Find in page";
+    // How far down the stream is scrolled (0: its top). Rust's writes scroll it (kept within the stream); a user's
+    // scroll writes it and calls `scrolled`.
+    in-out property <length> viewport-y;
+    out property <length> visible-height: flick.height;
+    // The width of a block's text: the widest a picture shows.
+    out property <length> column-w: max(0px, flick.width - 2 * Pg.side - 2 * Pg.inset);
+    // The find bar has the keyboard.
+    out property <bool> find-focused: find-input.has-focus;
+
+    // The block being edited (`BlockEditor`): its row (-1: none) draws as a spacer as tall as the editor
+    // (`edit-height`), and the editor sits over it, at `edit-y` in the stream (Rust sets it as the row is laid out: a
+    // run asking for the keyboard must already be where it shows, or the focus is refused). The editor shows only over
+    // its row (`editor-shown`: a page without it leaves `edit-y` as it was). `edit-fixed-height` fixes the column's
+    // height (0: it grows), and `edit-conflict` shows the conflict bar. `edit-caret-moved` gives the caret's top in the
+    // stream as it moves.
+    in property <int> edit-row: -1;
+    in property <length> edit-y;
+    out property <length> edit-height: editor.height;
+    out property <bool> editor-shown: root.column-mode && root.edit-row >= 0;
+    in property <length> edit-fixed-height;
+    in property <bool> edit-conflict;
+    callback edit-caret-moved(length);
+    callback conflict-overwrite();
+    callback conflict-keep-both();
+    callback conflict-resolve();
+    // The `#` popup and the link picker in the block being edited (`BlockEditor` shows it at the caret, inside the
+    // view): open, its rows, the row selected, wide for links; a row clicked.
+    in property <bool> pick-open;
+    in property <[TagItem]> pick-items;
+    in property <int> pick-sel;
+    in property <bool> pick-wide;
+    callback pick-accept(int);
+    // The editor's column, under `NoteColumn`'s names (`BrowseWindow` re-exposes them).
+    in property <bool> column-mode;
+    in property <[PieceRow]> pieces;
+    in property <bool> read-only;
+    out property <int> focused-run: editor.focused-run;
+    out property <int> run-caret: editor.run-caret;
+    out property <int> run-anchor: editor.run-anchor;
+    out property <bool> column-has-keyboard: editor.has-keyboard;
+    out property <bool> column-menu-open: editor.menu-open;
+    out property <bool> column-dragging: editor.dragging;
+    callback run-edited <=> editor.run-edited;
+    callback run-focused <=> editor.run-focused;
+    callback picture-clicked <=> editor.picture-clicked;
+    callback picture-menu <=> editor.picture-menu;
+    callback picture-action <=> editor.picture-action;
+    callback run-caret-moved <=> editor.run-caret-moved;
+    callback column-key <=> editor.column-key;
+    callback column-typed <=> editor.column-typed;
+    callback picture-drag <=> editor.picture-drag;
+    callback picture-dropped <=> editor.picture-dropped;
+    callback picture-resizing <=> editor.picture-resizing;
+    callback picture-resized <=> editor.picture-resized;
+    in property <length> files-y <=> editor.files-y;
+    callback files-hover <=> editor.files-hover;
+    public function focus-run(i: int, at: int) { editor.focus-run(i, at); }
+    public function focus-column() { editor.focus-column(); }
+    public function caret-point(i: int, at: int) -> Point { editor.caret-point(i, at) }
+    public function row-height(i: int) -> length { editor.row-height(i) }
+    public function line-top(i: int, at: int) -> length { editor.line-top(i, at) }
+    public function reset-column() { editor.reset(); }
+    public function renumber-run(i: int, caret: int) { editor.renumber(i, caret); }
+    public function column-keyboard-left() { editor.keyboard-left(); }
+    public function show-picture-menu() { editor.show-picture-menu(); }
+    // The caret's top in the stream, while the editor has the keyboard.
+    property <length> edit-caret: root.edit-y + editor.caret-y;
+    changed edit-caret => {
+        if root.column-mode && editor.has-keyboard {
+            root.edit-caret-moved(self.edit-caret);
+        }
+    }
+
+    callback row-clicked(int, int);
+    callback row-geometry(int, length, length);
+    callback scrolled();
+    callback column-resized();
+    callback chip-clicked(int, int);
+    // A link in a block's text (row, target).
+    callback link-clicked(int, string);
+    callback candidate-clicked(int, int, int);
+    callback tag-clicked(int, int);
+    callback block-picture-clicked(int, int);
+    callback more-lines-clicked(int);
+    callback linked-jump();
+    callback back-chip-clicked(int);
+    callback linked-from-clicked(int, int);
+    // The add row picked, or the first run's button. The selected block's pin button (its row). A note's menu (⋯, or a
+    // right-click on its row), a pill's menu and its × (row, and the pill's tag by its index in the note's tags:
+    // `BRow.tag-indexes`), `+ tag` (row): where, in the window.
+    callback add-here();
+    callback pin-toggled(int);
+    callback note-menu(int, length, length);
+    callback pill-menu(int, int, length, length);
+    callback pill-removed(int, int);
+    callback add-tag(int, length, length);
+    // A strip cell clicked (its index in `strip-cells`); the find bar's text changed.
+    callback strip-clicked(int);
+    callback find-edited(string);
+    // A preview's banner: its buttons and its checkbox. An item of the header's ⋯ menu (its index in `page-menu`), and
+    // where, in the window, what it opens goes: under the ⋯ button.
+    callback banner-make();
+    callback banner-dismiss();
+    callback banner-tag-toggled();
+    callback page-menu-pick(int, length, length);
+    // The Conflicts page's buttons, by their row's key: a region's pick (0 "Keep this", 1 "Keep other", 2 "Keep both"),
+    // Save, a duplicate's action (0 "Merge", 1 "Keep as separate note", 2 "Move to Trash") and Undo.
+    callback conflict-pick(string, int);
+    callback conflict-save(string);
+    callback duplicate-action(string, int);
+    callback merged-undo(string);
+    // A Recently Deleted row's button, by its row's key: 0 "Restore", 1 "Delete Now".
+    callback deleted-action(string, int);
+
+    // Gives the find bar the keyboard, its text selected (`select`) or its caret where it was.
+    public function focus-find(select: bool) {
+        find-input.focus();
+        if select {
+            find-input.select-all();
+        }
+    }
+
+    background: Theme.card;
+    // Where the stream shows: Rust's place kept within the stream (its end at the foot of the view at most), followed
+    // as either changes (rows laid out later can let a place show that didn't fit yet).
+    property <length> shown-y: max(0px, min(root.viewport-y, flick.content-height - flick.height));
+    changed shown-y => { flick.content-y = -root.shown-y; }
+    changed column-w => { root.column-resized(); }
+
+    VerticalLayout {
+        // ---- the header
+        header := VerticalLayout {
+            padding-left: Pg.side + Pg.inset;
+            padding-right: Pg.side + Pg.inset;
+            padding-top: 16px;
+            padding-bottom: 8px;
+            spacing: 2px;
+            Text {
+                text: root.page-kind.to-uppercase();
+                color: Theme.head-fg;
+                font-size: 11px;
+                font-weight: 600;
+                letter-spacing: 0.6px;
+            }
+            HorizontalLayout {
+                spacing: 12px;
+                Text {
+                    text: root.page-title;
+                    color: Theme.fg;
+                    font-size: 22px;
+                    font-weight: 700;
+                    overflow: elide;
+                    horizontal-stretch: 0;
+                }
+                Text {
+                    text: root.page-meta;
+                    color: Theme.time-fg;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                if root.page-linked != "": LinkText {
+                    horizontal-stretch: 0;
+                    text: root.page-linked;
+                    font-size: 12px;
+                    clicked => { root.linked-jump(); }
+                }
+                // ---- the ⋯ menu (a Project page's, a Tag page's, the bulk tag items): its items under the button,
+                // right-aligned to it, a separator above an item that asks for one
+                if root.page-menu.length > 0: more := Rectangle {
+                    horizontal-stretch: 0;
+                    width: 28px;
+                    height: 24px;
+                    border-radius: Theme.button-radius;
+                    background: more-ta.pressed ? Theme.pressed : more-ta.has-hover ? Theme.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: "More actions";
+                    accessible-action-default => { menu-pop.show(); }
+                    more-ta := TouchArea { clicked => { menu-pop.show(); } }
+                    Text {
+                        text: "⋯";
+                        color: Theme.fg;
+                        font-size: 16px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        accessible-role: none;
+                    }
+                    menu-size := ContextMenuSize { rows: root.page-menu; }
+                    menu-pop := PopupWindow {
+                        x: parent.width - self.width;
+                        y: parent.height + 4px;
+                        width: 220px;
+                        height: menu-size.menu-h;
+                        ContextMenu {
+                            rows: root.page-menu;
+                            pick(i) => {
+                                root.page-menu-pick(i, more.absolute-position.x,
+                                    more.absolute-position.y + more.height + 4px);
+                            }
+                        }
+                    }
+                }
+            }
+            // ---- the six-month strip (a Tag, App or Project page of many notes): a week a column, Sunday on top,
+            // shaded as the heat map is; one outline around the weeks on screen. A click on a day jumps the page to it.
+            if root.strip-shown: HorizontalLayout {
+                alignment: start;
+                padding-top: 8px;
+                Rectangle {
+                    width: 26 * Strip.pitch;
+                    height: 7 * Strip.pitch;
+                    for c[i] in root.strip-cells: Rectangle {
+                        x: floor(i / 7) * Strip.pitch + (Strip.pitch - Strip.cell) / 2;
+                        y: mod(i, 7) * Strip.pitch + (Strip.pitch - Strip.cell) / 2;
+                        width: Strip.cell;
+                        height: Strip.cell;
+                        border-radius: 2px;
+                        opacity: c.inert ? 0.4 : 1.0;
+                        background: HeatShade.of(c.level);
+                    }
+                    // A week on screen draws its top and foot, and a side where the weeks on screen end.
+                    for w in 26: Rectangle {
+                        property <bool> before: w > 0 && root.strip-cells[(w - 1) * 7].in-view;
+                        property <bool> after: w < 25 && root.strip-cells[(w + 1) * 7].in-view;
+                        x: w * Strip.pitch;
+                        y: 0px;
+                        width: Strip.pitch;
+                        height: 7 * Strip.pitch;
+                        visible: root.strip-cells[w * 7].in-view;
+                        Rectangle { y: 0px; height: 1px; background: Theme.dim; }
+                        Rectangle { y: parent.height - 1px; height: 1px; background: Theme.dim; }
+                        if !before: Rectangle { x: 0px; width: 1px; background: Theme.dim; }
+                        if !after: Rectangle { x: parent.width - 1px; width: 1px; background: Theme.dim; }
+                    }
+                    TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.strip-clicked(min(25, max(0, floor(self.mouse-x / Strip.pitch))) * 7 + min(6, max(0, floor(self.mouse-y / Strip.pitch))));
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.hairline; }
+
+        // ---- the stream
+        flick := Flickable {
+            vertical-stretch: 1;
+            content-height: max(self.height, end.y + 24px);
+            // While a block is edited, a mouse drag is the editor's (a picture moved or resized, text selected), never
+            // the page's pan; the wheel and the trackpad still scroll it.
+            mouse-drag-pan-enabled: !root.column-mode;
+            flicked => {
+                root.viewport-y = -self.content-y;
+                root.scrolled();
+            }
+            lay := VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: flick.width;
+                height: self.preferred-height;
+                alignment: start;
+                padding-top: 4px;
+                padding-bottom: 24px;
+                for item[i] in root.rows: PageRow {
+                    item: item;
+                    selected: i == root.sel;
+                    editing: i == root.edit-row;
+                    edit-height: root.edit-height;
+                    row-thumbs: root.row-thumbs;
+                    tag-on: root.banner-tag-on;
+                    init => { root.row-geometry(i, self.y, self.height); }
+                    changed y => { root.row-geometry(i, self.y, self.height); }
+                    changed height => { root.row-geometry(i, self.y, self.height); }
+                    clicked(n) => { root.row-clicked(i, n); }
+                    picture-clicked(j) => { root.block-picture-clicked(i, j); }
+                    more-lines-clicked => { root.more-lines-clicked(i); }
+                    tag-clicked(k) => { root.tag-clicked(i, k); }
+                    chip-clicked(k) => { root.chip-clicked(i, k); }
+                    link-clicked(l) => { root.link-clicked(i, l); }
+                    candidate-clicked(k, m) => { root.candidate-clicked(i, k, m); }
+                    back-chip-clicked => { root.back-chip-clicked(i); }
+                    linked-from-clicked(m) => { root.linked-from-clicked(i, m); }
+                    add-here => { root.add-here(); }
+                    pin-toggled => { root.pin-toggled(i); }
+                    note-menu(x, y) => { root.note-menu(i, x, y); }
+                    pill-menu(k, x, y) => { root.pill-menu(i, k, x, y); }
+                    pill-removed(k) => { root.pill-removed(i, k); }
+                    add-tag(x, y) => { root.add-tag(i, x, y); }
+                    banner-make => { root.banner-make(); }
+                    banner-dismiss => { root.banner-dismiss(); }
+                    banner-tag-toggled => { root.banner-tag-toggled(); }
+                    conflict-pick(p) => { root.conflict-pick(item.key, p); }
+                    conflict-save => { root.conflict-save(item.key); }
+                    duplicate-action(a) => { root.duplicate-action(item.key, a); }
+                    merged-undo => { root.merged-undo(item.key); }
+                    deleted-action(a) => { root.deleted-action(item.key, a); }
+                }
+                // The rows' end, where the layout put it (`preferred-height` measures a wrapped row as one line).
+                end := Rectangle { height: 0px; }
+            }
+            // ---- the block being edited, over its row's spacer
+            editor := BlockEditor {
+                x: Pg.side + Pg.inset - 6px;
+                y: root.edit-y;
+                width: root.column-w + 6px;
+                visible: root.editor-shown;
+                pieces: root.pieces;
+                read-only: root.read-only;
+                conflict: root.edit-conflict;
+                fixed-height: root.edit-fixed-height;
+                view-top: root.viewport-y - root.edit-y;
+                view-bottom: root.viewport-y + flick.height - root.edit-y;
+                pick-open: root.pick-open;
+                pick-items: root.pick-items;
+                pick-sel: root.pick-sel;
+                pick-wide: root.pick-wide;
+                pick-accept(i) => { root.pick-accept(i); }
+                overwrite => { root.conflict-overwrite(); }
+                keep-both => { root.conflict-keep-both(); }
+                resolve => { root.conflict-resolve(); }
+            }
+        }
+    }
+
+    // ---- the find bar (⌘F), over the stream's top right, under the header (whose "N linked here" stays clickable): its
+    // text and its count. A click on it goes no further. Rust opens it, steps through the matches (Enter, ⌘G, ⇧⌘G) and
+    // closes it (Esc).
+    findbar := Rectangle {
+        x: parent.width - self.width - Pg.side;
+        y: header.height + 1px + 8px;
+        width: 280px;
+        height: 30px;
+        visible: root.find-open;
+        background: Theme.tip-bg;
+        border-radius: Theme.button-radius;
+        border-width: 1px;
+        border-color: Theme.tip-border;
+        TouchArea { }
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            spacing: 8px;
+            Rectangle {
+                horizontal-stretch: 1;
+                // Closed, it is disabled: Tab passes it by.
+                find-input := TextInput {
+                    width: parent.width;
+                    height: parent.height;
+                    enabled: root.find-open;
+                    vertical-alignment: center;
+                    single-line: true;
+                    color: Theme.fg;
+                    font-size: 13px;
+                    selection-background-color: Theme.selection;
+                    selection-foreground-color: Theme.fg;
+                    accessible-label: root.find-hint;
+                    edited => { root.find-edited(self.text); }
+                }
+                if find-input.text == "" && find-input.preedit-text == "": Text {
+                    width: parent.width;
+                    text: root.find-hint;
+                    color: Theme.placeholder;
+                    font-size: 13px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    accessible-role: none;
+                }
+            }
+            Text {
+                horizontal-stretch: 0;
+                text: root.find-count;
+                color: Theme.placeholder;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+    }
+}

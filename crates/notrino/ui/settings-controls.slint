@@ -1,0 +1,1255 @@
+import { Theme } from "theme.slint";
+import { PreviewTheme } from "preview-theme.slint";
+import { LineEdit } from "std-widgets.slint";
+
+// The settings controls, hand-rolled on `Theme` (std widgets draw Fluent's colors, not ours), and `SettingEditor`, the
+// one place a control is drawn. Every control carries its row's label as its accessible label (VoiceOver and the tests
+// find it by that) and the row's help as its description; the row's own label and help texts are not accessibility
+// nodes, so the label is spoken once.
+
+// What `SettingEditor` draws for a row. `settings::rows::kind_of` maps every registry `Kind` to one.
+export enum SettingKind { toggle, choice, slider, stepper, color, palette, action, hotkey, folder }
+
+export struct SettingChoice { id: string, label: string }
+
+// One of a color editor's swatches: a built-in palette's value for the row's role (or `auto`, Text's Auto) in `hex`,
+// and in `color` that value as it would show.
+export struct Swatch { color: color, hex: string }
+
+// A built-in palette: its name and its five role colors (bg, text, accent, highlight, tag) for the edit slot.
+export struct PaletteCard { id: string, name: string, swatches: [color] }
+
+// One registry row as the window shows it (`settings::rows::rows`). `value` is the store's string for it. A range has
+// `num`, `min`, `max`, `step` and `unit`; a choice `choices`; an action its button text in `action`. A color has
+// `color` (as displayed, made readable), `rgb` and `hsl` (the numbers of `value`, the stored pick; for Auto, of the
+// color Auto shows), `swatches` (the built-in palettes' values for this role, as they would show) and `adjusted`
+// (`color` is not the pick). A shortcut has `display` (how it reads), `can-clear` (it may be none) and `recording` (its
+// next chord is being taken). A folder has `display` (its path, home as `~`). `relaunch`: the value changed, and the
+// running app keeps the one it launched with until a relaunch. `overridden`: a color overridden by the active palette,
+// the palette row when the active palette has any override, anything else not at its default. `warn`: the line under
+// the row (for a color, only a gate that still fails). `h` is the row's height in the Ledger.
+export struct SettingRow {
+    id: string,
+    group: int,
+    kind: SettingKind,
+    label: string,
+    help: string,
+    value: string,
+    num: float,
+    min: float,
+    max: float,
+    step: float,
+    unit: string,
+    choices: [SettingChoice],
+    action: string,
+    color: color,
+    rgb: [int],
+    hsl: [int],
+    swatches: [Swatch],
+    display: string,
+    can-clear: bool,
+    recording: bool,
+    relaunch: bool,
+    overridden: bool,
+    warn: string,
+    adjusted: bool,
+    zone: int,
+    expanded: bool,
+    h: length,
+}
+
+// Settings text that repeats or decorates a control's label. `Tx` is silent by default (`accessible-role: none`); each
+// use that should be read states `accessible-role: text` (the sheet's title and detail, the section headers, the
+// sidebar's version, the About card's lines).
+export component Tx inherits Text {
+    font-family: Theme.font;
+    font-size: 13px;
+    letter-spacing: self.font-size * Theme.tracking;
+    color: Theme.fg;
+    vertical-alignment: center;
+    accessible-role: none;
+}
+
+// A plain button: its text, or `label` as its accessible name.
+export component TextButton inherits Rectangle {
+    in property <string> text;
+    in property <string> label: root.text;
+    in property <string> help;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 24px;
+    border-radius: Theme.button-radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: root.enabled && ta.pressed ? Theme.pressed : root.enabled && ta.has-hover ? Theme.hover : Theme.row-hover;
+    opacity: root.enabled ? 1 : 0.4;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-description: root.help;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        Tx {
+            text: root.text;
+            font-size: 12px;
+            accessible-role: none;
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A link: its text in the link color, read and pressed as a button the way a `TextButton` is (its text its name, its
+// default action its click).
+export component LinkButton inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+
+    width: link-text.preferred-width;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    link-text := Tx {
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        font-size: 11px;
+        color: Theme.blue;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// On/off, 34 × 20; the knob slides in 120 ms. Emits the new state.
+component Switch inherits Rectangle {
+    in property <bool> on;
+    in property <string> label;
+    in property <string> help;
+    callback toggled(bool);
+
+    width: 34px;
+    height: 20px;
+    border-radius: self.height / 2;
+    background: root.on ? Theme.selection : Theme.pressed;
+    animate background { duration: 120ms; }
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-description: root.help;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => {
+        root.toggled(!root.on);
+    }
+
+    Rectangle {
+        x: root.on ? root.width - self.width - 2px : 2px;
+        y: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: self.height / 2;
+        background: Theme.fg;
+        animate x { duration: 120ms; easing: ease-in-out; }
+    }
+
+    TouchArea {
+        clicked => {
+            root.toggled(!root.on);
+        }
+    }
+}
+
+// One button per choice, the current one filled. Each button's accessible label is "<label>: <choice label>". Picking
+// the current choice again emits nothing.
+component Segmented inherits Rectangle {
+    in property <[SettingChoice]> choices;
+    in property <string> current;
+    in property <string> label;
+    in property <string> help;
+    callback picked(string);
+
+    height: 24px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: Theme.row-hover;
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        for c in root.choices: Rectangle {
+            border-radius: 4px;
+            background: c.id == root.current ? Theme.selection : ta.has-hover ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: root.label + ": " + c.label;
+            accessible-description: root.help;
+            accessible-checkable: true;
+            accessible-checked: c.id == root.current;
+            accessible-action-default => {
+                if c.id != root.current {
+                    root.picked(c.id);
+                }
+            }
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                Tx {
+                    text: c.label;
+                    font-size: 12px;
+                    accessible-role: none;
+                }
+            }
+
+            ta := TouchArea {
+                clicked => {
+                    if c.id != root.current {
+                        root.picked(c.id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A 160 px track and "<n> <unit>". A press or a drag emits each snapped value it reaches; increment and decrement move
+// one step. While dragging it shows the value it last emitted, else the stored one.
+component Slider inherits Rectangle {
+    in property <float> value;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <float> step: 1;
+    in property <string> unit;
+    in property <string> label;
+    in property <string> help;
+    callback changed(float);
+
+    property <float> last;
+    property <float> shown: ta.pressed ? root.last : root.value;
+    property <string> number: root.shown;
+    property <string> text: root.unit == "" ? root.number : root.number + " " + root.unit;
+    property <float> frac: clamp((root.shown - root.minimum) / (root.maximum - root.minimum), 0, 1);
+    property <length> knob: 14px;
+
+    function emit(v: float) {
+        let n = clamp(root.minimum + round((v - root.minimum) / root.step) * root.step, root.minimum, root.maximum);
+        if n != root.last {
+            root.last = n;
+            root.changed(n);
+        }
+    }
+    function nudge(steps: float) {
+        root.last = root.value;
+        root.emit(root.value + steps * root.step);
+    }
+    function drag-to(x: length) {
+        root.emit(root.minimum + clamp((x - root.knob / 2) / (track.width - root.knob), 0, 1) * (root.maximum - root.minimum));
+    }
+
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-description: root.help;
+    accessible-value: root.text;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.step;
+    accessible-action-increment => {
+        root.nudge(1);
+    }
+    accessible-action-decrement => {
+        root.nudge(-1);
+    }
+    accessible-action-set-value(v) => {
+        if v.is-float() {
+            root.last = root.value;
+            root.emit(v.to-float());
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 10px;
+        track := Rectangle {
+            width: 160px;
+            height: 20px;
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.pressed;
+            }
+
+            Rectangle {
+                x: 0;
+                y: (parent.height - self.height) / 2;
+                width: root.knob / 2 + root.frac * (track.width - root.knob);
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.selection;
+            }
+
+            Rectangle {
+                x: root.frac * (track.width - self.width);
+                y: (parent.height - self.height) / 2;
+                width: root.knob;
+                height: root.knob;
+                border-radius: self.height / 2;
+                background: Theme.fg;
+            }
+
+            ta := TouchArea {
+                pointer-event(e) => {
+                    if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+                        root.last = root.value;
+                        root.drag-to(self.mouse-x);
+                    }
+                }
+                moved => {
+                    if self.pressed {
+                        root.drag-to(self.mouse-x);
+                    }
+                }
+            }
+        }
+
+        Tx {
+            min-width: 52px;
+            text: root.text;
+            color: Theme.dim;
+            accessible-role: none;
+        }
+    }
+}
+
+component StepButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 20px;
+    border-radius: 4px;
+    background: root.enabled && ta.pressed ? Theme.pressed : root.enabled && ta.has-hover ? Theme.hover : transparent;
+    opacity: root.enabled ? 1 : 0.4;
+    Tx {
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        horizontal-alignment: center;
+        accessible-role: none;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// − value +. Increment and decrement (and the two buttons) move one step, within the range.
+component Stepper inherits Rectangle {
+    in property <float> value;
+    in property <float> minimum;
+    in property <float> maximum;
+    in property <float> step: 1;
+    in property <string> unit;
+    in property <string> label;
+    in property <string> help;
+    callback changed(float);
+
+    property <string> number: root.value;
+    property <string> text: root.unit == "" ? root.number : root.number + " " + root.unit;
+
+    function bump(steps: float) {
+        let n = clamp(root.value + steps * root.step, root.minimum, root.maximum);
+        if n != root.value {
+            root.changed(n);
+        }
+    }
+
+    height: 24px;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: Theme.row-hover;
+    accessible-role: spinbox;
+    accessible-label: root.label;
+    accessible-description: root.help;
+    accessible-value: root.text;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    accessible-value-step: root.step;
+    accessible-action-increment => {
+        root.bump(1);
+    }
+    accessible-action-decrement => {
+        root.bump(-1);
+    }
+
+    HorizontalLayout {
+        padding: 2px;
+        spacing: 2px;
+        StepButton {
+            text: "−";
+            enabled: root.value > root.minimum;
+            clicked => {
+                root.bump(-1);
+            }
+        }
+
+        Tx {
+            min-width: 60px;
+            text: root.text;
+            horizontal-alignment: center;
+            accessible-role: none;
+        }
+
+        StepButton {
+            text: "+";
+            enabled: root.value < root.maximum;
+            clicked => {
+                root.bump(1);
+            }
+        }
+    }
+}
+
+// A shortcut row's field, 150 × 24 in `TextButton`'s look: the shortcut as it reads, or while `recording` the prompt,
+// dim, in an accent outline. A click (or VoiceOver's press) asks to record a new one, or while recording to stop.
+component HotkeyField inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    in property <string> help;
+    in property <bool> recording;
+    property <string> shown: root.recording ? "Type a shortcut…" : root.text;
+    callback clicked();
+
+    width: 150px;
+    height: 24px;
+    border-radius: Theme.button-radius;
+    border-width: 1px;
+    border-color: root.recording ? Theme.accent : Theme.hairline;
+    background: ta.pressed ? Theme.pressed : ta.has-hover ? Theme.hover : Theme.row-hover;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-value: root.shown;
+    accessible-description: root.help;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    Tx {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        text: root.shown;
+        color: root.recording ? Theme.dim : Theme.fg;
+        font-size: 12px;
+        horizontal-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+
+    ta := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A folder row's control: the path as it reads (home as `~`), 120 px and elided, then "Choose…" (the system's folder
+// dialog) and "Reveal" (the folder in the file manager). VoiceOver reads the path, and each button as "<label>: Choose…"
+// or "<label>: Reveal", with the row's help on Choose…. (At 150 px the row's help would wrap to three lines.)
+component FolderField inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    in property <string> help;
+    callback choose();
+    callback reveal();
+
+    HorizontalLayout {
+        spacing: 8px;
+        cross-axis-alignment: center;
+        Text {
+            width: 120px;
+            text: root.text;
+            color: Theme.fg;
+            font-family: Theme.font;
+            font-size: 12px;
+            letter-spacing: self.font-size * Theme.tracking;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: AccessibleRole.text;
+            accessible-label: root.text;
+        }
+
+        TextButton {
+            text: "Choose…";
+            label: root.label + ": Choose…";
+            help: root.help;
+            clicked => {
+                root.choose();
+            }
+        }
+
+        TextButton {
+            text: "Reveal";
+            label: root.label + ": Reveal";
+            clicked => {
+                root.reveal();
+            }
+        }
+    }
+}
+
+// The 28 × 20 swatch of a color row; it opens and closes the row's color editor.
+component ColorWell inherits Rectangle {
+    in property <color> fill;
+    in property <string> label;
+    in property <string> help;
+    in property <bool> expanded;
+    callback clicked();
+
+    width: 28px;
+    height: 20px;
+    border-radius: 4px;
+    border-width: root.expanded ? 2px : 1px;
+    border-color: root.expanded ? Theme.fg : Theme.hairline;
+    background: root.fill;
+    accessible-role: button;
+    accessible-label: root.label + " color";
+    accessible-description: root.help;
+    accessible-expandable: true;
+    accessible-expanded: root.expanded;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// The open color editor's map (Photoshop's HSB): a 200 × 140 square of saturation (left to right) by brightness (full
+// at the top) for the hue it holds, and 8 px to its right a 16 px strip of hue (0° at the top, 360° at the bottom). A
+// ring marks the stored pick (`rgb`: an adjusted color's ring stays at the pick) on the square, a bar its hue on the
+// strip. A press, each move and the release emit `hsv:h,s,v` (up to two decimals) for the point, clamped to the area,
+// the release with `done`; the press grabs the pointer, so moves and the release outside still arrive. The map holds
+// the hue and saturation it shows and takes them from the stored color when that changes with no drag under way and
+// they don't already make it (8-bit, give or take one: the strip's bottom stays 360, not red's 0, and a dark pick's
+// hue isn't re-read from its few levels), except that it keeps the hue through gray or black (saturation or brightness
+// 0) and the saturation through black, so a drag through either never snaps the square to red. Not an accessibility
+// node: the fields are the keyboard's and VoiceOver's way in.
+component ColorMap inherits Rectangle {
+    // The stored pick's red, green and blue (0-255).
+    in property <[int]> rgb;
+    // A press in the square or the strip is being dragged.
+    out property <bool> dragging;
+    callback dragged(string, bool);
+
+    property <color> stored: Colors.rgb(root.rgb[0], root.rgb[1], root.rgb[2]); // theme-lint: allow (color map)
+    // Hue 0-360, saturation 0-1; the brightness (0-1) is the stored color's.
+    property <float> hue;
+    property <float> sat;
+    property <float> val: root.stored.to-hsv().value;
+    // The ring is black on a light pick, white on a dark one.
+    property <bool> light: 0.299 * root.stored.red + 0.587 * root.stored.green + 0.114 * root.stored.blue > 128;
+
+    // Takes the hue and saturation from the stored color, unless they already make it.
+    function take() {
+        let held = Colors.hsv(root.hue, root.sat, root.val); // theme-lint: allow (color map)
+        if abs(held.red - root.stored.red) > 1 || abs(held.green - root.stored.green) > 1
+            || abs(held.blue - root.stored.blue) > 1 {
+            root.read();
+        }
+    }
+    // Reads the hue and saturation from the stored color, keeping the hue through gray or black and the saturation
+    // through black.
+    function read() {
+        let c = root.stored.to-hsv();
+        if c.value > 0 {
+            if c.saturation > 0 {
+                root.hue = c.hue;
+            }
+            root.sat = c.saturation;
+        }
+    }
+    function two-places(n: float) -> float {
+        return round(n * 100) / 100;
+    }
+    // Emits the held hue and saturation at brightness `v`.
+    function send(v: float, done: bool) {
+        let hsv = root.two-places(root.hue) + "," + root.two-places(root.sat * 100) + "," + root.two-places(v * 100);
+        root.dragged("hsv:" + hsv, done);
+    }
+    // The point `x`, `y` of the square (`w` × `h`).
+    function square-at(x: length, y: length, w: length, h: length, done: bool) {
+        root.sat = clamp(x / w, 0, 1);
+        root.send(1 - clamp(y / h, 0, 1), done);
+    }
+    // The point `y` of the strip (`h` tall).
+    function strip-at(y: length, h: length, done: bool) {
+        root.hue = clamp(y / h, 0, 1) * 360;
+        root.send(root.val, done);
+    }
+
+    // Nothing is held yet: a near-gray pick's hue (Auto's text, say) is read, though gray at hue 0 is within one of it.
+    init => {
+        root.read();
+    }
+    changed stored => {
+        if !root.dragging {
+            root.take();
+        }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        square := Rectangle {
+            width: 200px;
+            height: 140px;
+            border-radius: 4px;
+            background: Colors.hsv(root.hue, 1, 1); // theme-lint: allow (color map)
+            accessible-role: none;
+            Rectangle {
+                border-radius: parent.border-radius;
+                background: @linear-gradient(90deg, #ffffff 0%, #ffffff00 100%); // theme-lint: allow (color map)
+            }
+
+            Rectangle {
+                border-radius: parent.border-radius;
+                background: @linear-gradient(180deg, #00000000 0%, #000000 100%); // theme-lint: allow (color map)
+            }
+
+            Rectangle {
+                border-radius: parent.border-radius;
+                border-width: 1px;
+                border-color: Theme.hairline;
+            }
+
+            Rectangle {
+                x: root.sat * parent.width - self.width / 2;
+                y: (1 - root.val) * parent.height - self.height / 2;
+                width: 10px;
+                height: 10px;
+                border-radius: 5px;
+                border-width: 2px;
+                border-color: root.light ? black : white; // theme-lint: allow (color map)
+            }
+
+            TouchArea {
+                pointer-event(e) => {
+                    if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                        root.dragging = true;
+                        root.square-at(self.mouse-x, self.mouse-y, self.width, self.height, false);
+                    } else if root.dragging && e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
+                        root.square-at(self.mouse-x, self.mouse-y, self.width, self.height, true);
+                        root.dragging = false;
+                    } else if root.dragging && e.kind == PointerEventKind.cancel {
+                        root.send(root.val, true);
+                        root.dragging = false;
+                    }
+                }
+                moved => {
+                    if root.dragging {
+                        root.square-at(self.mouse-x, self.mouse-y, self.width, self.height, false);
+                    }
+                }
+            }
+        }
+
+        strip := Rectangle {
+            width: 16px;
+            height: 140px;
+            border-radius: 4px;
+            // Red, yellow, green, cyan, blue, magenta and back to red.
+            background: @linear-gradient(180deg, #f00 0%, #ff0 16.667%, #0f0 33.333%, #0ff 50%, #00f 66.667%, #f0f 83.333%, #f00 100%); // theme-lint: allow (color map)
+            accessible-role: none;
+            Rectangle {
+                border-radius: parent.border-radius;
+                border-width: 1px;
+                border-color: Theme.hairline;
+            }
+
+            // The bar: white, outlined so it reads on the light hues too.
+            bar := Rectangle {
+                y: root.hue / 360 * parent.height - self.height / 2;
+                height: 8px;
+                border-radius: 3px;
+                border-width: 1px;
+                border-color: #00000080; // theme-lint: allow (color map)
+                Rectangle {
+                    x: 1px;
+                    y: 1px;
+                    width: parent.width - 2px;
+                    height: parent.height - 2px;
+                    border-radius: 2px;
+                    border-width: 2px;
+                    border-color: white; // theme-lint: allow (color map)
+                }
+            }
+
+            TouchArea {
+                pointer-event(e) => {
+                    if e.button == PointerEventButton.left && e.kind == PointerEventKind.down {
+                        root.dragging = true;
+                        root.strip-at(self.mouse-y, self.height, false);
+                    } else if root.dragging && e.button == PointerEventButton.left && e.kind == PointerEventKind.up {
+                        root.strip-at(self.mouse-y, self.height, true);
+                        root.dragging = false;
+                    } else if root.dragging && e.kind == PointerEventKind.cancel {
+                        root.send(root.val, true);
+                        root.dragging = false;
+                    }
+                }
+                moved => {
+                    if root.dragging {
+                        root.strip-at(self.mouse-y, self.height, false);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The open color editor: the map (`ColorMap`; its drag leaves through `dragged`), the hex, the three numbers as RGB or
+// HSL, and as swatches the built-in palettes' values for this role, as they would show (Text's Auto first, an `A` on
+// its tile). A field emits on Return and when it is left (`#rrggbb`, `rgb:r,g,b` or `hsl:h,s,l`), and a swatch emits
+// its hex, but only what differs from the stored color: an untouched field would pin an override equal to it (and HSL's
+// rounded numbers would shift it). Leaving doesn't commit while the window is inactive (an app switch takes the focus
+// and gives it back; macOS keeps the editing), nor while the map is dragged (its press has committed). After an accept
+// (and whenever the setting changes) every field shows the stored color again, so a refused value does not linger.
+// Opaque only.
+component ColorFields inherits Rectangle {
+    in property <SettingRow> setting;
+    // The window is the active one (`SettingsWindow.window-active`).
+    in property <bool> window-active: true;
+    callback changed(string);
+    callback dragged(string, bool);
+
+    property <bool> hsl;
+    property <[int]> nums: root.hsl ? root.setting.hsl : root.setting.rgb;
+    // Leaving a field commits it now: the window is active and the map isn't being dragged.
+    property <bool> leaving-commits: root.window-active && !map.dragging;
+
+    function sync() {
+        hex.text = root.setting.value;
+        n0.text = root.nums[0];
+        n1.text = root.nums[1];
+        n2.text = root.nums[2];
+    }
+    // A swatch: its hex, unless the row already has that color.
+    function use(hex: string) {
+        if hex != root.setting.value {
+            root.changed(hex);
+        }
+    }
+    // The hex field. A pasted bare hex (`39FF14`, `abc`) gets its `#`; `rgb:` and `hsl:` pass through.
+    function accept-hex(text: string) {
+        let t = text.replace-all(" ", "");
+        let bare = !t.starts-with("#") && !t.starts-with("rgb:") && !t.starts-with("hsl:")
+            && (t.character-count == 3 || t.character-count == 6);
+        let v = bare ? "#" + t : t;
+        if v.to-lowercase() != root.setting.value {
+            root.changed(v);
+        }
+        root.sync();
+    }
+    // A number field's text is not the stored number (or not a number at all).
+    function differs(text: string, n: int) -> bool {
+        return !text.is-float() || text.to-float() != n;
+    }
+    function accept-numbers() {
+        if root.differs(n0.text, root.nums[0]) || root.differs(n1.text, root.nums[1]) || root.differs(n2.text, root.nums[2]) {
+            root.changed((root.hsl ? "hsl:" : "rgb:") + n0.text + "," + n1.text + "," + n2.text);
+        }
+        root.sync();
+    }
+    // A step of the map's drag. A field being typed in commits first, as leaving it would; the window then takes the
+    // keyboard (`setting-dragged`), and the field's own leaving, while the drag goes on, commits nothing again.
+    function drag(value: string, done: bool) {
+        if hex.has-focus {
+            root.accept-hex(hex.text);
+        } else if n0.has-focus || n1.has-focus || n2.has-focus {
+            root.accept-numbers();
+        }
+        root.dragged(value, done);
+    }
+
+    changed setting => {
+        root.sync();
+    }
+    changed hsl => {
+        root.sync();
+    }
+
+    // The map, then three lines (the hex and the format, the numbers, the swatches): one would be wider than the
+    // Ledger's rows. The fields are wide enough that Fluent's clear (×) icon, 16 px at the right end of a focused
+    // `LineEdit`, sits clear of the text: a click just past the number puts the caret there instead of clearing the
+    // field.
+    VerticalLayout {
+        spacing: 8px;
+        HorizontalLayout {
+            alignment: end;
+            map := ColorMap {
+                rgb: root.setting.rgb;
+                dragged(value, done) => {
+                    root.drag(value, done);
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            cross-axis-alignment: center;
+            hex := LineEdit {
+                width: 120px;
+                text: root.setting.value;
+                accessible-label: root.setting.label + " hex";
+                accepted(t) => {
+                    root.accept-hex(t);
+                }
+                // Leaving the field (a click elsewhere, Tab) commits what was typed, as Return does.
+                changed has-focus => {
+                    if !self.has-focus && root.leaving-commits {
+                        root.accept-hex(self.text);
+                    }
+                }
+            }
+
+            Segmented {
+                choices: [{ id: "rgb", label: "RGB" }, { id: "hsl", label: "HSL" }];
+                current: root.hsl ? "hsl" : "rgb";
+                label: root.setting.label + " format";
+                picked(id) => {
+                    root.hsl = id == "hsl";
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            cross-axis-alignment: center;
+            Tx {
+                text: root.hsl ? "H" : "R";
+                color: Theme.dim;
+                accessible-role: none;
+            }
+
+            n0 := LineEdit {
+                width: 80px;
+                text: root.nums[0];
+                accessible-label: root.setting.label + (root.hsl ? " hue" : " red");
+                accepted => {
+                    root.accept-numbers();
+                }
+                changed has-focus => {
+                    if !self.has-focus && root.leaving-commits {
+                        root.accept-numbers();
+                    }
+                }
+            }
+
+            Tx {
+                text: root.hsl ? "S" : "G";
+                color: Theme.dim;
+                accessible-role: none;
+            }
+
+            n1 := LineEdit {
+                width: 80px;
+                text: root.nums[1];
+                accessible-label: root.setting.label + (root.hsl ? " saturation" : " green");
+                accepted => {
+                    root.accept-numbers();
+                }
+                changed has-focus => {
+                    if !self.has-focus && root.leaving-commits {
+                        root.accept-numbers();
+                    }
+                }
+            }
+
+            Tx {
+                text: root.hsl ? "L" : "B";
+                color: Theme.dim;
+                accessible-role: none;
+            }
+
+            n2 := LineEdit {
+                width: 80px;
+                text: root.nums[2];
+                accessible-label: root.setting.label + (root.hsl ? " lightness" : " blue");
+                accepted => {
+                    root.accept-numbers();
+                }
+                changed has-focus => {
+                    if !self.has-focus && root.leaving-commits {
+                        root.accept-numbers();
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 6px;
+            alignment: end;
+            for s in root.setting.swatches: Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 4px;
+                border-width: 1px;
+                border-color: s.hex == root.setting.value ? Theme.fg : Theme.hairline;
+                background: s.color;
+                accessible-role: button;
+                accessible-label: s.hex == "auto" ? "Use Auto" : "Use " + s.hex;
+                accessible-action-default => {
+                    root.use(s.hex);
+                }
+                // Auto's tile is filled with the text Auto shows, so the background's color reads on it.
+                if s.hex == "auto": Tx {
+                    width: parent.width;
+                    height: parent.height;
+                    text: "A";
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: PreviewTheme.card;
+                    horizontal-alignment: center;
+                    accessible-role: none;
+                }
+
+                TouchArea {
+                    clicked => {
+                        root.use(s.hex);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One card per built-in palette (its name over its five colors), then Revert ("Revert palette" to VoiceOver), which
+// clears the active palette's overrides and is enabled only when it has some.
+component PaletteChooser inherits Rectangle {
+    in property <[PaletteCard]> palettes;
+    in property <string> current;
+    in property <bool> overridden;
+    in property <string> help;
+    callback picked(string);
+    callback revert();
+
+    HorizontalLayout {
+        spacing: 8px;
+        cross-axis-alignment: center;
+        for p in root.palettes: Rectangle {
+            width: 88px;
+            height: 48px;
+            border-radius: 8px;
+            border-width: p.id == root.current ? 2px : 1px;
+            border-color: p.id == root.current ? Theme.fg : Theme.hairline;
+            background: ta.has-hover ? Theme.hover : Theme.row-hover;
+            accessible-role: button;
+            accessible-label: "Palette: " + p.name;
+            accessible-description: root.help;
+            accessible-checkable: true;
+            accessible-checked: p.id == root.current;
+            accessible-action-default => {
+                if p.id != root.current {
+                    root.picked(p.id);
+                }
+            }
+
+            VerticalLayout {
+                padding: 8px;
+                spacing: 6px;
+                Tx {
+                    text: p.name;
+                    font-size: 12px;
+                    accessible-role: none;
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: start;
+                    for c in p.swatches: Rectangle {
+                        width: 10px;
+                        height: 10px;
+                        border-radius: 5px;
+                        border-width: 1px;
+                        border-color: Theme.hairline;
+                        background: c;
+                    }
+                }
+            }
+
+            ta := TouchArea {
+                clicked => {
+                    if p.id != root.current {
+                        root.picked(p.id);
+                    }
+                }
+            }
+        }
+
+        TextButton {
+            text: "Revert";
+            label: "Revert palette";
+            enabled: root.overridden;
+            clicked => {
+                root.revert();
+            }
+        }
+    }
+}
+
+// One settings row: the label (and help under it) on the left, the row's control on the right, the relaunch line and a
+// warning line under it, and for an expanded color the color editor. The only place a control is drawn; every edit
+// leaves through `setting-changed(id, value)` in the value encoding of `settings::value` (a color map's drag through
+// `setting-dragged(id, value, done)`, `done` on the release), and a request for the controller (a shortcut field's
+// "record" or "stop", a folder's "choose", "reveal" or "relaunch") through `setting-action(id, verb)`.
+export component SettingEditor inherits Rectangle {
+    // The row to draw. (Not `row`: every element already has `row`, its GridLayout cell.)
+    in property <SettingRow> setting;
+    in property <[PaletteCard]> palettes;
+    // The window is the active one (`SettingsWindow.window-active`).
+    in property <bool> window-active: true;
+    callback setting-changed(id: string, value: string);
+    callback setting-dragged(id: string, value: string, done: bool);
+    callback revert(id: string);
+    callback revert-palette();
+    callback toggle-expand(id: string);
+    callback setting-action(id: string, verb: string);
+
+    // `start`: a row given a fixed height (the Ledger's `h`) keeps its parts at their own heights.
+    VerticalLayout {
+        alignment: start;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 6px;
+        HorizontalLayout {
+            spacing: 16px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                // Never squeezed: a row too narrow for its label and control overflows (the Ledger's tests catch it).
+                Tx {
+                    min-width: self.preferred-width;
+                    text: root.setting.label;
+                    accessible-role: none;
+                }
+
+                // Wrapped, never elided: the window's width is fixed, so each help's line count is too
+                // (`ledger::help_lines`; the Ledger's tests pin it, at most two).
+                if root.setting.help != "": help := Tx {
+                    text: root.setting.help;
+                    color: Theme.dim;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    accessible-role: none;
+                }
+            }
+
+            // A color row is as tall with its Revert as without, so the first change (a drag's first step) doesn't
+            // move its editor.
+            HorizontalLayout {
+                horizontal-stretch: 0;
+                min-height: root.setting.kind == SettingKind.color ? 24px : 0px;
+                spacing: 8px;
+                cross-axis-alignment: center;
+                if root.setting.kind == SettingKind.toggle: Switch {
+                    on: root.setting.value == "true";
+                    label: root.setting.label;
+                    help: root.setting.help;
+                    toggled(on) => {
+                        root.setting-changed(root.setting.id, on ? "true" : "false");
+                    }
+                }
+                if root.setting.kind == SettingKind.choice: Segmented {
+                    choices: root.setting.choices;
+                    current: root.setting.value;
+                    label: root.setting.label;
+                    help: root.setting.help;
+                    picked(id) => {
+                        root.setting-changed(root.setting.id, id);
+                    }
+                }
+                if root.setting.kind == SettingKind.slider: Slider {
+                    value: root.setting.num;
+                    minimum: root.setting.min;
+                    maximum: root.setting.max;
+                    step: root.setting.step;
+                    unit: root.setting.unit;
+                    label: root.setting.label;
+                    help: root.setting.help;
+                    changed(n) => {
+                        root.setting-changed(root.setting.id, n);
+                    }
+                }
+                if root.setting.kind == SettingKind.stepper: Stepper {
+                    value: root.setting.num;
+                    minimum: root.setting.min;
+                    maximum: root.setting.max;
+                    step: root.setting.step;
+                    unit: root.setting.unit;
+                    label: root.setting.label;
+                    help: root.setting.help;
+                    changed(n) => {
+                        root.setting-changed(root.setting.id, n);
+                    }
+                }
+                if root.setting.kind == SettingKind.color && root.setting.overridden: TextButton {
+                    text: "Revert";
+                    label: "Revert " + root.setting.label;
+                    clicked => {
+                        root.revert(root.setting.id);
+                    }
+                }
+                // A shortcut's Clear (one that may be none, while it has one) or Revert (one that may not, while it
+                // isn't the default), left of its field; neither while recording. Hidden, it keeps its room, so the
+                // help wraps the same either way (`ledger::help_lines`) and nothing moves when it shows.
+                if root.setting.kind == SettingKind.hotkey: TextButton {
+                    property <bool> offered: root.setting.can-clear ? root.setting.value != "" : root.setting.overridden;
+                    property <bool> shown: self.offered && !root.setting.recording;
+                    visible: self.shown;
+                    enabled: self.shown;
+                    text: root.setting.can-clear ? "Clear" : "Revert";
+                    label: self.text + " " + root.setting.label;
+                    clicked => {
+                        if root.setting.can-clear {
+                            root.setting-changed(root.setting.id, "");
+                        } else {
+                            root.revert(root.setting.id);
+                        }
+                    }
+                }
+                if root.setting.kind == SettingKind.hotkey: HotkeyField {
+                    text: root.setting.display;
+                    label: root.setting.label;
+                    help: root.setting.help;
+                    recording: root.setting.recording;
+                    clicked => {
+                        root.setting-action(root.setting.id, root.setting.recording ? "stop" : "record");
+                    }
+                }
+                if root.setting.kind == SettingKind.folder: FolderField {
+                    text: root.setting.display;
+                    label: root.setting.label;
+                    help: root.setting.help;
+                    choose => {
+                        root.setting-action(root.setting.id, "choose");
+                    }
+                    reveal => {
+                        root.setting-action(root.setting.id, "reveal");
+                    }
+                }
+                if root.setting.kind == SettingKind.color: ColorWell {
+                    fill: root.setting.color;
+                    label: root.setting.label;
+                    help: root.setting.help;
+                    expanded: root.setting.expanded;
+                    clicked => {
+                        root.toggle-expand(root.setting.id);
+                    }
+                }
+                if root.setting.kind == SettingKind.palette: PaletteChooser {
+                    palettes: root.palettes;
+                    current: root.setting.value;
+                    overridden: root.setting.overridden;
+                    help: root.setting.help;
+                    picked(id) => {
+                        root.setting-changed(root.setting.id, id);
+                    }
+                    revert => {
+                        root.revert-palette();
+                    }
+                }
+                if root.setting.kind == SettingKind.action: TextButton {
+                    text: root.setting.action;
+                    help: root.setting.help;
+                    clicked => {
+                        root.setting-changed(root.setting.id, "");
+                    }
+                }
+            }
+        }
+
+        // A change the running app takes only at its next launch (`ledger::RELAUNCH_H`). Spoken, like the warning.
+        if root.setting.relaunch: HorizontalLayout {
+            spacing: 8px;
+            Text {
+                horizontal-stretch: 1;
+                text: "Takes effect after relaunch";
+                color: Theme.dim;
+                font-family: Theme.font;
+                font-size: 12px;
+                letter-spacing: self.font-size * Theme.tracking;
+                vertical-alignment: center;
+            }
+
+            TextButton {
+                text: "Relaunch";
+                label: root.setting.label + ": Relaunch";
+                clicked => {
+                    root.setting-action(root.setting.id, "relaunch");
+                }
+            }
+        }
+
+        // Spoken (its label is the full text): the warning is not on the control. One line: a long one elides at its
+        // end. A color row shown adjusted for readability, with no gate still failing, says so here, without the ⚠.
+        if root.setting.warn != "" || root.setting.adjusted: Text {
+            text: root.setting.warn != "" ? "⚠ " + root.setting.warn : "Adjusted for readability";
+            color: Theme.dim;
+            font-family: Theme.font;
+            font-size: 12px;
+            letter-spacing: self.font-size * Theme.tracking;
+            overflow: elide;
+        }
+        // An open color editor keeps that line, empty and not spoken, when there is no note: a drag across the
+        // readability gate never moves the map under the pointer.
+        if root.setting.kind == SettingKind.color && root.setting.expanded && root.setting.warn == ""
+            && !root.setting.adjusted: Tx {
+            text: " ";
+            font-size: 12px;
+            accessible-role: none;
+        }
+
+        if root.setting.kind == SettingKind.color && root.setting.expanded: ColorFields {
+            setting: root.setting;
+            window-active: root.window-active;
+            changed(v) => {
+                root.setting-changed(root.setting.id, v);
+            }
+            dragged(v, done) => {
+                root.setting-dragged(root.setting.id, v, done);
+            }
+        }
+    }
+}

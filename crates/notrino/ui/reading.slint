@@ -1,0 +1,94 @@
+import { BLine, LineView } from "browse-block.slint";
+
+// How a key scrolls a note being read (`ReadingView.scroll-key`): a line up or down, a page (the view's height less a
+// line) up or down, to its top or its end; `none` for a key that scrolls nothing (← →).
+export enum ReadingScroll { none, line-up, line-down, page-up, page-down, top, end }
+
+// A note read formatted (`NoteCtl`'s reading): its lines as a Browse block shows them (`LineView`), a note with pictures'
+// pictures at their places as its column shows them, in the editor's place until an edit starts. The editor (or the
+// column) stays under it, unseen, with the keyboard and the note's text. The wheel and the keys scroll it
+// (`scroll-key`); it opens at its end or at its top (`from-end`: a long note, with `note_opens_at` "end"). Nothing sits
+// in front of the lines: a press on a line reaches its text first (which records where it landed, and a link takes its
+// own), and one the text lets through goes to the area under that line (or under the view, below the last), never to
+// the editor. A click on a picture is its line's.
+export component ReadingView inherits Rectangle {
+    in property <[BLine]> lines;
+    // The first line is bold, as a Browse block's first line is when more follow.
+    in property <bool> titled;
+    in property <bool> from-end;
+    // A press no link took, as the button goes down (so its line's text has just recorded where it landed, for this
+    // press), or a click on a picture: on line `i`, or below the last line (-1).
+    callback line-clicked(int);
+    // A link in a line: its target as the markup has it (`blocks::link_target` reads it).
+    callback link-clicked(string);
+    // A key that scrolls the view, as the editor would scroll the note: `scroll-key` says how, each time `scroll-asks`
+    // counts one more (so the same key twice scrolls twice). A view takes no ask made before it opened.
+    in property <ReadingScroll> scroll-key;
+    in property <int> scroll-asks;
+
+    // About a line: a line of text and the gap after it.
+    property <length> line-step: 22px;
+    // Where the view is at its end: its last line at the bottom (its top, for a note shorter than the view).
+    property <length> end-y: min(0px, flick.height - flick.content-height);
+
+    // To `y`, between its top and its end.
+    function scroll-to(y: length) { flick.content-y = max(root.end-y, min(0px, y)); }
+
+    changed scroll-asks => {
+        if root.scroll-key == ReadingScroll.line-up { root.scroll-to(flick.content-y + root.line-step); }
+        if root.scroll-key == ReadingScroll.line-down { root.scroll-to(flick.content-y - root.line-step); }
+        if root.scroll-key == ReadingScroll.page-up { root.scroll-to(flick.content-y + flick.height - root.line-step); }
+        if root.scroll-key == ReadingScroll.page-down { root.scroll-to(flick.content-y - flick.height + root.line-step); }
+        if root.scroll-key == ReadingScroll.top { root.scroll-to(0px); }
+        if root.scroll-key == ReadingScroll.end { root.scroll-to(root.end-y); }
+    }
+
+    flick := Flickable {
+        interactive: false;
+        // The editor's insets: 4 px above and below the text.
+        content-height: max(self.height, lay.preferred-height + 8px);
+        // At the end or the top as it opens; the wheel or a key takes over (scrolling sets `content-y`, which drops this
+        // binding).
+        content-y: root.from-end ? root.end-y : 0px;
+
+        // Under the lines' areas: below the last line. As tall as the content, its top is the content's top.
+        under := TouchArea {
+            width: flick.width;
+            height: flick.content-height;
+            mouse-cursor: text;
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.line-clicked(-1); }
+            }
+        }
+
+        // At the editor's text inset, so the formatted text starts where the plain text does.
+        lay := VerticalLayout {
+            x: 6px;
+            y: 4px;
+            width: flick.width - 6px;
+            height: self.preferred-height;
+            spacing: 4px;
+            alignment: start;
+            for line[j] in root.lines: Rectangle {
+                // Under the line: the line, the inset at its left and half of each gap beside it (the first line, the
+                // inset above it too), so a gap goes to the nearer line.
+                TouchArea {
+                    x: -lay.x;
+                    y: j == 0 ? -lay.y : -lay.spacing / 2;
+                    width: parent.width + lay.x;
+                    height: parent.height - self.y + lay.spacing / 2;
+                    mouse-cursor: text;
+                    pointer-event(e) => {
+                        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.line-clicked(j); }
+                    }
+                }
+                LineView {
+                    line: line;
+                    bold: root.titled && j == 0;
+                    link-clicked(l) => { root.link-clicked(l); }
+                    picture-clicked => { root.line-clicked(j); }
+                }
+            }
+        }
+    }
+}

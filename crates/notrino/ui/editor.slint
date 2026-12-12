@@ -1,0 +1,234 @@
+import { Theme } from "theme.slint";
+import { MenuItem, MenuSep } from "menu.slint";
+
+// One squiggle run: a zig-zag under part of one line of a misspelled word (editor-content coordinates).
+export struct Seg { x: length, y: length, w: length, cmds: string }
+
+// Everything Rust and the editor exchange besides the text itself.
+export global EditorBridge {
+    // The single editor's squiggles (a column's runs each take theirs from their row), and the right-click menu's content.
+    in property <[Seg]> segs;
+    in property <[string]> guesses;
+    // The flagged word under the click; empty when the click was elsewhere.
+    in property <string> menu-word;
+    // The window size, to keep the menu inside it.
+    in property <length> window-w;
+    in property <length> window-h;
+
+    // The caret's top-left in window coordinates (what the `#` popup anchors to).
+    in-out property <length> caret-x;
+    in-out property <length> caret-y;
+    // The twin's caret position after a `probe`.
+    callback twin-pos(Point);
+    // The editor's size changed, so wrapping may have changed.
+    callback layout-changed();
+    // Right click at the editor-local point; Rust fills `guesses` / `menu-word`. Returns whether to show the menu.
+    callback right-click(length, length) -> bool;
+    // The same, in run `i` of a column (its own editor-local point).
+    callback run-right-click(int, length, length) -> bool;
+    // The spelling menu is wanted at the right-click point: Rust makes room for it, then calls `show-spell-menu` (or a
+    // column's `show-run-menu`, for the run right-clicked).
+    callback menu-wanted();
+    callback guess-picked(int);
+    callback learn();
+    callback ignore();
+    callback menu-open-changed(bool);
+    // "Attach Picture…" (the menu's item, ⌘⇧A in the browse window): Rust opens the picker for where pictures go now.
+    callback attach-picture();
+    // A paste (⌘V, the menu's Paste): Rust attaches the pictures on the pasteboard and returns true; false leaves the
+    // paste to the editor, as ever.
+    callback paste-pictures() -> bool;
+    // Whether spelling is being checked (the `spell_check` setting): the menu's Check Spelling shows a ✓.
+    in property <bool> spell-check: true;
+    // The menu's Check Spelling was clicked: Rust asks the app to flip the setting; `spell-check` follows it.
+    callback toggle-spell-check();
+}
+
+// Single source of truth for the editor look and layout inputs. The real editor and the hidden
+// measuring twin are both `Ed`, so squiggle geometry cannot drift from the visible text.
+export component Ed inherits TextInput {
+    wrap: word-wrap;
+    single-line: false;
+    font-family: Theme.font;
+    font-size: Theme.font-size;
+    line-height-factor: 1.17;
+    letter-spacing: 0.63px;
+    color: Theme.fg;
+    selection-background-color: Theme.selection;
+    selection-foreground-color: Theme.fg;
+}
+
+export component EditorView inherits Rectangle {
+    in-out property <string> text <=> editor.text;
+    // A note whose body has not arrived, or that can't be edited.
+    in property <bool> read-only <=> editor.read-only;
+    // False: the view neither answers probes nor reports its caret or layout to the bridge (a column run: the column
+    // measures its runs with a twin of its own).
+    in property <bool> bridged: true;
+    // The squiggles drawn under the text (editor-content coordinates).
+    in property <[Seg]> segs;
+    // Right click at the editor-local point: whether to show the spelling menu (Rust filled it).
+    callback right-click(length, length) -> bool;
+    // False: the editor takes neither the keyboard nor input (the single editor while a column shows the note).
+    in property <bool> enabled: true;
+    out property <bool> has-focus: editor.has-focus;
+    // Content height the card sizes itself by (text plus the 4px insets).
+    out property <length> content-h: editor.preferred-height + 8px;
+    out property <int> sel-start: editor.anchor-position-byte-offset;
+    out property <int> sel-end: editor.cursor-position-byte-offset;
+    // Scroll / caret facts for the history gesture. `at-top`: the editor viewport is not scrolled (also true when
+    // the text does not overflow). Caret lines are approximated from the caret's y in the editor (reported by
+    // `cursor-position-changed`, the same Point the scroll-into-view logic uses): within half a line of the top is the
+    // first visual line; within 1.5 lines of the text's end is the last. Soft-wrapped lines count as lines.
+    out property <bool> at-top: flick.content-y >= 0px;
+    out property <bool> caret-first-line: caret-y < 9px;
+    out property <bool> caret-last-line: caret-y > editor.preferred-height - 26px;
+    property <length> caret-y: 0px;
+    // The caret's x in the text (the column keeps it across the rows ↑ and ↓ cross).
+    out property <length> caret-lx: 0px;
+    // The caret's top-left in this view (follows scrolling).
+    out property <length> caret-view-x: editor.x + root.caret-lx;
+    out property <length> caret-view-y: flick.content-y + editor.y + root.caret-y;
+    // The caret in window coordinates: follows scrolling and the card moving, not just caret moves.
+    property <length> win-x: editor.absolute-position.x + root.caret-lx;
+    property <length> win-y: editor.absolute-position.y + root.caret-y;
+    changed win-x => { if root.bridged { EditorBridge.caret-x = root.win-x; } }
+    changed win-y => { if root.bridged { EditorBridge.caret-y = root.win-y; } }
+    // A pending IME composition (the popup's keys belong to the IME then).
+    out property <string> preedit <=> editor.preedit-text;
+    callback edited();
+    // The caret moved (`sel-end`, `caret-view-y` are current).
+    callback caret-moved();
+
+    public function focus-editor() { editor.focus(); }
+    public function set-selection(a: int, b: int) { editor.set-selection-offsets(a, b); editor.focus(); }
+    // Places the twin's caret at byte offset `i`; the position arrives through `EditorBridge.twin-pos`. `other` is any
+    // other valid offset: the twin visits it first, so probing where it already sits still reports.
+    public function probe(i: int, other: int) {
+        twin.set-selection-offsets(other, other);
+        twin.set-selection-offsets(i, i);
+    }
+    public function close-menu() { pop.close(); }
+    // Opens the spelling menu at the right-click point, kept inside the window (grown for it by now).
+    public function show-menu() {
+        root.pop-x = max(4px, min(root.absolute-position.x + root.click-x, EditorBridge.window-w - root.menu-w - 4px)) - root.absolute-position.x;
+        root.pop-y = max(4px, min(root.absolute-position.y + root.click-y, EditorBridge.window-h - root.menu-h - 4px)) - root.absolute-position.y;
+        pop.show();
+    }
+    // One TextInput undo / redo step.
+    public function undo-step() { editor.undo(); }
+    public function redo-step() { editor.redo(); }
+
+    property <length> menu-w: 190px;
+    // Menu position relative to this view, set when the menu opens; the right-click point (also view-relative, so it
+    // survives the card moving in a grown window).
+    property <length> pop-x;
+    property <length> pop-y;
+    property <length> click-x;
+    property <length> click-y;
+    property <bool> flagged: EditorBridge.menu-word != "";
+    // Fixed row heights make the menu height exact, so it can be clamped inside the window.
+    property <length> menu-h: 10px + (flagged ? 18px + max(22px, EditorBridge.guesses.length * 22px) + 9px + 44px + 9px : 0px) + 141px;
+    out property <length> spell-menu-h: root.menu-h;
+
+    clip: true;
+    changed width => { if root.bridged { EditorBridge.layout-changed(); } }
+
+    out property <bool> menu-open: pop.is-open;
+    property <bool> open: pop.is-open;
+    changed open => {
+        EditorBridge.menu-open-changed(root.open);
+    }
+
+    flick := Flickable {
+        interactive: false;
+        content-height: max(self.height, editor.preferred-height + 8px);
+
+        // Behind the editor: TextInput only takes left clicks, so a right click falls through to this.
+        ta := TouchArea {
+            width: flick.width;
+            height: max(flick.height, flick.content-height);
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right) {
+                    if (root.right-click(self.mouse-x - editor.x, self.mouse-y - editor.y)) {
+                        // `ta` lives in the scrolled content, so its absolute position already includes the scroll.
+                        root.click-x = ta.absolute-position.x + self.mouse-x - root.absolute-position.x;
+                        root.click-y = ta.absolute-position.y + self.mouse-y - root.absolute-position.y;
+                        EditorBridge.menu-wanted();
+                    }
+                }
+            }
+        }
+
+        editor := Ed {
+            x: 6px; y: 4px;
+            width: flick.width - 6px;
+            height: max(flick.height, self.preferred-height);
+            enabled: root.enabled;
+            edited => { root.edited(); }
+            cursor-position-changed(p) => {
+                root.caret-y = p.y;
+                root.caret-lx = p.x;
+                if (root.bridged) {
+                    EditorBridge.caret-x = editor.absolute-position.x + p.x;
+                    EditorBridge.caret-y = editor.absolute-position.y + p.y;
+                }
+                if (p.y + flick.content-y < 0px) { flick.content-y = -p.y; }
+                else if (p.y + 21px + flick.content-y > flick.height) { flick.content-y = flick.height - p.y - 21px; }
+                root.caret-moved();
+            }
+        }
+
+        // Hidden twin: same `Ed`, width and text; only used to ask Slint for caret geometry.
+        twin := Ed {
+            x: editor.x; y: editor.y; width: editor.width; height: editor.height; text: editor.text;
+            opacity: 0; enabled: false;
+            cursor-position-changed(p) => { if (root.bridged) { EditorBridge.twin-pos(p); } }
+        }
+
+        for s in root.segs: Path {
+            x: s.x + editor.x; y: s.y + editor.y; width: s.w; height: 3px; commands: s.cmds;
+            stroke: Theme.error; stroke-width: 1px; fill: transparent;
+        }
+    }
+
+    pop := PopupWindow {
+        x: root.pop-x; y: root.pop-y;
+        width: root.menu-w;
+        height: root.menu-h;
+        Rectangle {
+            background: Theme.tip-bg; border-radius: 8px; border-width: 1px; border-color: Theme.tip-border;
+            VerticalLayout {
+                padding: 5px; spacing: 0px;
+                if root.flagged: Text {
+                    text: "\"" + EditorBridge.menu-word + "\""; color: Theme.placeholder; font-family: Theme.font; font-size: 11px;
+                    height: 18px; x: 8px; vertical-alignment: center; overflow: elide;
+                }
+                if root.flagged && EditorBridge.guesses.length == 0: Text {
+                    text: "No guesses found"; color: Theme.placeholder; font-family: Theme.font; font-size: 13px;
+                    height: 22px; x: 8px; vertical-alignment: center;
+                }
+                if root.flagged: VerticalLayout {
+                    for g[i] in EditorBridge.guesses: MenuItem { label: g; clicked => { EditorBridge.guess-picked(i); editor.focus(); } }
+                    MenuSep { }
+                    MenuItem { label: "Learn Spelling"; clicked => { EditorBridge.learn(); editor.focus(); } }
+                    MenuItem { label: "Ignore Spelling"; clicked => { EditorBridge.ignore(); editor.focus(); } }
+                    MenuSep { }
+                }
+                MenuItem { label: "Cut"; clicked => { editor.cut(); editor.focus(); } }
+                MenuItem { label: "Copy"; clicked => { editor.copy(); editor.focus(); } }
+                MenuItem {
+                    label: "Paste";
+                    clicked => {
+                        if (!EditorBridge.paste-pictures()) { editor.paste(); }
+                        editor.focus();
+                    }
+                }
+                MenuItem { label: "Attach Picture…"; disabled: editor.read-only; clicked => { EditorBridge.attach-picture(); editor.focus(); } }
+                MenuItem { label: "Select All"; clicked => { editor.select-all(); editor.focus(); } }
+                MenuSep { }
+                MenuItem { label: "Check Spelling"; checkable: true; checked: EditorBridge.spell-check; clicked => { EditorBridge.toggle-spell-check(); editor.focus(); } }
+            }
+        }
+    }
+}

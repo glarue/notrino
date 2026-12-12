@@ -1,0 +1,215 @@
+import { Theme } from "theme.slint";
+import { MenuItem, MenuSep } from "menu.slint";
+
+export struct TagItem { label: string, count: string }
+
+// The `#` tag autocomplete, the search bar's `app:` / `project:` name completion (`names`), and the `[[` / `@@` link
+// picker when `wide`: at most 8 rows of 24px; a lone disabled hint row when no tag exists yet (tags only). A row is a
+// label and, right-aligned, a count (tags, apps), a detail (links) or nothing (projects).
+export component TagPopup inherits Rectangle {
+    in property <[TagItem]> items;
+    in property <int> sel;
+    in property <bool> hint;
+    in property <bool> wide;
+    // What the rows are, as the list's accessible name says: "Tag", "App" or "Project" (a link picker's are links).
+    in property <string> names: "Tag";
+    // The list's accessible name, "Tag suggestions", "App suggestions", "Project suggestions" or "Link suggestions"
+    // (the browse window's jump list has its own).
+    in property <string> list-name: root.wide ? "Link suggestions" : root.names + " suggestions";
+    callback accept(int);
+
+    out property <int> rows: root.hint ? 1 : root.items.length;
+    property <length> detail-w: root.wide ? 96px : 28px;
+    width: root.wide ? 320px : 200px;
+    height: root.rows * 24px + 8px;
+    background: Theme.tip-bg;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.tip-border;
+    accessible-role: list;
+    accessible-label: root.list-name;
+
+    if root.hint: Text {
+        x: 12px; y: 4px; height: 24px; width: parent.width - 24px;
+        text: "type #name to create a tag"; color: Theme.placeholder;
+        font-family: Theme.font; font-size: 13px; vertical-alignment: center; overflow: elide;
+    }
+    if !root.hint: Rectangle {
+        for it[i] in root.items: Rectangle {
+            x: 4px; y: 4px + i * 24px; width: parent.width - 8px; height: 24px;
+            border-radius: 4px;
+            background: i == root.sel ? Theme.selection : transparent;
+            accessible-role: list-item;
+            accessible-label: it.label;
+            TouchArea { clicked => { root.accept(i); } }
+            Text {
+                x: 8px; width: parent.width - 20px - root.detail-w; text: it.label; color: Theme.fg;
+                font-family: Theme.font; font-size: 13px; vertical-alignment: center; overflow: elide;
+            }
+            Text {
+                x: parent.width - 8px - root.detail-w; width: root.detail-w; text: it.count; color: Theme.placeholder;
+                font-family: Theme.font; font-size: 11px; vertical-alignment: center; horizontal-alignment: right;
+            }
+        }
+    }
+}
+
+// The ⋯ menu: WebKit's four items, then the browse window and Settings, then Delete Note (it asks first) while a note
+// is open in edit mode (`trash-visible`), or Discard Draft while the box holds a draft reopened from the list
+// (`trash-draft`). `pick`: 0 recent notes, 1 restore draft, 2 new note, 3 auto-screenshot, 4 settings, 5 browse notes,
+// 6 delete note or discard draft.
+export component OverflowMenu inherits Rectangle {
+    in property <bool> recent-enabled;
+    in property <bool> restore-enabled;
+    in property <bool> auto-shot;
+    // Delete Note, last, while a note is open in edit mode; off while its text isn't here. Discard Draft in its place
+    // while `trash-draft`.
+    in property <bool> trash-visible;
+    in property <bool> trash-enabled;
+    in property <bool> trash-draft;
+    callback pick(int);
+
+    width: 210px;
+    height: 6 * 24px + 9px + 8px + (root.trash-visible ? 24px + 9px : 0px);
+    background: Theme.tip-bg;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.tip-border;
+    accessible-role: list;
+    accessible-label: "Menu";
+
+    VerticalLayout {
+        padding: 4px;
+        MenuItem { height: 24px; label: "Recent notes ⌥↑"; disabled: !root.recent-enabled; clicked => { root.pick(0); } }
+        MenuItem { height: 24px; label: "Restore draft ⌥⌘Z"; disabled: !root.restore-enabled; clicked => { root.pick(1); } }
+        MenuItem { height: 24px; label: "New note ⌘N"; clicked => { root.pick(2); } }
+        MenuItem { height: 24px; label: root.auto-shot ? "✓ Auto-screenshot" : "Auto-screenshot"; clicked => { root.pick(3); } }
+        MenuSep { }
+        MenuItem { height: 24px; label: "Browse notes ⇧⌘B"; clicked => { root.pick(5); } }
+        MenuItem { height: 24px; label: "Settings… ⌘,"; clicked => { root.pick(4); } }
+        if root.trash-visible: MenuSep { }
+        if root.trash-visible: MenuItem {
+            height: 24px; label: root.trash-draft ? "Discard Draft ⇧⌘⌫" : "Delete Note ⇧⌘⌫";
+            disabled: !root.trash-enabled; clicked => { root.pick(6); }
+        }
+    }
+}
+
+// A button of `TrashConfirm`: its word on a faint pill with a hairline, in `ink`.
+component PromptBtn inherits Rectangle {
+    in property <string> label;
+    in property <color> ink: Theme.fg;
+    callback clicked;
+
+    width: t.preferred-width + 20px;
+    height: 24px;
+    border-radius: Theme.button-radius;
+    border-width: 1px;
+    border-color: Theme.hairline;
+    background: ta.pressed ? Theme.pressed : ta.has-hover ? Theme.hover : Theme.row-hover;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    t := Text {
+        text: root.label;
+        color: root.ink;
+        font-family: Theme.font;
+        font-size: 12px;
+        font-weight: 600;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// The prompt before a delete or a discard, the ⋯ menu's look: the question naming the note or draft (`title`, wrapped,
+// cut after three lines), where it goes (`place`, dim; no line when empty), how many notes link to it (`links`, dim; no
+// line when empty), then Cancel and a red `action` (Delete unless set). The window answers Return with yes and Esc with
+// no; a press on the card between its buttons does nothing.
+export component TrashConfirm inherits Rectangle {
+    in property <string> title;
+    in property <string> place;
+    in property <string> links;
+    in property <string> action: "Delete";
+    callback answered(bool);
+
+    width: 320px;
+    height: body.preferred-height;
+    background: Theme.tip-bg;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Theme.tip-border;
+
+    // Takes the presses that miss the buttons, so the click-outside area under the card never sees them.
+    TouchArea { }
+    body := VerticalLayout {
+        padding: 12px;
+        spacing: 4px;
+        Text {
+            text: root.title;
+            wrap: word-wrap;
+            max-lines: 3;
+            overflow: elide;
+            color: Theme.fg;
+            font-family: Theme.font;
+            font-size: 13px;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+        if root.place != "": Text {
+            text: root.place;
+            color: Theme.dim;
+            font-family: Theme.font;
+            font-size: 12px;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+        if root.links != "": Text {
+            text: root.links;
+            color: Theme.dim;
+            font-family: Theme.font;
+            font-size: 12px;
+            accessible-role: text;
+            accessible-label: self.text;
+        }
+        HorizontalLayout {
+            padding-top: 8px;
+            alignment: end;
+            spacing: 8px;
+            PromptBtn { label: "Cancel"; clicked => { root.answered(false); } }
+            PromptBtn { label: root.action; ink: Theme.error; clicked => { root.answered(true); } }
+        }
+    }
+}
+
+// The footer line whole, in a bubble over the cut one a click opened it from: the tooltips' look and type, wrapped, at
+// most `max-w` wide, cut after eight lines; red for a blocked line (`error`). It takes no press: one on it goes on to
+// the click-outside area under it, and closes it as a click elsewhere does.
+export component LineBubble inherits Rectangle {
+    in property <string> text;
+    in property <bool> error;
+    in property <length> max-w: 360px;
+
+    // One line when it fits (1px spare, so rounding never wraps its last word), else wrapped at `max-w`.
+    width: min(root.max-w, t.preferred-width + 17px);
+    height: body.preferred-height;
+    background: Theme.tip-bg;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: Theme.tip-border;
+
+    body := VerticalLayout {
+        padding-left: 8px; padding-right: 8px; padding-top: 4px; padding-bottom: 4px;
+        t := Text {
+            text: root.text;
+            wrap: word-wrap;
+            max-lines: 8;
+            overflow: elide;
+            color: root.error ? Theme.error : Theme.fg;
+            font-family: Theme.font;
+            font-size: 12px;
+            letter-spacing: self.font-size * Theme.tracking;
+        }
+    }
+}

@@ -1,0 +1,79 @@
+import { Theme } from "theme.slint";
+import { TextButton, Tx } from "settings-controls.slint";
+
+// A question over the whole Settings window (`settings::ctl::Sheet`, worded by `sheet_copy`): a dimmed scrim that takes
+// every press and scroll, so nothing beneath changes while it is up, and a centered card with the title, the detail and
+// two buttons, cancel then confirm. No button takes the keyboard: the window's Esc answers no, and Return does nothing.
+export component ConfirmSheet inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> confirm-text;
+    in property <string> cancel-text;
+    callback answered(confirmed: bool);
+
+    // The scrim. The card is its sibling, not its child, so it stays opaque.
+    Rectangle {
+        width: root.width;
+        height: root.height;
+        background: Theme.head-bg;
+        opacity: 0.6;
+        // Presses and the pointer stop here (under the card too); so does the wheel, which would scroll the list.
+        TouchArea {
+            scroll-event(e) => {
+                accept
+            }
+        }
+    }
+
+    Rectangle {
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: 360px;
+        height: body.preferred-height;
+        border-radius: 10px;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.card-border;
+
+        body := VerticalLayout {
+            padding: 16px;
+            spacing: 6px;
+            Tx {
+                text: root.title;
+                font-size: 14px;
+                font-weight: 600;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+
+            Tx {
+                text: root.detail;
+                font-size: 12px;
+                color: Theme.dim;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: self.text;
+            }
+
+            HorizontalLayout {
+                padding-top: 10px;
+                alignment: end;
+                spacing: 8px;
+                TextButton {
+                    text: root.cancel-text;
+                    clicked => {
+                        root.answered(false);
+                    }
+                }
+
+                TextButton {
+                    text: root.confirm-text;
+                    clicked => {
+                        root.answered(true);
+                    }
+                }
+            }
+        }
+    }
+}

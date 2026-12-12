@@ -1,0 +1,43 @@
+// The preview's colors in the Settings window: the 34 color tokens and 3 tag color arrays of `Theme`, set from Rust
+// (`theme::apply_preview`) to the user's effective colors for the slot being edited. The window's own `Theme` can fall
+// back to the palette's built-in colors; the preview always shows the user's. No defaults: Rust sets every one before
+// the window shows.
+export global PreviewTheme {
+    in property <color> card;
+    in property <color> fg;
+    in property <color> dim;
+    in property <color> placeholder;
+    in property <color> blue;
+    in property <color> error;
+    in property <color> hover;
+    in property <color> pressed;
+    in property <color> accent;
+    in property <color> selection;
+    in property <color> hairline;
+    in property <color> tip-bg;
+    in property <color> tip-border;
+    in property <color> row-hover;
+    in property <color> row-selected;
+    in property <color> head-bg;
+    in property <color> head-fg;
+    in property <color> time-fg;
+    in property <color> tags-fg;
+    in property <color> cap-fg;
+    in property <color> glow;
+    in property <color> pill-bg;
+    in property <color> pill-fg;
+    in property <color> ink;
+    in property <color> spark;
+    in property <color> hit-bg;
+    in property <color> search-fade-sel;
+    in property <color> search-fade-hover;
+    in property <color> chip-edit-bg;
+    in property <color> chip-edit-fg;
+    in property <color> chip-append-bg;
+    in property <color> chip-append-fg;
+    in property <color> conflict-bg;
+    in property <color> card-border;
+    in property <[color]> tag-text;
+    in property <[color]> tag-pill-fg;
+    in property <[color]> tag-pill-bg;
+}

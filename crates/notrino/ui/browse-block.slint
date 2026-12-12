@@ -1,0 +1,506 @@
+import { Theme } from "theme.slint";
+import { PictureBlock } from "column.slint";
+import { TagRef } from "tags.slint";
+
+// One line of a block (`BrowseCtl`'s `to_slint`): `kind` 0 paragraph, 1 heading, 2 list item, 3 quote, 4 code, 5 append
+// mark, 6 picture; `depth` is a heading's level or a list item's depth. A `rich` line draws `styled`, its text with its
+// inline styles, links and tags; any other draws `text`, which a rich one still says. A picture's `text` is its label,
+// `w` × `h` the size it shows at (final before its thumbnail arrives), `image` its thumbnail once `loaded`.
+export struct BLine {
+    kind: int,
+    depth: int,
+    text: string,
+    styled: styled-text,
+    rich: bool,
+    image: image,
+    loaded: bool,
+    w: length,
+    h: length,
+}
+
+// A link chip: its label, and `state` 0 a note, 1 a page, 2 ambiguous (a click lists its `candidates`, the notes' paths),
+// 3 unresolved (inert).
+export struct BChip {
+    label: string,
+    state: int,
+    candidates: [string],
+}
+
+// A line of pills or chips (`BrowseCtl` wraps them, the block's width known): `count` of them from `first`; a chip line
+// with `back` starts with "← N", a pill line with `add` ends with the `+ tag` pill.
+export struct BRun {
+    first: int,
+    count: int,
+    back: bool,
+    add: bool,
+}
+
+// One row of a page (`model::Row`), `kind` as `model::RowKind`: 0 month, 1 day head, 2 block, 3 dense row, 4 section,
+// 5 linked-here row, 6 digest day, 7 "Show newer", 8 "N more", 9 empty, 10 progress, 11 a preview's banner (`title` its
+// text, `meta` its tag checkbox's label), 12 the add row, 13 the Ghost ("Write about this page"). A block's `title` is its
+// time and `meta` the rest of its dim line; `more-lines` are hidden past its first lines; `back` notes link to it, listed
+// in `linked-from` while it is selected (`expanded-links`). `tag-rows` and `chip-rows` are the lines its pills and chips
+// wrap onto. A note an edit took off the page is `left`: it stays, faint, until the next page. A block of the page's
+// pinned notes is `pinned`; one the page can pin or unpin is `pinnable` (its pin button shows while it is selected).
+// A note's block (or dense row) takes `actions`: while it is selected, × on its pills, a `+ tag` pill and ⋯.
+// `tags` are its pills, `tag-names` their tags as written and `tag-indexes` their places in the note's tags (what a
+// pill's click, × and right-click pass): every tag while the block is selected, else those it doesn't show inline.
+// A dense row's note has `pictures` of them; `thumb` is its first one's thumbnail once `thumb-loaded`, shown at
+// `thumb-w` × `thumb-h` (final before it arrives). The Conflicts page's rows (`conflicts::conflict_rows`): 14 a note
+// waiting for a choice (`meta` its sides' labels), 15 lines both sides have, collapsed, 16 a region to choose (`title`
+// the left side's lines and `meta` its label, `alt` and `alt-meta` the right side's, `pick` the button picked: 0 "Keep
+// this", 1 "Keep other", 2 "Keep both", -1 none; `front-matter` when they're the two sides' front matter, which offers no
+// "Keep both"), 17 Save (`dim` until every region is picked), 18 a duplicate, 19 an automatic merge (`dim` once Undo
+// can't put the note back). Recently Deleted's (`deleted::deleted_rows`): 20 a note waiting there (`title` its name,
+// `meta` where it's from, when it was deleted and the days it has left, `alt` its text, shown while it's selected).
+// A block's `label` is its first line's text on one line, each break a space (what VoiceOver names its row by).
+export struct BRow {
+    kind: int,
+    key: string,
+    title: string,
+    meta: string,
+    alt: string,
+    alt-meta: string,
+    pick: int,
+    front-matter: bool,
+    lines: [BLine],
+    label: string,
+    more-lines: int,
+    first-bold: bool,
+    tags: [TagRef],
+    chips: [BChip],
+    ocr-line: string,
+    back: int,
+    linked-from: [string],
+    dim: bool,
+    left: bool,
+    pinned: bool,
+    pinnable: bool,
+    actions: bool,
+    tag-names: [string],
+    tag-indexes: [int],
+    expanded-links: bool,
+    tag-rows: [BRun],
+    chip-rows: [BRun],
+    pictures: int,
+    thumb: image,
+    thumb-loaded: bool,
+    thumb-w: length,
+    thumb-h: length,
+}
+
+// The page's measures: the page's side margin, and a block's inset (its text starts that far in).
+export global Pg {
+    out property <length> side: 20px;
+    out property <length> inset: 12px;
+}
+
+// A pill's measures: the room its × takes on a selected block (`page::PILL_X_W` wraps the pills with it).
+global Pill {
+    out property <length> x-w: 12px;
+}
+
+// A small rounded label that acts on a click: a tag pill, a link chip, the "← N" chip, the `+ tag` pill. Disabled, it
+// is dimmed and inert. A `removable` one (a selected block's pill) has a × after its label (`remove-label` its name):
+// a click on it is `removed`. A right-click on it is `menu`, where it was in the window.
+component Chip inherits Rectangle {
+    in property <string> label;
+    in property <color> fg: Theme.fg;
+    in property <color> bg: Theme.hover;
+    in property <bool> enabled: true;
+    in property <bool> removable;
+    in property <string> remove-label;
+    callback clicked();
+    callback removed();
+    callback menu(length, length);
+
+    height: 22px;
+    width: t.preferred-width + 16px + (root.removable ? Pill.x-w : 0px);
+    border-radius: 11px;
+    background: ta.has-hover && root.enabled ? Theme.pressed : root.bg;
+    opacity: root.enabled ? 1.0 : 0.55;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        clicked => { root.clicked(); }
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
+                root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
+    }
+    t := Text {
+        x: 8px;
+        width: self.preferred-width;
+        text: root.label;
+        color: root.fg;
+        font-size: 12px;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        accessible-role: none;
+    }
+    if root.removable: Rectangle {
+        x: t.x + t.width + 1px;
+        y: (parent.height - self.height) / 2;
+        width: 14px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: x-ta.pressed ? Theme.pressed : x-ta.has-hover ? Theme.hover : transparent;
+        accessible-role: button;
+        accessible-label: root.remove-label;
+        accessible-action-default => { root.removed(); }
+        x-ta := TouchArea { mouse-cursor: pointer; clicked => { root.removed(); } }
+        Text {
+            text: "×";
+            color: root.fg;
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
+
+
+// A line of text that acts on a click, as a link does.
+export component LinkText inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size: 13px;
+    callback clicked();
+
+    height: t.preferred-height + 4px;
+    preferred-width: t.preferred-width;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { root.clicked(); } }
+    t := Text {
+        y: 2px;
+        width: parent.width;
+        text: root.text;
+        color: Theme.blue;
+        font-size: root.font-size;
+        overflow: elide;
+        accessible-role: none;
+    }
+}
+
+// The pin button on a selected block (as tall as its time's line: `height` is set): pins the note to the page, or
+// unpins it when it is `pinned`.
+component PinButton inherits Rectangle {
+    in property <bool> pinned;
+    callback clicked();
+
+    width: 22px;
+    border-radius: 4px;
+    background: ta.pressed ? Theme.pressed : ta.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.pinned ? "Unpin from this page" : "Pin to this page";
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    Image {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 12px;
+        height: 12px;
+        source: @image-url("icons/pin.svg");
+        colorize: root.pinned ? Theme.fg : Theme.time-fg;
+        accessible-role: none;
+    }
+}
+
+// The ⋯ button on a selected note block (after its pin button, or in its place): the note's menu, under it.
+component MoreButton inherits Rectangle {
+    callback clicked();
+
+    width: 22px;
+    border-radius: 4px;
+    background: ta.pressed ? Theme.pressed : ta.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: "Note actions";
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    Text {
+        text: "⋯";
+        color: Theme.time-fg;
+        font-size: 14px;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// One `BLine`: a wrapped `Text` in its kind's style (a `StyledText` for a rich line), or the picture at its place
+// (`PictureBlock`, read-only).
+export component LineView inherits Rectangle {
+    in property <BLine> line;
+    // The block's first line, bold (`first-bold`).
+    in property <bool> bold;
+    callback picture-clicked();
+    // A link in a rich line's text: its target as the markup has it (`blocks::link_target` reads it).
+    callback link-clicked(string);
+
+    property <length> text-size: root.line.kind != 1 ? Theme.font-size
+        : root.line.depth <= 1 ? 19px : root.line.depth == 2 ? 17px : 15px;
+
+    lay := VerticalLayout {
+        // The picture's left edge on the text's (`PictureBlock` insets its picture 6 px), as wide as the text at most.
+        if root.line.kind == 6: Rectangle {
+            height: pic.height;
+            pic := PictureBlock {
+                x: -6px;
+                width: parent.width + 6px;
+                label: root.line.text;
+                source: root.line.image;
+                pic-w: root.line.w;
+                pic-h: root.line.h;
+                loaded: root.line.loaded;
+                editable: false;
+                selected: false;
+                clicked(alt) => { root.picture-clicked(); }
+            }
+        }
+        // A quote: a bar, and its text dim.
+        if root.line.kind == 3: HorizontalLayout {
+            spacing: 10px;
+            Rectangle { width: 2px; background: Theme.hairline; }
+            if !root.line.rich: Text {
+                text: root.line.text;
+                color: Theme.dim;
+                font-size: Theme.font-size;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+            if root.line.rich: StyledText {
+                text: root.line.styled;
+                default-color: Theme.dim;
+                default-font-size: Theme.font-size;
+                link-color: Theme.blue;
+                min-width: 0px;
+                accessible-role: text;
+                accessible-label: root.line.text;
+                link-clicked(l) => { root.link-clicked(l); }
+            }
+        }
+        // Code: the system monospace, on a tint.
+        if root.line.kind == 4: Rectangle {
+            border-radius: 4px;
+            background: Theme.row-hover;
+            HorizontalLayout {
+                padding-left: 6px;
+                padding-right: 6px;
+                padding-top: 2px;
+                padding-bottom: 2px;
+                Text {
+                    text: root.line.text;
+                    color: Theme.fg;
+                    font-family: "Menlo";
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                }
+            }
+        }
+        if root.line.kind != 3 && root.line.kind != 4 && root.line.kind != 6: HorizontalLayout {
+            padding-left: root.line.kind == 2 ? root.line.depth * 16px : 0px;
+            if !root.line.rich: Text {
+                text: root.line.text;
+                color: root.line.kind == 5 ? Theme.time-fg : Theme.fg;
+                font-size: root.line.kind == 5 ? 12px : root.text-size;
+                font-weight: root.bold || root.line.kind == 1 ? 700 : 400;
+                wrap: word-wrap;
+                min-width: 0px;
+            }
+            if root.line.rich: StyledText {
+                text: root.line.styled;
+                default-color: root.line.kind == 5 ? Theme.time-fg : Theme.fg;
+                default-font-size: root.line.kind == 5 ? 12px : root.text-size;
+                link-color: Theme.blue;
+                min-width: 0px;
+                accessible-role: text;
+                accessible-label: root.line.text;
+                link-clicked(l) => { root.link-clicked(l); }
+            }
+        }
+    }
+}
+
+// A note block (spec §8): its time and meta on one dim line (a pinned block's pin before them; while it is `selected`,
+// the pin button after them, when the page can pin it, then ⋯), its lines (pictures at their place), the OCR line of a
+// screenshot-only note, "Show N more lines", its tag pills (while selected, each with a ×, then `+ tag`), its link
+// chips and "← N", an ambiguous chip's candidates, and while selected the notes that link to it. Links, pills, pictures
+// and the buttons act on their own click. Where a menu or the tag field shows is given in the window.
+export component BrowseBlock inherits Rectangle {
+    in property <BRow> block;
+    in property <bool> selected;
+    callback pin-toggled();
+    // ⋯ (the note's menu); a pill's right-click (the pill's menu) and its × (its tag's index in the note's tags:
+    // `tag-indexes`); `+ tag`. A pill's click passes the same index (`tag-clicked`).
+    callback note-menu(length, length);
+    callback pill-menu(int, length, length);
+    callback pill-removed(int);
+    callback add-tag(length, length);
+
+    // The note's controls show: × on its pills, `+ tag` and ⋯.
+    property <bool> controls: root.selected && root.block.actions;
+    callback picture-clicked(int);
+    callback more-lines-clicked();
+    callback tag-clicked(int);
+    callback chip-clicked(int);
+    // A link in a line's text: its target (`LineView`).
+    callback link-clicked(string);
+    callback candidate-clicked(int, int);
+    callback back-chip-clicked();
+    callback linked-from-clicked(int);
+
+    // `n` with its thousands grouped ("4,970").
+    pure function grouped(n: int) -> string {
+        if n < 1000 {
+            return n;
+        }
+        if n < 1000000 {
+            return floor(n / 1000) + "," + root.three(mod(n, 1000));
+        }
+        return floor(n / 1000000) + "," + root.three(mod(floor(n / 1000), 1000)) + "," + root.three(mod(n, 1000));
+    }
+    pure function three(n: int) -> string {
+        return n < 10 ? "00" + n : n < 100 ? "0" + n : n;
+    }
+
+    lay := VerticalLayout {
+        padding: Pg.inset;
+        spacing: 4px;
+        HorizontalLayout {
+            spacing: 6px;
+            if root.block.pinned: Rectangle {
+                width: 12px;
+                Image {
+                    y: (parent.height - self.height) / 2;
+                    width: 12px;
+                    height: 12px;
+                    source: @image-url("icons/pin.svg");
+                    colorize: Theme.time-fg;
+                    accessible-role: none;
+                }
+            }
+            time := Text {
+                horizontal-stretch: 1;
+                min-width: 0px;
+                text: root.block.meta == "" ? root.block.title : root.block.title + " · " + root.block.meta;
+                color: Theme.time-fg;
+                font-size: 12px;
+                overflow: elide;
+            }
+            if root.selected && root.block.pinnable: PinButton {
+                height: time.preferred-height;
+                pinned: root.block.pinned;
+                clicked => { root.pin-toggled(); }
+            }
+            if root.controls: MoreButton {
+                height: time.preferred-height;
+                clicked => { root.note-menu(self.absolute-position.x, self.absolute-position.y + self.height + 4px); }
+            }
+        }
+        for line[j] in root.block.lines: LineView {
+            line: line;
+            bold: j == 0 && root.block.first-bold;
+            picture-clicked => { root.picture-clicked(j); }
+            link-clicked(l) => { root.link-clicked(l); }
+        }
+        if root.block.ocr-line != "": Text {
+            text: root.block.ocr-line;
+            color: Theme.dim;
+            font-size: 13px;
+            wrap: word-wrap;
+            min-width: 0px;
+        }
+        if root.block.more-lines > 0: LinkText {
+            text: "Show " + root.grouped(root.block.more-lines) + " more lines";
+            clicked => { root.more-lines-clicked(); }
+        }
+        // The pills, then the chips, on the lines Rust wrapped them onto (Slint 1.18's `FlexboxLayout` would wrap them,
+        // but measures its height at a narrower width than it is given). A line is cut at the block's edge only when
+        // one pill or chip is wider than the block.
+        if root.block.tag-rows.length > 0: VerticalLayout {
+            spacing: 6px;
+            for run in root.block.tag-rows: Rectangle {
+                clip: true;
+                min-width: 0px;
+                height: pills.preferred-height;
+                pills := HorizontalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    for i in run.count: Chip {
+                        label: root.block.tags[run.first + i].text;
+                        fg: Theme.tag-pill-fg[root.block.tags[run.first + i].hue];
+                        bg: Theme.tag-pill-bg[root.block.tags[run.first + i].hue];
+                        removable: root.controls;
+                        remove-label: "Remove tag " + root.block.tag-names[run.first + i];
+                        clicked => { root.tag-clicked(root.block.tag-indexes[run.first + i]); }
+                        removed => { root.pill-removed(root.block.tag-indexes[run.first + i]); }
+                        menu(x, y) => { root.pill-menu(root.block.tag-indexes[run.first + i], x, y); }
+                    }
+                    if run.add && root.controls: Chip {
+                        label: "+ tag";
+                        fg: Theme.dim;
+                        accessible-label: "Add tag";
+                        clicked => {
+                            root.add-tag(self.absolute-position.x, self.absolute-position.y + self.height + 4px);
+                        }
+                    }
+                }
+            }
+        }
+        if root.block.chip-rows.length > 0: VerticalLayout {
+            VerticalLayout {
+                spacing: 6px;
+                for run in root.block.chip-rows: Rectangle {
+                    clip: true;
+                    min-width: 0px;
+                    height: links.preferred-height;
+                    links := HorizontalLayout {
+                        alignment: start;
+                        spacing: 6px;
+                        if run.back: Chip {
+                            label: "← " + root.block.back;
+                            fg: Theme.dim;
+                            clicked => { root.back-chip-clicked(); }
+                        }
+                        for i in run.count: Chip {
+                            label: root.block.chips[run.first + i].label;
+                            fg: root.block.chips[run.first + i].state == 3 ? Theme.placeholder : Theme.fg;
+                            enabled: root.block.chips[run.first + i].state != 3;
+                            clicked => { root.chip-clicked(run.first + i); }
+                        }
+                    }
+                }
+            }
+            // An ambiguous chip's notes, under the chips: each opens that note. A chip without them takes no room.
+            for chip[k] in root.block.chips: VerticalLayout {
+                padding-top: chip.candidates.length > 0 ? 4px : 0px;
+                for path[m] in chip.candidates: LinkText {
+                    text: path;
+                    clicked => { root.candidate-clicked(k, m); }
+                }
+            }
+        }
+        if root.block.expanded-links: VerticalLayout {
+            spacing: 2px;
+            padding-top: 4px;
+            Text {
+                text: "Linked from";
+                color: Theme.head-fg;
+                font-size: 11px;
+                font-weight: 600;
+            }
+            for first[m] in root.block.linked-from: LinkText {
+                text: first;
+                clicked => { root.linked-from-clicked(m); }
+            }
+        }
+    }
+}

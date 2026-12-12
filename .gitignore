@@ -1,0 +1,8 @@
+target/
+.DS_Store
+*.log
+.superpowers/
+.claude/worktrees/
+
+# Working notes (specs and plans) live in a separate private repo, cloned here.
+docs/superpowers/

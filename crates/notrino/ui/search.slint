@@ -1,0 +1,223 @@
+import { Theme } from "theme.slint";
+import { DragArea } from "drag.slint";
+import { TagRef, TagPill } from "tags.slint";
+
+export struct SPart { text: string, hit: bool }
+
+// One hit row. `parts` is the snippet split on the FTS markers; the best hit is the last row.
+export struct SRow { time: string, parts: [SPart], tags: [TagRef], ocr: bool, draft-mark: bool, selected: bool }
+
+component Tx inherits Text {
+    letter-spacing: self.font-size * Theme.tracking;
+    font-family: Theme.font;
+}
+
+component HitRow inherits Rectangle {
+    in property <SRow> r;
+    callback clicked;
+    callback tag-clicked(string, bool);
+    height: Theme.search-row-h;
+    border-radius: 6px;
+    background: r.selected ? Theme.row-selected : (ta.has-hover ? Theme.row-hover : transparent);
+    accessible-role: list-item;
+    accessible-label: r.time;
+    accessible-item-selectable: true;
+    accessible-item-selected: r.selected;
+
+    // The row's layout sits inside its TouchArea, so a tag pill's own TouchArea takes its click first and the row keeps
+    // its hover.
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+        HorizontalLayout {
+            padding-left: 8px; padding-right: 8px; spacing: 8px;
+            Tx { text: r.time; font-size: 13px; color: Theme.time-fg; vertical-alignment: center; min-width: self.preferred-width; }
+            // The snippet column: runs of text, hits highlighted. Overflow fades out over the last 16 px (no "...").
+            Rectangle {
+                horizontal-stretch: 1;
+                // Without this the parts' widths propagate up as a min-width and squeeze the badges.
+                min-width: 0px;
+                clip: true;
+                HorizontalLayout {
+                    alignment: start;
+                    for p in r.parts: Rectangle {
+                        width: pt.preferred-width;
+                        // The hit highlight hugs the text line (font size plus 2 px), centered in the row.
+                        if p.hit: Rectangle {
+                            width: parent.width; height: pt.preferred-height + 2px; y: (parent.height - self.height) / 2;
+                            background: Theme.hit-bg;
+                            border-radius: 3px;
+                        }
+                        pt := Tx { text: p.text; wrap: no-wrap; overflow: clip; font-size: 13px; color: Theme.fg; font-weight: p.hit ? 600 : 400; vertical-alignment: center; }
+                    }
+                }
+                Rectangle {
+                    x: parent.width - self.width; width: 16px;
+                    background: @linear-gradient(90deg, transparent 0%, r.selected ? Theme.search-fade-sel : (ta.has-hover ? Theme.search-fade-hover : Theme.card) 100%);
+                }
+            }
+            if r.draft-mark: Rectangle {
+                width: pill.preferred-width + 12px; height: 16px; y: (parent.height - self.height) / 2;
+                background: Theme.pill-bg; border-radius: 8px;
+                pill := Tx { text: "draft"; font-size: 10px; color: Theme.pill-fg; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            if r.ocr: Tx { text: "📷 OCR"; font-size: 11px; color: Theme.blue; vertical-alignment: center; min-width: self.preferred-width; }
+            // A tag pill: a click searches that tag alone, a ⌘-click adds it to the query; never the row's click.
+            if r.tags.length > 0: HorizontalLayout {
+                spacing: 4px;
+                for t in r.tags: TagPill {
+                    tag: t;
+                    hover: pta.has-hover;
+                    y: (parent.height - self.height) / 2;
+                    accessible-role: button;
+                    accessible-label: "Tag " + t.text + (t.hit ? ", matched" : "");
+                    accessible-action-default => { root.tag-clicked(t.text, false); }
+                    pta := TouchArea {
+                        // ⌘ as the press went down (`control` is ⌘ on macOS).
+                        property <bool> cmd;
+                        mouse-cursor: pointer;
+                        pointer-event(e) => { if e.kind == PointerEventKind.down { self.cmd = e.modifiers.control; } }
+                        clicked => { root.tag-clicked(t.text, self.cmd); }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The hit region next to the search bar. `height` is set by the parent. The rows come best last: above the bar they
+// are bottom-anchored (the best at the bottom); below it (`best-first`) they run in reverse, top-anchored, so the best
+// hit is always next to the bar.
+export component SearchResults inherits Rectangle {
+    in property <[SRow]> rows;
+    in property <string> empty-text;
+    in property <bool> error;
+    // Row index (within `rows`) of the selection; -1 for none.
+    in property <int> sel;
+    in property <bool> best-first;
+    callback row-clicked(int);
+    callback tag-clicked(string, bool);
+
+    visible: self.height > 0.5px;
+    clip: true;
+
+    // Where row `i` sits, counted from the top.
+    pure function slot(i: int) -> int { return root.best-first ? root.rows.length - 1 - i : i; }
+
+    fl := Flickable {
+        width: parent.width; height: parent.height;
+        content-width: parent.width;
+        content-height: max(root.rows.length * Theme.search-row-h, parent.height);
+        // Scrolled to the end next to the bar.
+        function to-anchor() { self.content-y = root.best-first ? 0px : min(0px, self.height - self.content-height); }
+        function reveal() {
+            if root.sel >= 0 {
+                let s = root.slot(root.sel);
+                if self.content-y + s * Theme.search-row-h < 0px {
+                    self.content-y = -s * Theme.search-row-h;
+                } else if self.content-y + (s + 1) * Theme.search-row-h > self.height {
+                    self.content-y = self.height - (s + 1) * Theme.search-row-h;
+                }
+            }
+        }
+        // The viewport's height before the last resize, to know whether the selection was in view when it shrinks.
+        property <length> prev-h;
+        function resized() {
+            let s = root.slot(root.sel);
+            if root.sel >= 0 && self.content-y + s * Theme.search-row-h >= 0px && self.content-y + (s + 1) * Theme.search-row-h <= self.prev-h {
+                self.to-anchor();
+                self.reveal();
+            } else {
+                self.to-anchor();
+            }
+            self.prev-h = self.height;
+        }
+        changed height => { self.resized(); }
+        changed content-height => { self.to-anchor(); }
+        init => { self.to-anchor(); self.prev-h = self.height; }
+
+        for r[i] in root.rows: HitRow {
+            x: 0px;
+            y: root.best-first ? root.slot(i) * Theme.search-row-h : fl.content-height - (root.rows.length - i) * Theme.search-row-h;
+            width: parent.width;
+            r: r;
+            clicked => { root.row-clicked(i); }
+            tag-clicked(t, add) => { root.tag-clicked(t, add); }
+        }
+    }
+    // Selection moves are revealed by the keyboard; the rows' own anchoring covers the rest.
+    changed sel => { fl.reveal(); }
+    changed best-first => { fl.to-anchor(); }
+
+    if root.rows.length == 0 && root.empty-text != "": Tx {
+        x: 14px; width: parent.width - 28px; height: Theme.search-row-h;
+        text: root.empty-text; font-size: 13px; vertical-alignment: center;
+        color: root.error ? Theme.error : Theme.dim;
+    }
+}
+
+// The search bar: icon, input, "Esc: back" hint and ×. `edited` fires on the user's typing only.
+export component SearchBar inherits Rectangle {
+    in-out property <string> query <=> input.text;
+    out property <string> preedit <=> input.preedit-text;
+    // The caret's byte offset in `query`, and the input column's x in the bar (where the `#` popup lines up).
+    out property <int> caret: input.cursor-position-byte-offset;
+    out property <length> input-x: input-col.x;
+    callback edited(string);
+    callback exit();
+    // The bar's padding and gaps move the panel (see `DragArea`).
+    callback drag-start();
+    callback drag-end();
+    callback recenter();
+    height: Theme.search-bar-h;
+
+    // The input has the keyboard.
+    out property <bool> input-focused: input.has-focus;
+
+    public function focus-input() { input.focus(); }
+    // Puts the caret at byte `i` (no selection).
+    public function set-caret(i: int) { input.set-selection-offsets(i, i); }
+
+    // Under the icon, the input and ×: what they leave free moves the panel.
+    DragArea { drag-start => { root.drag-start(); } drag-end => { root.drag-end(); } recenter => { root.recenter(); } }
+
+    HorizontalLayout {
+        padding-left: 14px; padding-right: 10px; spacing: 10px;
+        Image {
+            source: @image-url("icons/search.svg");
+            width: 20px; height: 20px; y: (parent.height - self.height) / 2;
+            image-fit: contain;
+            // A label for the field, not a button: dimmer than the × beside it.
+            colorize: Theme.dim;
+            accessible-role: none;
+        }
+        input-col := Rectangle {
+            horizontal-stretch: 1;
+            TouchArea { } // the input's whole column belongs to the input, never a drag
+            input := TextInput {
+                width: parent.width; height: self.preferred-height; y: (parent.height - self.height) / 2;
+                single-line: true;
+                font-family: Theme.font; font-size: Theme.font-size;
+                color: Theme.fg;
+                selection-background-color: Theme.selection;
+                selection-foreground-color: Theme.fg;
+                accessible-label: "Search notes";
+                edited => { root.edited(self.text); }
+            }
+            if input.text == "" && input.preedit-text == "": Tx {
+                width: parent.width; text: "Search notes"; font-size: Theme.font-size; color: Theme.placeholder;
+                vertical-alignment: center;
+            }
+        }
+        Tx { text: "Esc: back"; font-size: 12px; color: Theme.placeholder; vertical-alignment: center; }
+        Rectangle {
+            width: 28px; height: 24px; y: (parent.height - self.height) / 2;
+            border-radius: Theme.button-radius;
+            background: xta.has-hover ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: "Exit search";
+            accessible-action-default => { root.exit(); }
+            Tx { text: "×"; font-size: Theme.font-size; color: Theme.fg; horizontal-alignment: center; vertical-alignment: center; }
+            xta := TouchArea { clicked => { root.exit(); } }
+        }
+    }
+}

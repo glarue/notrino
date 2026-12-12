@@ -1,0 +1,839 @@
+import { Theme } from "theme.slint";
+import { ComposeCard, PictureChip } from "compose.slint";
+import { PieceRow } from "column.slint";
+import { EditorBridge } from "editor.slint";
+import { HistoryList, Indicator, HRow, InkRect } from "history.slint";
+import { SearchResults, SearchBar, SRow, SPart } from "search.slint";
+import { TagPopup, TagItem, OverflowMenu, TrashConfirm, LineBubble } from "popup.slint";
+import { ModeBar, ConflictBar, TwoDevicesBar } from "notebar.slint";
+import { DragArea } from "drag.slint";
+import { BLine } from "browse-block.slint";
+import { Palette } from "std-widgets.slint";
+export { EditorBridge, Seg } from "editor.slint";
+export { PieceRow, PictureAction, ColumnKey } from "column.slint";
+export { PictureChip } from "compose.slint";
+export { HRow, InkRect } from "history.slint";
+export { TagRef } from "tags.slint";
+export { SRow, SPart } from "search.slint";
+export { TagItem } from "popup.slint";
+export { Theme } from "theme.slint";
+export { PreviewTheme } from "preview-theme.slint";
+export { SettingsWindow, LedgerSection } from "settings.slint";
+export { AboutPlace, AboutFacts, AboutWindow } from "about.slint";
+export { ViewerWindow } from "viewer.slint";
+export { BrowseWindow } from "browse.slint";
+export { BSideRow, BHeat } from "browse-sidebar.slint";
+export { BRow, BLine, BChip, BRun } from "browse-block.slint";
+export { SettingKind, SettingChoice, Swatch, PaletteCard, SettingRow } from "settings-controls.slint";
+// The std widgets' palette: Rust sets the Settings window's `color-scheme` to the polarity of the colors it wears.
+export { Palette }
+
+export component PanelWindow inherits Window {
+    no-frame: true;
+    background: transparent;
+    // The height is the frame's (`FrameCtl` sizes the window to the card plus any claim).
+    width: 640px;
+    default-font-family: Theme.font;
+    default-font-size: Theme.font-size;
+    // The card's hairline outline (see Theme.card-border); exposed so tests can assert it.
+    out property <length> card-border-w: Theme.card-border-w;
+    out property <color> card-border-color: Theme.card-border;
+
+    // Esc pressed in the panel (or the × button).
+    callback escape();
+    // ⌘Q pressed in the panel.
+    callback quit();
+    // ⌘, pressed in the panel.
+    callback open-settings();
+    // ⌘⇧B in the panel, or its footer button: the browse window.
+    callback open-browse();
+    // The system appearance flipped (Dark ↔ Light). The panel's `Palette` follows the system: nothing sets it (the
+    // Settings window's own is set to the slot it edits, so it can't tell).
+    callback system-appearance-changed();
+    property <ColorScheme> system-scheme: Palette.color-scheme;
+    changed system-scheme => { root.system-appearance-changed(); }
+
+    in-out property <string> text <=> compose.text;
+    in-out property <bool> format-bar <=> compose.format-bar;
+    in property <bool> has-drafts <=> compose.has-drafts;
+    in property <bool> can-save <=> compose.can-save;
+    // The panel tokens' polarity: picks the mark that reads on the card.
+    in property <bool> brand-dark <=> compose.brand-dark;
+    in property <bool> mark-footer <=> compose.mark-footer;
+    in property <bool> shot-on <=> compose.shot-on;
+    in property <image> thumb <=> compose.thumb;
+    in property <length> thumb-w <=> compose.thumb-w;
+    in property <length> thumb-h <=> compose.thumb-h;
+    // The compose pictures' chips (`ComposeCard::pictures`).
+    in property <[PictureChip]> pictures <=> compose.pictures;
+    in property <string> toast <=> compose.toast;
+    in property <bool> toast-error <=> compose.toast-error;
+    // The toast's button (a delete's "Undo"; empty: none), and its click.
+    in property <string> toast-action <=> compose.toast-action;
+    callback toast-action-clicked();
+    // The toast whole (a delete's line names its note in full), and a click on a cut toast: its bubble (`Nav.popup`)
+    // opens or closes. The bubble shows only while there is a line (`line-shown`).
+    in property <string> toast-full <=> compose.toast-full;
+    callback toast-clicked();
+    in property <bool> line-open;
+    property <bool> line-shown: root.line-open && root.toast != "";
+    // Visible card height: the history list (`drawer-h`) above the compose card.
+    out property <length> card-h: compose.card-h + root.drawer-h + root.search-region-h + root.search-bar-h + root.mode-bar-h + root.conflict-bar-h;
+    // The compose card's own height (the drawer, results and bars sit above it).
+    out property <length> compose-h <=> compose.card-h;
+    // Window geometry, set by `FrameCtl` when the frame changes (window-local, y down). The defaults are mode P: the
+    // card bottom-anchored in a fixed window, nothing pushed.
+    // The rest card's bottom edge in the window.
+    in property <length> rest-bottom: root.height;
+    // Screen space above / below the rest card (its edge to the display's work area). Large = unconstrained.
+    in property <length> room-above: 100000px;
+    in property <length> room-below: 100000px;
+    // The room above the rest inside the window, what the push measures against: `room-above`, or less after a drag
+    // moved a pushed window down (the window keeps its spot, so the card keeps its place in it).
+    in property <length> push-room: 100000px;
+    // How far the drawer (or the results) may push the card down (the ceiling push), and the cap on the search bar plus
+    // results.
+    in property <length> push-limit: 0px;
+    // The drawer eases into the ceiling push over a knee this wide (`[edge] push_knee_px`; 0 = the hard handoff).
+    in property <length> push-knee: 0px;
+    in property <length> search-room: 100000px;
+    // The results open below the card (R4: no room above): the card mirrors about compose (compose, the bar, the
+    // results with the best hit first) and stays top-anchored on the rest. Set by `FrameCtl` when search opens (and,
+    // under `flip-live`, once mid-search).
+    in property <bool> search-below;
+    // `flip-live` is moving the results to the other side (set by `FrameCtl` once the window has room for both): the
+    // bar and the results fade out where they are and the region settles closed; then `search-below` flips and this
+    // clears, so they fade in on the new side. The same bar (and its input, focus and caret) throughout.
+    in property <bool> search-flip;
+    // The room search claims: the bar and the results region's target height (not its animated one), so the window
+    // grows with the results, once per change. `search-want-max` (the bar and the results at their tallest) picks the
+    // side when search opens (R4).
+    out property <length> search-want-h: Theme.search-bar-h + min(root.search-h, Theme.search-max-h);
+    out property <length> search-want-max: Theme.search-bar-h + Theme.search-max-h;
+    callback search-want-changed(length);
+    changed search-want-h => { root.search-want-changed(self.search-want-h); }
+    // The rest card's natural height (compose plus the note bars) and what it may show: the editor absorbs the
+    // difference while a growth waits for the window (`FrameCtl` raises `base-granted` once the window is big enough).
+    out property <length> base-want: compose.want-h + root.mode-bar-h + root.conflict-bar-h;
+    in property <length> base-granted: 100000px;
+    out property <length> base-h: min(root.base-want, root.base-granted);
+    // The card's top in the window: the rest card stays on the rest, pushed down by what overflows the room above;
+    // what sits above it (the drawer, the results unless they are below) grows upward.
+    out property <length> card-top: root.rest-bottom + root.push - (root.card-h - root.below-h);
+    // The ceiling handoff. The Rust twin is `sizer::push_knee`; keep the two identical.
+    property <length> over: root.card-h - root.below-h - root.base-h - root.push-room;
+    property <length> over-shut: root.over - root.drawer-h;
+    property <length> over-open: root.over-shut + root.list-view-h;
+    property <length> knee: root.push-knee > 0px && root.over-shut < 0px && root.over-open > 0px
+        ? min(root.push-knee, -2 * root.over-shut, 2 * root.over-open, 2 * root.push-limit) : 0px;
+    property <length> push: root.knee <= 0px || root.over >= root.knee / 2 ? clamp(root.over, 0px, root.push-limit)
+        : root.over <= -root.knee / 2 ? 0px
+        : min(root.push-limit, (root.over + root.knee / 2) * ((root.over + root.knee / 2) / (2 * root.knee)));
+    callback base-want-changed(length);
+    changed base-want => { root.base-want-changed(self.base-want); }
+    // A click in the window outside the card (the headroom a claim added).
+    callback headroom-clicked();
+    out property <bool> editor-at-top <=> compose.editor-at-top;
+    out property <bool> caret-first-line <=> compose.caret-first-line;
+    out property <bool> caret-last-line <=> compose.caret-last-line;
+    // Column mode (`ColumnCtl`): a note with pictures shows as a column of runs and pictures; `text` mirrors it.
+    in property <bool> column-mode <=> compose.column-mode;
+    in property <[PieceRow]> pieces <=> compose.pieces;
+    out property <length> column-content-h <=> compose.column-content-h;
+    out property <length> column-w <=> compose.column-w;
+    out property <int> focused-run <=> compose.focused-run;
+    out property <int> run-caret <=> compose.run-caret;
+    out property <int> run-anchor <=> compose.run-anchor;
+    out property <bool> column-has-keyboard <=> compose.column-has-keyboard;
+    // The column's own catcher has the keyboard (a picture is selected).
+    out property <bool> column-picking <=> compose.column-picking;
+    callback run-edited <=> compose.run-edited;
+    callback run-focused <=> compose.run-focused;
+    callback picture-clicked <=> compose.picture-clicked;
+    callback picture-menu <=> compose.picture-menu;
+    callback picture-action <=> compose.picture-action;
+    callback run-caret-moved <=> compose.run-caret-moved;
+    // A key at the column, before its run sees it, or the column's own while a picture is selected: true when taken.
+    callback column-key <=> compose.column-key;
+    // What a column took in (typed, composed or pasted) while a picture is selected.
+    callback column-typed <=> compose.column-typed;
+    // A picture dragged to move it (where the drop line shows, or below 0 for none), and the drag's end (`true`: let go
+    // to drop it there); a picture's corner handle dragged (the width it shows at), and let go at a width.
+    callback picture-drag <=> compose.picture-drag;
+    callback picture-dropped <=> compose.picture-dropped;
+    callback picture-resizing <=> compose.picture-resizing;
+    callback picture-resized <=> compose.picture-resized;
+    // Files dragged over the window: the pointer's y in it (-1px while none hover), and where the column's drop line
+    // shows for them (below 0: none).
+    in property <length> files-y <=> compose.files-y;
+    callback files-hover <=> compose.files-hover;
+    // The picture menu's height (Rust makes room for it before `show-picture-menu`).
+    out property <length> picture-menu-h <=> compose.picture-menu-h;
+
+    // History list state, set from Rust every frame. `rows` is a windowed slice with absolute `y`.
+    in property <[HRow]> rows;
+    in property <length> list-top;
+    in property <length> list-view-h;
+    in property <length> drawer-h;
+    in property <length> top-stretch;
+    in property <string> sticky-label;
+    in property <int> sticky-count;
+    // The pinned day label fades in over the last this many px of an open (0 = always shown; `label_print_px`).
+    in property <length> label-print: 0px;
+    in property <string> start-label;
+    in property <bool> at-end;
+    in property <bool> empty-history;
+    in property <bool> reduce-motion;
+    // Pull indicator (hinge on the list / editor boundary).
+    in property <[InkRect]> ink;
+    in property <bool> chev-visible;
+    in property <int> chev-dir;
+    in property <float> chev-len;
+    in property <float> chev-angle;
+    in property <length> chev-lift;
+    in property <length> chev-stroke;
+    in property <float> chev-alpha;
+    in property <length> chev-w: 14px;
+    in property <bool> chev-butt;
+    in property <bool> chev-dot;
+    in property <length> chev-dot-y;
+    in property <length> chev-dot-d;
+    // Scrub callout.
+    in property <string> scrub-label;
+    in property <float> scrub-alpha;
+    in property <length> scrub-y;
+    // Tune mode (NOTRINO_TUNE): the one-line HUD.
+    in property <string> tune-hud;
+    in property <bool> tune-hud-visible;
+    // ⌘S (0) / ⌘D (1). True = handled (only in tune mode).
+    callback tune-key(int) -> bool;
+    // ⌘⇧P (1) / ⌘⇧O (-1): the next or previous indicator preset. True = handled (false with `preset_keys` off).
+    callback preset-key(int) -> bool;
+    // The preset tip at compose's top left: its text, and its opacity (set from Rust while it shows and fades).
+    in property <string> preset-label;
+    in property <float> preset-label-alpha;
+    // Row index within `rows`; -1 on leave.
+    callback row-clicked(int);
+    callback row-hovered(int);
+    callback history-clicked();
+    // Non-macOS scroll fallback (macOS uses an NSEvent monitor).
+    callback wheel(length, bool);
+    // Topmost view: 0 compose, 1 history, 2 search, 3 note (set by the router).
+    in property <int> view;
+    callback search-clicked();
+    // Search (view == 2): hit rows (best last), the input (two-way), the empty / error text and the region's target height.
+    in property <[SRow]> search-rows;
+    in-out property <string> search-query <=> search-bar.query;
+    // The search input's caret (a byte offset in `search-query`); `set-search-caret` moves it. Any move (typing,
+    // arrows, a click, a caret set from code) reports `search-caret-moved`, so the `#` popup follows the caret.
+    out property <int> search-caret: search-bar.caret;
+    callback search-caret-moved();
+    changed search-caret => { root.search-caret-moved(); }
+    in property <string> search-empty-text;
+    in property <bool> search-error;
+    in property <length> search-h;
+    in property <int> search-sel: -1;
+    // `[views]` in motion.toml: the enter / exit fade (ms) and the enter offset.
+    in property <int> views-fade-ms: 120;
+    in property <length> views-slide: 8px;
+    // Note (view == 3), set by the router and `NoteCtl`: 0 edit / 1 append, the bar's title and time, whether the
+    // note can be edited at all, a changed-on-disk conflict, the editor's read-only flag and the footer label.
+    in property <int> note-mode;
+    in property <string> note-title;
+    in property <string> note-time;
+    in property <bool> note-editable: true;
+    in property <bool> note-conflict;
+    // A copy of the open note waits for the user's choice (the sync engine); its bar yields to the conflict bar.
+    in property <bool> note-two-devices;
+    // An edit of a note still in the cloud (`NoteCtl`): what its text area says while it downloads ("Downloading…"), or
+    // that it couldn't; empty otherwise. With `note-retry`, Try Again (`note-try-again`) asks for it again.
+    in property <string> note-status;
+    in property <bool> note-retry;
+    callback note-try-again();
+    // A note opened from the list or search reads formatted until an edit starts (`NoteCtl`): its lines as a Browse
+    // block shows them, the first bold, opened at the end or the top (each open counted: `reading-opens`); the bar
+    // has no mode chip meanwhile. A key that edits (`reading-key`) and a click no link took (`reading-line-clicked`: a
+    // line, or -1 below the last) end it; a link in a line is `reading-link-clicked`.
+    in property <bool> note-reading <=> compose.reading;
+    in property <[BLine]> reading-lines <=> compose.reading-lines;
+    in property <bool> reading-titled <=> compose.reading-titled;
+    in property <bool> reading-from-end <=> compose.reading-from-end;
+    in property <int> reading-opens <=> compose.reading-opens;
+    callback reading-key <=> compose.reading-key;
+    callback reading-line-clicked <=> compose.reading-line-clicked;
+    callback reading-link-clicked <=> compose.reading-link-clicked;
+    in property <bool> read-only <=> compose.read-only;
+    in property <string> save-label <=> compose.save-label;
+    callback conflict-overwrite();
+    callback conflict-keep-both();
+    callback conflict-resolve();
+    callback two-devices-resolve();
+    callback search-edited(string);
+    // The `#` tag popup, also the search bar's `app:` / `project:` completion and the `[[` / `@@` link picker (set by
+    // Rust from the nav stack and the editor text). `tag-key`: 0 up, 1 down, 2 accept; true = consumed. `tag-sel` is -1
+    // on the hint row. `tag-popup-wide`: link mode. `tag-popup-names`: what the rows are ("Tag", "App", "Project"), for
+    // the list's accessible name.
+    in property <[TagItem]> tag-items;
+    in property <int> tag-sel;
+    in property <bool> tag-hint;
+    in property <bool> tag-popup-open;
+    in property <bool> tag-popup-wide;
+    in property <string> tag-popup-names: "Tag";
+    callback tag-accept(int);
+    callback tag-key(int) -> bool;
+    // The ⋯ menu (`Nav.popup`): open or not, the toggle (the ⋯ button), an item (0 recent, 1 restore, 2 new note,
+    // 3 auto-screenshot, 4 settings, 5 browse notes, 6 delete note or discard draft) and a click outside any open
+    // popup. Delete Note shows while `trash-visible`, on while `trash-enabled`; it is Discard Draft while
+    // `trash-draft` (the box holds a draft reopened from the list, and no note is on top).
+    in property <bool> overflow-open;
+    in property <bool> auto-shot;
+    in property <bool> trash-visible;
+    in property <bool> trash-enabled;
+    in property <bool> trash-draft;
+    callback menu-toggle();
+    callback menu-pick(int);
+    callback popup-dismiss();
+    // The prompt before a delete or a discard (`Nav.popup`, set by `Ctl::ask_trash`): its question naming the note or
+    // draft, where a note goes (Recently Deleted for the days set, or the Trash), how many notes link to it (empty for
+    // none), the word on its red button (`Delete`, `Discard`), and its answer (true: Return or its red button; false:
+    // Cancel). While it is open no key but Return, Esc and ⌘Q does anything.
+    in property <bool> confirm-open;
+    in property <string> confirm-title;
+    in property <string> confirm-place;
+    in property <string> confirm-links;
+    in property <string> confirm-action: "Delete";
+    callback confirm-answered(bool);
+    // The trash button or ⇧⌘⌫: ask to delete the open note, or to discard the reopened draft.
+    callback trash-clicked();
+    // How far the wanted popup (`tag-popup-open` / `overflow-open` / `confirm-open` / `line-shown`) reaches past the
+    // rest card's top and bottom on screen; 0 when closed or inside. Known before it shows: `FrameCtl` claims the room,
+    // then grants it.
+    out property <length> popup-over-top: root.tag-popup-open ? root.over-top(root.tag-y)
+        : root.overflow-open ? root.over-top(root.menu-y)
+        : root.confirm-open ? root.over-top(root.confirm-y)
+        : root.line-shown ? root.over-top(root.line-y) : 0px;
+    out property <length> popup-over-bottom: root.tag-popup-open ? root.over-bottom(root.tag-y + tag-popup.height)
+        : root.overflow-open ? root.over-bottom(root.menu-y + overflow-menu.height)
+        : root.confirm-open ? root.over-bottom(root.confirm-y + trash-confirm.height)
+        : root.line-shown ? root.over-bottom(root.line-y + line-bubble.height) : 0px;
+    callback popup-overhang(length, length);
+    changed popup-over-top => { root.popup-overhang(self.popup-over-top, self.popup-over-bottom); }
+    changed popup-over-bottom => { root.popup-overhang(self.popup-over-top, self.popup-over-bottom); }
+    // The window has room for a popup that reaches past the card (mode P: always).
+    in property <bool> popup-granted: true;
+    property <bool> popup-ok: root.popup-granted || (root.popup-over-top <= 0px && root.popup-over-bottom <= 0px);
+    // The spelling menu's height (Rust makes room for it before `show-spell-menu`).
+    out property <length> spell-menu-h <=> compose.spell-menu-h;
+    callback search-row-clicked(int);
+    // A tag pill on a hit row; `true` = ⌘ held (add the tag to the query).
+    callback search-tag-clicked(string, bool);
+    property <duration> fade: root.views-fade-ms * 1ms;
+    // The search bar and results: before the rest card (above it) or after it (`search-below`).
+    property <length> lead-h: root.search-below ? 0px : root.search-region-h + root.search-bar-h;
+    property <length> below-h: root.search-below ? root.search-region-h + root.search-bar-h : 0px;
+    property <length> compose-y: root.drawer-h + root.lead-h + root.mode-bar-h + root.conflict-bar-h;
+    property <length> compose-bottom: root.compose-y + compose.height;
+    // The rest card's span in the card.
+    property <length> rest-bottom-c: root.card-h - root.below-h;
+    property <length> rest-top-c: root.rest-bottom-c - root.base-h;
+    // A popup's reach past the rest card's top / bottom (card coordinates in, screen px out). A push only moves the
+    // card down, so the top is exact or generous and the bottom adds the most it could be pushed.
+    pure function over-top(top: length) -> length { return max(0px, root.rest-top-c - top); }
+    pure function over-bottom(bottom: length) -> length { return max(0px, bottom - root.rest-bottom-c + root.push-limit); }
+    // The `#` popup: below the caret if it fits in the card; else above if the screen has room there; else below. In
+    // search it opens from the bar's input toward the rest card: above the bar when the results are below, else below.
+    property <length> tag-below-y: root.compose-y + compose.caret-y + 18px + 4px;
+    property <length> tag-above-y: root.compose-y + compose.caret-y - 4px - tag-popup.height;
+    property <bool> tag-up: root.tag-below-y + tag-popup.height > root.rest-bottom-c - 4px && root.over-top(root.tag-above-y) <= root.room-above;
+    property <length> tag-y: root.in-search
+        ? (root.search-below ? root.search-bar-y - 4px - tag-popup.height : root.search-bar-y + root.search-bar-h + 4px)
+        : (root.tag-up ? root.tag-above-y : root.tag-below-y);
+    property <length> tag-x: root.in-search ? search-bar.input-x : compose.caret-x;
+    // The ⋯ menu: above the button unless it would reach past the screen room above, then below.
+    property <length> menu-btn-y: root.compose-y + compose.overflow-top;
+    property <length> menu-above-y: root.menu-btn-y - 4px - overflow-menu.height;
+    property <length> menu-y: root.over-top(root.menu-above-y) > root.room-above ? root.menu-btn-y + compose.overflow-h + 4px : root.menu-above-y;
+    // The confirm prompt: placed as the ⋯ menu is, at its anchor (the trash button).
+    property <length> confirm-anchor-left: compose.trash-left;
+    property <length> confirm-anchor-top: compose.trash-top;
+    property <length> confirm-anchor-h: compose.trash-h;
+    property <length> confirm-btn-y: root.compose-y + root.confirm-anchor-top;
+    property <length> confirm-above-y: root.confirm-btn-y - 4px - trash-confirm.height;
+    property <length> confirm-y: root.over-top(root.confirm-above-y) > root.room-above ? root.confirm-btn-y + root.confirm-anchor-h + 4px : root.confirm-above-y;
+    // The full line's bubble: placed as the ⋯ menu is, at the toast's text.
+    property <length> line-text-y: root.compose-y + compose.toast-top;
+    property <length> line-above-y: root.line-text-y - 4px - line-bubble.height;
+    property <length> line-y: root.over-top(root.line-above-y) > root.room-above ? root.line-text-y + compose.toast-h + 4px : root.line-above-y;
+    // A point in the card on the toast's button; false with none.
+    pure function on-toast-action(x: length, y: length) -> bool {
+        return root.toast-action != "" && x >= compose.toast-action-left && x < compose.toast-action-right
+            && y >= root.line-text-y && y < root.line-text-y + compose.toast-h;
+    }
+    property <bool> in-search: root.view == 2;
+    property <bool> in-note: root.view == 3;
+    // The bars take their height at once (the card grows with them); only their opacity and offset ease.
+    property <length> mode-bar-h: root.in-note ? Theme.mode-bar-h : 0px;
+    property <bool> show-conflict-bar: root.in-note && root.note-mode == 0 && root.note-conflict;
+    property <bool> show-two-devices-bar: root.in-note && root.note-two-devices && !root.show-conflict-bar;
+    property <length> conflict-bar-h: root.show-conflict-bar || root.show-two-devices-bar ? Theme.conflict-bar-h : 0px;
+    // The results region: `FrameCtl` settles `search-region-h` toward `search-region-target` on the frame clock
+    // (`[views] results_*`, the drawer's spring family), never past `search-region-cap` (the room the window has for
+    // it: it grows only once the window has). The card yields on the same motion: `card-h` and `card-top` follow it. The
+    // bar is there or not.
+    out property <length> search-region-cap: max(0px, root.search-room - Theme.search-bar-h);
+    out property <length> search-region-target: root.search-shown ? min(root.search-h, root.search-region-cap) : 0px;
+    in property <length> search-region-h;
+    callback search-target-changed(length);
+    changed search-region-target => { root.search-target-changed(self.search-region-target); }
+    // The bar's slot in the card: its full height, except while `flip-live` folds it into the results' settle
+    // (`search-bar-open`, stepped by `FrameCtl` on the same rules), so the card's edges move on the motion. The bar
+    // itself keeps its height (and its input the focus), clipped to the slot and anchored at compose.
+    in property <length> search-bar-open: 100000px;
+    out property <length> search-bar-full: Theme.search-bar-h;
+    property <length> search-bar-h: root.in-search ? min(Theme.search-bar-h, root.search-bar-open) : 0px;
+    // The bar's slot's top in the card: under compose when the results are below, else under the results.
+    property <length> search-bar-y: root.search-below ? root.compose-bottom : root.drawer-h + root.search-region-h;
+    // Search is open and not mid-flip: the bar and the results show.
+    property <bool> search-shown: root.in-search && !root.search-flip;
+    // Each bar sits rigidly in its layout slot; only this slide offset (and the opacity) eases.
+    property <length> search-slide: root.search-shown ? 0px : (root.reduce-motion ? 0px : root.views-slide);
+    property <length> mode-slide: root.in-note ? 0px : (root.reduce-motion ? 0px : root.views-slide);
+    animate search-slide { duration: root.fade; easing: ease-out; }
+    animate mode-slide { duration: root.fade; easing: ease-out; }
+    // Nav keys: (0 up, 1 down, 2 enter, 3 esc, 4 ⌘F, 5 ⌘E, 6 ⌘N, alt held). True = handled; the editor never sees it.
+    callback nav-key(int, bool) -> bool;
+    // List opacity: the Reduced Motion open fades 0 -> 1 instead of sliding.
+    in property <float> list-alpha: 1.0;
+    // The search input holds an IME composition: ↑ ↓ ↩ Esc belong to the IME, not to `nav-key`.
+    out property <bool> search-composing: root.in-search && search-bar.preedit != "";
+    out property <bool> menu-open <=> compose.menu-open;
+    out property <int> sel-start <=> compose.sel-start;
+    out property <int> sel-end <=> compose.sel-end;
+
+    callback edited();
+    callback save();
+    callback restore();
+    callback toggle-shot();
+    callback retake-shot();
+    callback remove-picture(int);
+    callback attach-picture();
+    callback wrap(string, bool);
+    callback undo();
+    callback redo();
+    // Mouse down on a grab surface (the card's padding ring, the footer, search bar and mode bar gaps): AppKit drags
+    // the window; `drag-end` on the release. Double click: recenter it.
+    callback drag-start();
+    callback drag-end();
+    callback recenter();
+
+    // Puts keyboard focus where the view types (call after each show): the search input while search is open, else
+    // the editor. Esc and ⌘Q are not handled there, so they bubble up to the `keys` scope around it.
+    public function focus-panel() {
+        if root.in-search { search-bar.focus-input(); } else { compose.focus-editor(); }
+    }
+    public function set-selection(a: int, b: int) {
+        compose.set-selection(a, b);
+    }
+    // Column mode: the keyboard to run `i`, caret at byte `at` (< 0 keeps it); the column back at its top, no run
+    // focused.
+    public function focus-run(i: int, at: int) {
+        compose.focus-run(i, at);
+    }
+    public function reset-column() {
+        compose.reset-column();
+    }
+    // Column mode: the column itself takes the keyboard (a picture is selected).
+    public function focus-column() {
+        compose.focus-column();
+    }
+    // Column mode: where the caret shows at byte `at` of run `i`'s text, in the text.
+    public function caret-point(i: int, at: int) -> Point {
+        compose.caret-point(i, at)
+    }
+    public function renumber-run(i: int, caret: int) {
+        compose.renumber-run(i, caret);
+    }
+    // Column mode: row `i`'s height, and where the line holding byte `at` of run `i` starts in its row.
+    public function row-height(i: int) -> length {
+        compose.row-height(i)
+    }
+    public function line-top(i: int, at: int) -> length {
+        compose.line-top(i, at)
+    }
+    // Column mode: the keyboard to run `i` with the text from byte `anchor` to `at` selected.
+    public function select-run(i: int, anchor: int, at: int) {
+        compose.select-run(i, anchor, at);
+    }
+    public function set-search-caret(i: int) {
+        search-bar.set-caret(i);
+    }
+    // Spell-check squiggle probe, and one editor undo / redo step (see `panel::editor`).
+    public function probe(i: int, other: int) {
+        compose.probe(i, other);
+    }
+    // The same, in run `i` of a column.
+    public function probe-run(i: int, at: int, other: int) {
+        compose.probe-run(i, at, other);
+    }
+    // Closes the spelling menu and the picture menu (the panel is hiding).
+    public function close-menu() {
+        compose.close-menu();
+    }
+    // Opens the spelling menu at the right-click point, inside the window as it is now.
+    public function show-spell-menu() {
+        EditorBridge.window-w = root.width;
+        EditorBridge.window-h = root.height;
+        compose.show-spell-menu();
+    }
+    // Opens run `i`'s spelling menu at its right click, inside the window as it is now.
+    public function show-run-menu(i: int) {
+        EditorBridge.window-w = root.width;
+        EditorBridge.window-h = root.height;
+        compose.show-run-menu(i);
+    }
+    // Opens the menu of the picture right-clicked last, inside the window as it is now.
+    public function show-picture-menu() {
+        EditorBridge.window-w = root.width;
+        EditorBridge.window-h = root.height;
+        compose.show-picture-menu();
+    }
+    public function undo-step() {
+        compose.undo-step();
+    }
+    public function redo-step() {
+        compose.redo-step();
+    }
+
+
+    // The search input or the panel's key scope took the keyboard: a column no longer has it.
+    property <bool> search-focused: search-bar.input-focused;
+    changed search-focused => { if self.search-focused { compose.column-keyboard-left(); } }
+    property <bool> keys-focused: keys.has-focus;
+    changed keys-focused => { if self.keys-focused { compose.column-keyboard-left(); } }
+
+    // Search takes the keyboard when it opens and hands it back to the editor when it closes.
+    changed in-search => { if root.in-search { search-bar.focus-input(); } else { compose.focus-editor(); } }
+
+    init => { EditorBridge.window-w = root.width; EditorBridge.window-h = root.height; }
+    changed width => { EditorBridge.window-w = root.width; }
+    changed height => { EditorBridge.window-h = root.height; }
+
+    keys := FocusScope {
+        // ↑ ↓ ↩ are the editor's own caret keys: ask the history first, and only pass them on if it declines.
+        capture-key-pressed(e) => {
+            if root.search-composing { return reject; }
+            // The confirm prompt has the keyboard: Return answers yes; Esc (no) and ⌘Q go on to `key-pressed`; every
+            // other key does nothing, so nothing reaches the note under it.
+            if root.confirm-open {
+                if e.text == Key.Escape || (e.modifiers.control && e.text == "q") { return reject; }
+                // Only once drawn (`popup-ok`): else a quick Return would delete with no prompt in sight.
+                if e.text == Key.Return && !e.repeat && root.popup-ok { root.confirm-answered(true); }
+                return accept;
+            }
+            // Before the editor's ⌘B (bold), which doesn't look at ⇧.
+            if e.modifiers.control && e.modifiers.shift && !e.modifiers.alt && (e.text == "b" || e.text == "B") {
+                root.open-browse();
+                return accept;
+            }
+            // The indicator presets: caught here so they type nothing and never reach ⌘I.
+            if e.modifiers.control && e.modifiers.shift && !e.modifiers.alt {
+                if (e.text == "p" || e.text == "P") && root.preset-key(1) { return accept; }
+                if (e.text == "o" || e.text == "O") && root.preset-key(-1) { return accept; }
+            }
+            // The tag popup owns these keys while it is open (⌘↩ still reaches the app), unless the IME has them.
+            if root.tag-popup-open && compose.preedit == "" && !e.modifiers.control && !e.modifiers.meta {
+                if e.text == Key.UpArrow && root.tag-key(0) { return accept; }
+                if e.text == Key.DownArrow && root.tag-key(1) { return accept; }
+                if (e.text == Key.Return || e.text == Key.Tab) && root.tag-key(2) { return accept; }
+            }
+            if !e.modifiers.control && !e.modifiers.meta && !e.modifiers.shift {
+                if e.text == Key.UpArrow && root.nav-key(0, e.modifiers.alt) { return accept; }
+                if e.text == Key.DownArrow && root.nav-key(1, e.modifiers.alt) { return accept; }
+                if e.text == Key.Return && root.nav-key(2, e.modifiers.alt) { return accept; }
+            }
+            reject
+        }
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                // A held Esc steps back one level, not all the way out.
+                if e.repeat { return accept; }
+                if root.search-composing { return reject; }
+                if root.tag-popup-open && compose.preedit != "" { return reject; }
+                // Esc with the spelling menu open only closes the menu: Slint closes a popup on Esc
+                // only if the focus chain did not accept the key, so never let it reach `escape`.
+                if root.menu-open {
+                    compose.close-menu();
+                    return accept;
+                }
+                // In the history Esc closes the drawer; only from compose does it hide the panel.
+                if root.nav-key(3, false) {
+                    return accept;
+                }
+                root.escape();
+                return accept;
+            }
+            // Slint reports ⌘ as `control` on macOS (and Ctrl as `control` on Windows).
+            if e.modifiers.control && e.text == "q" {
+                root.quit();
+                return accept;
+            }
+            if e.modifiers.control && e.text == "," {
+                root.open-settings();
+                return accept;
+            }
+            if e.modifiers.control && !e.modifiers.shift && !e.modifiers.alt {
+                if e.text == "f" && root.nav-key(4, false) { return accept; }
+                if e.text == "e" && root.nav-key(5, false) { return accept; }
+                if e.text == "n" && root.nav-key(6, false) { return accept; }
+            }
+            if e.modifiers.control && e.text == "s" && root.tune-key(0) { return accept; }
+            if e.modifiers.control && e.text == "d" && root.tune-key(1) { return accept; }
+            reject
+        }
+
+        // The headroom: the window outside the card (only while a claim holds the window grown).
+        if root.height > root.card-h + 1px: TouchArea {
+            x: 0px; y: 0px; width: root.width; height: max(0px, root.card-top);
+            clicked => { root.headroom-clicked(); }
+        }
+        if root.height > root.card-h + 1px: TouchArea {
+            x: 0px; y: root.card-top + root.card-h; width: root.width; height: max(0px, root.height - self.y);
+            clicked => { root.headroom-clicked(); }
+        }
+
+        card := Rectangle {
+            x: 0px; y: root.card-top; width: parent.width; height: root.card-h;
+            background: Theme.card;
+            border-radius: Theme.card-radius;
+
+        HistoryList {
+            x: 0px; y: 0px; width: parent.width; height: root.drawer-h;
+            opacity: root.list-alpha;
+            rows: root.rows; list-top: root.list-top; top-stretch: root.top-stretch; view-h: root.list-view-h;
+            sticky-label: root.sticky-label; sticky-count: root.sticky-count; label-print: root.label-print;
+            start-label: root.start-label; at-end: root.at-end;
+            empty-history: root.empty-history; reduce-motion: root.reduce-motion;
+            scrub-label: root.scrub-label; scrub-alpha: root.scrub-alpha; scrub-y: root.scrub-y;
+            row-clicked(i) => { root.row-clicked(i); }
+            row-hovered(i) => { root.row-hovered(i); }
+            wheel(dy, alt) => { root.wheel(dy, alt); }
+        }
+
+        SearchResults {
+            x: 0px; width: parent.width; height: root.search-region-h;
+            y: root.search-below ? root.compose-bottom + root.search-bar-h : root.drawer-h;
+            opacity: root.search-shown ? 1.0 : 0.0;
+            animate opacity { duration: root.fade; easing: ease-out; }
+            rows: root.search-rows; empty-text: root.search-empty-text; error: root.search-error; sel: root.search-sel;
+            best-first: root.search-below;
+            row-clicked(i) => { root.search-row-clicked(i); }
+            tag-clicked(t, add) => { root.search-tag-clicked(t, add); }
+        }
+
+        Rectangle {
+            x: 0px; width: parent.width;
+            y: root.search-bar-y;
+            height: root.search-bar-h;
+            clip: root.in-search && root.search-bar-h < Theme.search-bar-h;
+            search-bar := SearchBar {
+                x: 0px; width: parent.width;
+                y: root.search-below ? -root.search-slide : parent.height - self.height + root.search-slide;
+                height: root.in-search ? Theme.search-bar-h : 0px;
+                visible: self.height > 0.5px;
+                opacity: root.search-shown ? 1.0 : 0.0;
+                animate opacity { duration: root.fade; easing: ease-out; }
+                drag-start => { root.drag-start(); } drag-end => { root.drag-end(); }
+                recenter => { root.recenter(); }
+                edited(q) => { root.search-edited(q); }
+                exit => { root.nav-key(3, false); }
+            }
+        }
+
+        ModeBar {
+            x: 0px; width: parent.width;
+            y: root.drawer-h + root.lead-h + root.mode-slide;
+            visible: root.in-note || self.opacity > 0.01;
+            opacity: root.in-note ? 1.0 : 0.0;
+            animate opacity { duration: root.fade; easing: ease-out; }
+            mode: root.note-mode; title: root.note-title; time: root.note-time; editable: root.note-editable;
+            chip-shown: !root.note-reading;
+            back => { root.nav-key(3, false); }
+            switch => { root.nav-key(5, false); }
+            drag-start => { root.drag-start(); } drag-end => { root.drag-end(); }
+            recenter => { root.recenter(); }
+        }
+
+        if root.show-conflict-bar: ConflictBar {
+            x: 0px; width: parent.width;
+            y: root.drawer-h + root.lead-h + root.mode-bar-h;
+            overwrite => { root.conflict-overwrite(); }
+            keep-both => { root.conflict-keep-both(); }
+            resolve => { root.conflict-resolve(); }
+        }
+
+        if root.show-two-devices-bar: TwoDevicesBar {
+            x: 0px; width: parent.width;
+            y: root.drawer-h + root.lead-h + root.mode-bar-h;
+            resolve => { root.two-devices-resolve(); }
+        }
+
+        // The compose card's padding ring (`Theme.card-padding`, the top band `Theme.card-top-padding`) moves the panel. The strips sit under the card's controls.
+        DragArea { // top
+            x: 0px; y: root.compose-y; width: parent.width; height: Theme.card-top-padding;
+            drag-start => { root.drag-start(); } drag-end => { root.drag-end(); }
+            recenter => { root.recenter(); }
+        }
+        DragArea { // bottom
+            x: 0px; y: root.compose-y + compose.height - Theme.card-padding; width: parent.width; height: Theme.card-padding;
+            drag-start => { root.drag-start(); } drag-end => { root.drag-end(); }
+            recenter => { root.recenter(); }
+        }
+        DragArea { // left
+            x: 0px; y: root.compose-y; width: Theme.card-padding; height: compose.height;
+            drag-start => { root.drag-start(); } drag-end => { root.drag-end(); }
+            recenter => { root.recenter(); }
+        }
+        DragArea { // right
+            x: parent.width - Theme.card-padding; y: root.compose-y; width: Theme.card-padding; height: compose.height;
+            drag-start => { root.drag-start(); } drag-end => { root.drag-end(); }
+            recenter => { root.recenter(); }
+        }
+
+        compose := ComposeCard {
+            x: 0px;
+            y: root.compose-y;
+            width: parent.width;
+            max-h: root.base-h - root.mode-bar-h - root.conflict-bar-h;
+            background: transparent;
+            border-radius: 0px;
+            view: root.view;
+            overflow-open: root.overflow-open;
+            overflow-clicked => { root.menu-toggle(); }
+            trash-visible: root.trash-visible;
+            trash-enabled: root.trash-enabled;
+            trash-draft: root.trash-draft;
+            trash-clicked => { root.trash-clicked(); }
+            history-clicked => { root.history-clicked(); }
+            browse-clicked => { root.open-browse(); }
+            search-clicked => { if root.view == 2 { root.nav-key(3, false); } else { root.nav-key(4, false); } }
+            edited => { root.edited(); }
+            save => { root.save(); }
+            dismiss => { root.escape(); }
+            restore => { root.restore(); }
+            toggle-shot => { root.toggle-shot(); }
+            retake-shot => { root.retake-shot(); }
+            remove-picture(i) => { root.remove-picture(i); }
+            attach-picture => { root.attach-picture(); }
+            editing-note: root.in-note && root.note-mode == 0;
+            status: root.in-note ? root.note-status : "";
+            retry: root.in-note && root.note-retry;
+            retry-clicked => { root.note-try-again(); }
+            toast-action-clicked => { root.toast-action-clicked(); }
+            toast-clicked => { root.toast-clicked(); }
+            wrap(m, cmd) => { root.wrap(m, cmd); }
+            undo => { root.undo(); }
+            redo => { root.redo(); }
+            drag-start => { root.drag-start(); } drag-end => { root.drag-end(); }
+            recenter => { root.recenter(); }
+        }
+
+        // A click outside the open popup closes it and goes no further (the confirm prompt: answers no). Over the cut
+        // toast too: a second click on it closes its bubble here. One on the toast's button (a delete's Undo) under the
+        // bubble closes the bubble and does what the button does, in the one click.
+        if root.tag-popup-open || root.overflow-open || root.confirm-open || root.line-shown: TouchArea {
+            x: 0px; y: -card.y; width: root.width; height: root.height;
+            clicked => {
+                let action = root.line-shown && root.on-toast-action(self.mouse-x, self.y + self.mouse-y);
+                root.popup-dismiss();
+                if action { root.toast-action-clicked(); }
+            }
+        }
+
+        overflow-menu := OverflowMenu {
+            x: max(4px, min(compose.overflow-left, root.width - self.width - 4px));
+            y: root.menu-y;
+            visible: (root.overflow-open || self.opacity > 0.01) && root.popup-ok;
+            opacity: root.overflow-open && root.popup-ok ? 1.0 : 0.0;
+            animate opacity { duration: root.fade; easing: ease-out; }
+            recent-enabled: root.view != 3;
+            restore-enabled: root.has-drafts;
+            auto-shot: root.auto-shot;
+            trash-visible: root.trash-visible;
+            trash-enabled: root.trash-enabled;
+            trash-draft: root.trash-draft;
+            pick(i) => { root.menu-pick(i); }
+        }
+
+        trash-confirm := TrashConfirm {
+            x: max(4px, min(root.confirm-anchor-left, root.width - self.width - 4px));
+            y: root.confirm-y;
+            visible: (root.confirm-open || self.opacity > 0.01) && root.popup-ok;
+            opacity: root.confirm-open && root.popup-ok ? 1.0 : 0.0;
+            animate opacity { duration: root.fade; easing: ease-out; }
+            title: root.confirm-title;
+            place: root.confirm-place;
+            links: root.confirm-links;
+            action: root.confirm-action;
+            answered(yes) => { root.confirm-answered(yes); }
+        }
+
+        // It fades in, but hides at once: its words are the live line's, which may have changed under it.
+        line-bubble := LineBubble {
+            x: max(4px, min(compose.toast-left, root.width - self.width - 4px));
+            y: root.line-y;
+            max-w: min(360px, root.width - 8px);
+            visible: root.line-shown && root.popup-ok;
+            opacity: root.line-shown && root.popup-ok ? 1.0 : 0.0;
+            animate opacity { duration: root.fade; easing: ease-out; }
+            text: root.toast-full;
+            error: root.toast-error;
+        }
+
+        tag-popup := TagPopup {
+            x: max(4px, min(root.tag-x, root.width - self.width - 4px));
+            y: root.tag-y;
+            visible: (root.tag-popup-open || self.opacity > 0.01) && root.popup-ok;
+            opacity: root.tag-popup-open && root.popup-ok ? 1.0 : 0.0;
+            animate opacity { duration: root.fade; easing: ease-out; }
+            items: root.tag-items; sel: root.tag-sel; hint: root.tag-hint; wide: root.tag-popup-wide;
+            names: root.tag-popup-names;
+            accept(i) => { root.tag-accept(i); }
+        }
+
+        if root.tune-hud-visible: Rectangle {
+            x: 6px; y: 6px; height: 18px; width: hud.preferred-width + 12px;
+            background: #000000cc; border-radius: 4px; // theme-lint: allow (tune HUD, dev only)
+            hud := Text { x: 6px; text: root.tune-hud; font-size: 11px; color: #cfdfff; vertical-alignment: center; } // theme-lint: allow (tune HUD, dev only)
+        }
+
+        Indicator {
+            x: 0px; y: root.drawer-h; width: parent.width;
+            ink: root.ink; chev-visible: root.chev-visible; chev-dir: root.chev-dir; chev-len: root.chev-len;
+            chev-angle: root.chev-angle; chev-lift: root.chev-lift; chev-stroke: root.chev-stroke;
+            chev-alpha: root.chev-alpha; chev-w: root.chev-w;
+            chev-butt: root.chev-butt; chev-dot: root.chev-dot; chev-dot-y: root.chev-dot-y; chev-dot-d: root.chev-dot-d;
+        }
+
+        // The preset tip (⌘⇧P / ⌘⇧O), the scrub callout's look. It takes no input.
+        if root.preset-label-alpha > 0.01: Rectangle {
+            x: 8px; y: root.compose-y + 8px; height: 22px; width: preset-tip.preferred-width + 16px;
+            opacity: root.preset-label-alpha;
+            background: Theme.tip-bg; border-radius: 5px; border-width: 1px; border-color: Theme.tip-border;
+            preset-tip := Text {
+                x: 8px; text: root.preset-label; font-size: 12px; color: Theme.fg; vertical-alignment: center;
+                font-family: Theme.font; letter-spacing: self.font-size * Theme.tracking;
+            }
+        }
+
+        // The hairline outline, painted last so no child covers it. It sits on the card's outer edge (inside its
+        // bounds, so layout does not move) and follows the card's corner radius. It takes no input.
+        Rectangle {
+            x: 0px; y: 0px; width: parent.width; height: parent.height;
+            background: transparent;
+            border-radius: Theme.card-radius;
+            border-width: root.card-border-w;
+            border-color: root.card-border-color;
+        }
+        }
+    }
+}

@@ -1,0 +1,738 @@
+import { Theme } from "theme.slint";
+import { BrowseSidebar, BSideRow, BHeat } from "browse-sidebar.slint";
+import { BrowsePage, PageButton } from "browse-page.slint";
+import { BRow } from "browse-block.slint";
+import { TagPopup, TagItem, TrashConfirm } from "popup.slint";
+import { PieceRow, PictureAction, ColumnKey } from "column.slint";
+import { EditorBridge } from "editor.slint";
+import { ContextMenu, ContextMenuSize, MenuRow } from "menu.slint";
+import { LineBtn } from "line-btn.slint";
+
+// A toolbar button: a glyph or a word, its accessible name `label`. Disabled, it is dimmed and does nothing.
+component ToolBtn inherits Rectangle {
+    in property <string> label;
+    in property <string> glyph;
+    in property <bool> enabled: true;
+    callback clicked;
+
+    width: max(30px, t.preferred-width + 20px);
+    height: 28px;
+    border-radius: Theme.button-radius;
+    opacity: root.enabled ? 1.0 : 0.4;
+    background: ta.pressed && root.enabled ? Theme.pressed : ta.has-hover && root.enabled ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    ta := TouchArea { clicked => { if root.enabled { root.clicked(); } } }
+    t := Text {
+        text: root.glyph != "" ? root.glyph : root.label;
+        color: Theme.fg;
+        font-size: root.glyph != "" ? 20px : 13px;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// One segment of a two-way toggle: its word, pressed in while `on`.
+component Segment inherits Rectangle {
+    in property <string> label;
+    in property <bool> on;
+    callback clicked;
+
+    width: t.preferred-width + 24px;
+    border-radius: Theme.button-radius - 2px;
+    background: root.on ? Theme.pressed : ta.has-hover ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    t := Text {
+        text: root.label;
+        color: root.on ? Theme.fg : Theme.dim;
+        font-size: 13px;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+        accessible-role: none;
+    }
+}
+
+// The browse window (spec §5): the toolbar, a status line under it (hidden when empty), the sidebar (spec §6) and the
+// page; the jump box's list, the context menu and the tag field over them.
+export component BrowseWindow inherits Window {
+    title: "Nōtrino";
+    min-width: 720px;
+    min-height: 480px;
+    preferred-width: 1040px;
+    preferred-height: 720px;
+    background: Theme.head-bg;
+    default-font-family: Theme.font;
+
+    in property <bool> can-back;
+    in property <bool> can-forward;
+    // A line under the toolbar (a page that is slow or failed to load, a note moved to the Trash); red when
+    // `status-error`. After it, the button `status-action` names (Undo, Show; none when empty), which says
+    // `status-action-clicked`.
+    in property <string> status;
+    in property <bool> status-error;
+    in property <string> status-action;
+    callback status-action-clicked();
+
+    // The sidebar (`browse-sidebar.slint`): its rows, the month heat map's cells and header, and the rail (collapsed).
+    in property <[BSideRow]> side-rows;
+    in property <[BHeat]> month-cells;
+    in property <string> month-label;
+    in property <bool> rail;
+    // Per shade level, whether a day's number is in `Theme.card`; and whether › steps on (the month shown is past).
+    in property <[bool]> card-ink;
+    in property <bool> can-next-month;
+    // Where Projects' note is in `side-rows` (-1: nowhere): it wraps, and the sidebar scrolls past it by its height.
+    in property <int> side-note-row: -1;
+    // The heat map has the keyboard (`BrowseCtl::key` reads it: the arrows move its cursor day).
+    out property <bool> heat-focused: side.heat-focused;
+
+    // The page (`browse-page.slint`): its rows, the selected one (-1: none), and its header.
+    in property <[BRow]> rows;
+    in property <int> sel: -1;
+    in property <string> page-kind;
+    in property <string> page-title;
+    in property <string> page-meta;
+    in property <string> page-linked;
+    // The header's ⋯ menu's items (none: no ⋯ button), each off while it can't run; a preview's banner checkbox is on.
+    in property <[MenuRow]> page-menu;
+    in property <bool> banner-tag-on;
+    // How far down the stream is scrolled; the stream's height on screen; the width of a block's text.
+    in-out property <length> viewport-y <=> page.viewport-y;
+    out property <length> visible-height: page.visible-height;
+    out property <length> column-w: page.column-w;
+    // The page shows as dense rows (else as blocks): the toolbar's toggle. A dense row shows its first picture's
+    // thumbnail (else the picture glyph and its count): Settings › Appearance › Pictures in rows.
+    in property <bool> rows-density;
+    in property <bool> row-thumbs: true;
+    // The six-month strip under a long page's header (`browse-page.slint`).
+    in property <[BHeat]> strip-cells;
+    in property <bool> strip-shown;
+
+    // The jump box (⌘K): it has the keyboard (its list shows while it has rows); its text; the list's rows (pages, then
+    // notes: a label and a detail) and the row picked (-1: none).
+    out property <bool> jump-open: jump-input.has-focus;
+    in-out property <string> jump-query <=> jump-input.text;
+    in property <[TagItem]> jump-items;
+    in property <int> jump-sel: -1;
+    // The jump box's name, and its placeholder.
+    property <string> jump-hint: "Search or jump to a page";
+    // The find bar (⌘F) over the page's top right: open, its text, and its count ("2 of 3", "No matches").
+    in property <bool> find-open;
+    in-out property <string> find-query <=> page.find-query;
+    in property <string> find-count;
+
+    // The block being edited (`BrowseCtl`'s editing): its row (-1: none), which draws as a spacer `edit-height` tall
+    // with the editor over it, at `edit-y` in the stream (shown only over its row: `editor-shown`); the column's fixed
+    // height (0: it grows with its text); the conflict bar; the caret's top in the stream as it moves (the page keeps
+    // it in view); the conflict bar's buttons.
+    in property <int> edit-row <=> page.edit-row;
+    in property <length> edit-y <=> page.edit-y;
+    out property <length> edit-height <=> page.edit-height;
+    out property <bool> editor-shown <=> page.editor-shown;
+    in property <length> edit-fixed-height <=> page.edit-fixed-height;
+    in property <bool> edit-conflict <=> page.edit-conflict;
+    callback edit-caret-moved <=> page.edit-caret-moved;
+    callback conflict-overwrite <=> page.conflict-overwrite;
+    callback conflict-keep-both <=> page.conflict-keep-both;
+    callback conflict-resolve <=> page.conflict-resolve;
+    // The `#` popup and the `[[` / `@@` link picker in the block being edited, at its caret: open, its rows (a tag and
+    // its count, or a link's label and detail), the row selected, wide for links; a row clicked.
+    in property <bool> pick-open <=> page.pick-open;
+    in property <[TagItem]> pick-items <=> page.pick-items;
+    in property <int> pick-sel <=> page.pick-sel;
+    in property <bool> pick-wide <=> page.pick-wide;
+    callback pick-accept <=> page.pick-accept;
+
+    // The context menu (a note's, a tag pill's): its items, set before `show-context-menu` opens it; open until an item
+    // is picked (`context-menu-pick`, its index), a click lands anywhere, or Esc.
+    in property <[MenuRow]> context-menu;
+    out property <bool> context-menu-open: ctx-pop.is-open;
+    callback context-menu-pick(int);
+    property <length> ctx-x;
+    property <length> ctx-y;
+    // Opens the context menu at `x`, `y` in the window, kept inside it.
+    public function show-context-menu(x: length, y: length) {
+        root.ctx-x = max(4px, min(x, root.width - ctx-size.menu-w - 4px));
+        root.ctx-y = max(4px, min(y, root.height - ctx-size.menu-h - 4px));
+        ctx-pop.show();
+    }
+    public function close-context-menu() {
+        ctx-pop.close();
+    }
+
+    // The tag field (a tag added to a note, or renamed): open, its text, the line under it (none when empty), its
+    // button's word and whether it is on, its suggestions (a tag and its count) and the one picked (-1: none). It has
+    // the keyboard (`tag-field-focused`): Enter, Esc, ↑ and ↓ reach `BrowseCtl` through `key`. Its text changed; its
+    // button; a suggestion clicked; a click outside it (which goes no further).
+    in property <bool> tag-field-open;
+    in-out property <string> tag-field-text <=> field-input.text;
+    in property <string> tag-field-line;
+    in property <string> tag-field-action;
+    in property <bool> tag-field-ok;
+    in property <[TagItem]> tag-field-items;
+    in property <int> tag-field-sel: -1;
+    out property <bool> tag-field-focused: field-input.has-focus;
+    callback tag-field-edited(string);
+    callback tag-field-accept();
+    callback tag-field-pick(int);
+    callback tag-field-dismissed();
+    property <length> field-x;
+    property <length> field-y;
+    // Shows the tag field (once `tag-field-open`) at `x`, `y` in the window, kept inside it, with the keyboard and its
+    // text selected.
+    public function show-tag-field(x: length, y: length) {
+        root.field-x = x;
+        root.field-y = y;
+        field-input.focus();
+        field-input.select-all();
+    }
+
+    // The prompt before Empty Recently Deleted (`TrashConfirm`, its red button "Move to Trash"): open, and its
+    // question. While it's open it has the keyboard: Return answers yes and Esc no, and every other key but ⌘Q does
+    // nothing. A click outside it answers no, and goes no further.
+    in property <bool> confirm-open;
+    in property <string> confirm-title;
+    callback confirm-answered(bool);
+    property <length> confirm-x;
+    property <length> confirm-y;
+    // Shows the prompt (once `confirm-open`) at `x`, `y` in the window, kept inside it.
+    public function show-confirm(x: length, y: length) {
+        root.confirm-x = x;
+        root.confirm-y = y;
+    }
+
+    // The editor's column under `NoteColumn`'s names, as the panel's window has them (`column_window!`): the column on
+    // or off, its rows, the text it joins to (a mirror nothing here reads), and the run that has, or last had, the
+    // keyboard. Every note it opens can be edited. Its picture menu, and whether a picture is being dragged.
+    in property <bool> column-mode <=> page.column-mode;
+    in property <[PieceRow]> pieces <=> page.pieces;
+    in-out property <string> text;
+    in property <bool> read-only <=> page.read-only;
+    out property <int> focused-run <=> page.focused-run;
+    out property <int> run-caret <=> page.run-caret;
+    out property <int> run-anchor <=> page.run-anchor;
+    out property <bool> column-has-keyboard <=> page.column-has-keyboard;
+    out property <bool> column-menu-open <=> page.column-menu-open;
+    out property <bool> column-dragging <=> page.column-dragging;
+    callback run-edited <=> page.run-edited;
+    callback run-focused <=> page.run-focused;
+    // A click on a picture in the column (`block-picture-clicked` is one in a block on the page).
+    callback picture-clicked <=> page.picture-clicked;
+    callback picture-menu <=> page.picture-menu;
+    callback picture-action <=> page.picture-action;
+    callback run-caret-moved <=> page.run-caret-moved;
+    callback column-key <=> page.column-key;
+    callback column-typed <=> page.column-typed;
+    callback picture-drag <=> page.picture-drag;
+    callback picture-dropped <=> page.picture-dropped;
+    callback picture-resizing <=> page.picture-resizing;
+    callback picture-resized <=> page.picture-resized;
+    // Files dragged over the window: the pointer's y in it (-1px while none hover), and where the column's drop line
+    // shows for them (below 0: none).
+    in property <length> files-y <=> page.files-y;
+    callback files-hover <=> page.files-hover;
+    public function focus-run(i: int, at: int) { page.focus-run(i, at); }
+    public function focus-column() { page.focus-column(); }
+    public function caret-point(i: int, at: int) -> Point { page.caret-point(i, at) }
+    public function row-height(i: int) -> length { page.row-height(i) }
+    public function line-top(i: int, at: int) -> length { page.line-top(i, at) }
+    public function reset-column() { page.reset-column(); }
+    public function renumber-run(i: int, caret: int) { page.renumber-run(i, caret); }
+    public function show-picture-menu() { page.show-picture-menu(); }
+
+    // The picture menu is kept inside the window.
+    init => {
+        EditorBridge.window-w = root.width;
+        EditorBridge.window-h = root.height;
+    }
+    changed width => { EditorBridge.window-w = root.width; }
+    changed height => { EditorBridge.window-h = root.height; }
+
+    // Anything else in the window took the keyboard: the page's keys, the jump box, the find bar, the heat map. The
+    // column no longer has it (`column-has-keyboard`).
+    property <bool> page-has-keys: keys.has-focus || jump-input.has-focus || page.find-focused || side.heat-focused
+        || field-input.has-focus;
+    changed page-has-keys => {
+        if self.page-has-keys {
+            page.column-keyboard-left();
+        }
+    }
+
+    callback back();
+    callback forward();
+    callback new-note();
+    callback side-clicked(int);
+    // A right-click on a sidebar row (its index in `side-rows`): where, in the window.
+    callback side-menu(int, length, length);
+    callback month-step(int);
+    callback day-clicked(int);
+    // The hovered cell; -1 when the pointer, or the keyboard, leaves the heat map.
+    callback day-hovered(int);
+    callback month-title-clicked();
+    callback rail-toggled();
+    callback rail-clicked(int);
+    // A row clicked (its index, the click count); a row's place in the stream (index, y, height), sent as it is laid out
+    // and whenever it moves or grows; the user scrolled; the width of a block's text changed.
+    callback row-clicked(int, int);
+    callback row-geometry(int, length, length);
+    callback scrolled();
+    callback column-resized();
+    // In a block (row, then which): a link chip, a link in its text (row, target), an ambiguous chip's candidate (row,
+    // chip, which), a tag pill, a picture (row, line), "Show N more lines", "← N", a note of its "Linked from" list. The
+    // header's "N linked here".
+    callback chip-clicked(int, int);
+    callback link-clicked(int, string);
+    callback candidate-clicked(int, int, int);
+    callback tag-clicked(int, int);
+    callback block-picture-clicked(int, int);
+    callback more-lines-clicked(int);
+    callback back-chip-clicked(int);
+    callback linked-from-clicked(int, int);
+    callback linked-jump();
+    // The add row picked, or the first run's button: a note written in its place (`BrowseCtl::add_here`). The toolbar's
+    // "New note" (`new-note`) opens the capture panel. The selected block's pin button, by its row
+    // (`BrowseCtl::toggle_pin`). A note's menu (its ⋯, or a right-click on its row), a tag pill's menu and its × (row,
+    // and the pill's tag by its index in the note's tags: `BRow.tag-indexes`), and `+ tag` (row): where, in the window.
+    callback add-here();
+    callback pin-toggled(int);
+    callback note-menu(int, length, length);
+    callback pill-menu(int, int, length, length);
+    callback pill-removed(int, int);
+    callback add-tag(int, length, length);
+    // Every key the window knows, before anything in it sees it: its code (`code-of`, which `BrowseCtl::key_of`
+    // reads), ⌘ and ⇧. True when it was handled.
+    callback key(int, bool, bool) -> bool;
+    // The jump box's text changed; a row of its list clicked. The find bar's text changed. A density's segment
+    // clicked while it is off. A strip cell clicked (its index in `strip-cells`).
+    callback jump-edited(string);
+    callback jump-accept(int);
+    callback find-edited(string);
+    callback density-toggled();
+    callback strip-clicked(int);
+    // A preview's banner: "Make a project", "Not a project", its tag checkbox toggled. An item of the header's ⋯ menu
+    // (its index in `page-menu`), and where, in the window, what it opens goes.
+    callback banner-make();
+    callback banner-dismiss();
+    callback banner-tag-toggled();
+    callback page-menu-pick(int, length, length);
+    // The Conflicts page's buttons, by their row's key: a region's pick (0 "Keep this", 1 "Keep other", 2 "Keep both"),
+    // Save, a duplicate's action (0 "Merge", 1 "Keep as separate note", 2 "Move to Trash") and Undo.
+    callback conflict-pick(key: string, pick: int);
+    callback conflict-save(key: string);
+    callback duplicate-action(key: string, action: int);
+    callback merged-undo(key: string);
+    // A Recently Deleted row's button, by its row's key: 0 "Restore", 1 "Delete Now".
+    callback deleted-action(key: string, action: int);
+
+    // Gives the window's key handling the keyboard (on every fresh show, and as the jump box or the find bar closes).
+    public function focus-root() {
+        keys.focus();
+    }
+
+    // Gives the jump box the keyboard, its text selected (⌘K).
+    public function focus-jump() {
+        jump-input.focus();
+        jump-input.select-all();
+    }
+
+    // Gives the find bar the keyboard: its text selected (⌘F), or its caret where it was (back from the jump box).
+    public function focus-find(select: bool) {
+        page.focus-find(select);
+    }
+
+    // Scrolls the sidebar's sections so that its row `i` is at their top.
+    public function show-side-row(i: int) {
+        side.show-row(i);
+    }
+
+    // The keys `BrowseCtl::key_of` maps, by code; -1 for any other.
+    pure function code-of(t: string) -> int {
+        if t == Key.UpArrow { return 0; }
+        if t == Key.DownArrow { return 1; }
+        if t == Key.Return { return 2; }
+        if t == Key.Escape { return 3; }
+        if t == Key.Space { return 4; }
+        if t == Key.LeftArrow { return 5; }
+        if t == Key.RightArrow { return 6; }
+        if t == "k" || t == "K" { return 7; }
+        if t == "f" || t == "F" { return 8; }
+        if t == "g" || t == "G" { return 9; }
+        if t == "[" || t == "{" { return 10; }
+        if t == "]" || t == "}" { return 11; }
+        if t == "w" || t == "W" { return 12; }
+        if t == "q" || t == "Q" { return 13; }
+        if t == "n" || t == "N" { return 14; }
+        if t == "z" || t == "Z" { return 15; }
+        if t == Key.Tab { return 16; }
+        // Ctrl+Y redoes off macOS, as in the panel (Slint's TextInput would take it on Windows).
+        if (t == "y" || t == "Y") && Platform.os != OperatingSystemType.macos { return 17; }
+        // ⌘⌫ moves the selected note to the Trash (`BrowseCtl::key_of` maps only that chord; ⌫ alone types).
+        if t == Key.Backspace { return 18; }
+        return -1;
+    }
+
+    keys := FocusScope {
+        // Slint reports ⌘ as `control` on macOS (and Ctrl as `control` on Windows).
+        capture-key-pressed(e) => {
+            // The prompt has the keyboard: ⌘Q goes on, as ever.
+            if root.confirm-open {
+                if e.text == Key.Return && !e.repeat {
+                    root.confirm-answered(true);
+                    return accept;
+                }
+                if e.text == Key.Escape {
+                    root.confirm-answered(false);
+                    return accept;
+                }
+                if !(e.modifiers.control && (e.text == "q" || e.text == "Q")) {
+                    return accept;
+                }
+            }
+            if e.text == Key.Escape && ctx-pop.is-open {
+                ctx-pop.close();
+                return accept;
+            }
+            // ⇧Tab stays in the tag field while it is open, as Tab does (`BrowseCtl::tag_field_key`).
+            if e.text == Key.Backtab && field-input.has-focus {
+                return accept;
+            }
+            // ⌘⇧A: "Attach Picture…" for the block being edited. (⌘V is the column's: it asks for the pictures on the
+            // pasteboard where the keyboard is in the note.)
+            if e.modifiers.control && e.modifiers.shift && !e.modifiers.alt && (e.text == "a" || e.text == "A") && root.editor-shown {
+                EditorBridge.attach-picture();
+                return accept;
+            }
+            if root.code-of(e.text) >= 0 && root.key(root.code-of(e.text), e.modifiers.control, e.modifiers.shift) {
+                return accept;
+            }
+            reject
+        }
+
+        VerticalLayout {
+            // ---- toolbar
+            toolbar := HorizontalLayout {
+                height: 44px;
+                padding-left: 10px;
+                padding-right: 10px;
+                padding-top: 8px;
+                padding-bottom: 8px;
+                spacing: 6px;
+                ToolBtn { label: "Back"; glyph: "‹"; enabled: root.can-back; clicked => { root.back(); } }
+                ToolBtn { label: "Forward"; glyph: "›"; enabled: root.can-forward; clicked => { root.forward(); } }
+                // The jump box (⌘K): typing lists pages and notes under it.
+                jump-box := Rectangle {
+                    horizontal-stretch: 1;
+                    max-width: 520px;
+                    border-radius: Theme.button-radius;
+                    background: Theme.hover;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    jump-input := TextInput {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        single-line: true;
+                        color: Theme.fg;
+                        font-size: 13px;
+                        selection-background-color: Theme.selection;
+                        selection-foreground-color: Theme.fg;
+                        accessible-label: root.jump-hint;
+                        edited => { root.jump-edited(self.text); }
+                    }
+                    if jump-input.text == "" && jump-input.preedit-text == "": Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        text: root.jump-hint;
+                        color: Theme.placeholder;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                // The density toggle: blocks or rows; a click on the segment that is off switches.
+                Rectangle {
+                    width: density.preferred-width;
+                    border-radius: Theme.button-radius;
+                    border-width: 1px;
+                    border-color: Theme.hairline;
+                    density := HorizontalLayout {
+                        padding: 2px;
+                        spacing: 2px;
+                        Segment {
+                            label: "Blocks";
+                            on: !root.rows-density;
+                            clicked => { if root.rows-density { root.density-toggled(); } }
+                        }
+                        Segment {
+                            label: "Rows";
+                            on: root.rows-density;
+                            clicked => { if !root.rows-density { root.density-toggled(); } }
+                        }
+                    }
+                }
+                ToolBtn { label: "New note"; clicked => { root.new-note(); } }
+            }
+            Rectangle { height: 1px; background: Theme.hairline; }
+
+            // ---- the status line, its button right after its text (the text elides first)
+            if root.status != "": Rectangle {
+                height: 26px;
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    padding-top: 3px;
+                    padding-bottom: 3px;
+                    spacing: 8px;
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        max-width: self.preferred-width;
+                        text: root.status;
+                        color: root.status-error ? Theme.error : Theme.dim;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if root.status-action != "": LineBtn {
+                        label: root.status-action;
+                        clicked => { root.status-action-clicked(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
+
+            HorizontalLayout {
+                vertical-stretch: 1;
+                // ---- the sidebar
+                side := BrowseSidebar {
+                    rows: root.side-rows;
+                    cells: root.month-cells;
+                    month-label: root.month-label;
+                    rail: root.rail;
+                    card-ink: root.card-ink;
+                    can-next-month: root.can-next-month;
+                    note-row: root.side-note-row;
+                    side-clicked(i) => { root.side-clicked(i); }
+                    side-menu(i, x, y) => { root.side-menu(i, x, y); }
+                    month-step(d) => { root.month-step(d); }
+                    day-clicked(i) => { root.day-clicked(i); }
+                    day-hovered(i) => { root.day-hovered(i); }
+                    month-title-clicked => { root.month-title-clicked(); }
+                    rail-toggled => { root.rail-toggled(); }
+                    rail-clicked(b) => { root.rail-clicked(b); }
+                }
+                Rectangle { width: 1px; background: Theme.hairline; }
+                // ---- the page
+                page := BrowsePage {
+                    horizontal-stretch: 1;
+                    rows: root.rows;
+                    row-thumbs: root.row-thumbs;
+                    sel: root.sel;
+                    page-kind: root.page-kind;
+                    page-title: root.page-title;
+                    page-meta: root.page-meta;
+                    page-linked: root.page-linked;
+                    page-menu: root.page-menu;
+                    banner-tag-on: root.banner-tag-on;
+                    strip-cells: root.strip-cells;
+                    strip-shown: root.strip-shown;
+                    find-open: root.find-open;
+                    find-count: root.find-count;
+                    strip-clicked(i) => { root.strip-clicked(i); }
+                    find-edited(t) => { root.find-edited(t); }
+                    row-clicked(i, n) => { root.row-clicked(i, n); }
+                    row-geometry(i, y, h) => { root.row-geometry(i, y, h); }
+                    scrolled => { root.scrolled(); }
+                    column-resized => { root.column-resized(); }
+                    chip-clicked(i, k) => { root.chip-clicked(i, k); }
+                    link-clicked(i, l) => { root.link-clicked(i, l); }
+                    candidate-clicked(i, k, m) => { root.candidate-clicked(i, k, m); }
+                    tag-clicked(i, k) => { root.tag-clicked(i, k); }
+                    block-picture-clicked(i, j) => { root.block-picture-clicked(i, j); }
+                    more-lines-clicked(i) => { root.more-lines-clicked(i); }
+                    back-chip-clicked(i) => { root.back-chip-clicked(i); }
+                    linked-from-clicked(i, m) => { root.linked-from-clicked(i, m); }
+                    linked-jump => { root.linked-jump(); }
+                    add-here => { root.add-here(); }
+                    pin-toggled(i) => { root.pin-toggled(i); }
+                    note-menu(i, x, y) => { root.note-menu(i, x, y); }
+                    pill-menu(i, k, x, y) => { root.pill-menu(i, k, x, y); }
+                    pill-removed(i, k) => { root.pill-removed(i, k); }
+                    add-tag(i, x, y) => { root.add-tag(i, x, y); }
+                    banner-make => { root.banner-make(); }
+                    banner-dismiss => { root.banner-dismiss(); }
+                    banner-tag-toggled => { root.banner-tag-toggled(); }
+                    page-menu-pick(i, x, y) => { root.page-menu-pick(i, x, y); }
+                    conflict-pick(k, p) => { root.conflict-pick(k, p); }
+                    conflict-save(k) => { root.conflict-save(k); }
+                    duplicate-action(k, a) => { root.duplicate-action(k, a); }
+                    merged-undo(k) => { root.merged-undo(k); }
+                    deleted-action(k, a) => { root.deleted-action(k, a); }
+                }
+            }
+        }
+
+        // ---- the jump list, under the jump box while it has the keyboard. A click below the toolbar, outside the
+        // list, gives the keyboard back to the page and goes no further.
+        if root.jump-open && root.jump-items.length > 0: TouchArea {
+            y: toolbar.height;
+            height: parent.height - toolbar.height;
+            clicked => { keys.focus(); }
+        }
+        if root.jump-open && root.jump-items.length > 0: TagPopup {
+            x: jump-box.absolute-position.x - keys.absolute-position.x;
+            y: jump-box.absolute-position.y - keys.absolute-position.y + jump-box.height + 4px;
+            width: max(320px, jump-box.width);
+            wide: true;
+            list-name: "Pages and notes";
+            items: root.jump-items;
+            sel: root.jump-sel;
+            accept(i) => { root.jump-accept(i); }
+        }
+
+        // ---- the context menu, as wide as its widest item
+        ctx-size := ContextMenuSize { rows: root.context-menu; }
+        ctx-pop := PopupWindow {
+            x: root.ctx-x;
+            y: root.ctx-y;
+            width: ctx-size.menu-w;
+            height: ctx-size.menu-h;
+            ContextMenu {
+                rows: root.context-menu;
+                pick(i) => { root.context-menu-pick(i); }
+            }
+        }
+
+        // ---- the tag field where it was opened, kept inside the window: the field and its button, the line under
+        // them, then the suggestions. A click outside it closes it and goes no further. Closed, its field is disabled:
+        // Tab passes it by.
+        if root.tag-field-open: TouchArea {
+            clicked => { root.tag-field-dismissed(); }
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down && e.button == PointerEventButton.right {
+                    root.tag-field-dismissed();
+                }
+            }
+        }
+        Rectangle {
+            x: max(4px, min(root.field-x, root.width - self.width - 4px));
+            y: max(4px, min(root.field-y, root.height - self.height - 4px));
+            width: 260px;
+            height: field-lay.preferred-height;
+            visible: root.tag-field-open;
+            background: Theme.tip-bg;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Theme.tip-border;
+            TouchArea { }
+            field-lay := VerticalLayout {
+                padding: 8px;
+                spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 28px;
+                        border-radius: Theme.button-radius;
+                        background: Theme.hover;
+                        border-width: 1px;
+                        border-color: Theme.hairline;
+                        field-input := TextInput {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            height: parent.height;
+                            enabled: root.tag-field-open;
+                            vertical-alignment: center;
+                            single-line: true;
+                            color: Theme.fg;
+                            font-size: 13px;
+                            selection-background-color: Theme.selection;
+                            selection-foreground-color: Theme.fg;
+                            accessible-label: "Tag name";
+                            edited => { root.tag-field-edited(self.text); }
+                        }
+                        if field-input.text == "" && field-input.preedit-text == "": Text {
+                            x: 8px;
+                            width: parent.width - 16px;
+                            text: "Tag name";
+                            color: Theme.placeholder;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            accessible-role: none;
+                        }
+                    }
+                    PageButton {
+                        label: root.tag-field-action;
+                        primary: true;
+                        enabled: root.tag-field-ok;
+                        clicked => { root.tag-field-accept(); }
+                    }
+                }
+                if root.tag-field-line != "": Text {
+                    text: root.tag-field-line;
+                    color: Theme.dim;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    min-width: 0px;
+                }
+                for it[i] in root.tag-field-items: Rectangle {
+                    height: 24px;
+                    border-radius: 4px;
+                    background: i == root.tag-field-sel ? Theme.selection
+                        : sug-ta.has-hover ? Theme.hover : transparent;
+                    accessible-role: list-item;
+                    accessible-label: it.label;
+                    accessible-item-selectable: true;
+                    accessible-item-selected: i == root.tag-field-sel;
+                    accessible-action-default => { root.tag-field-pick(i); }
+                    sug-ta := TouchArea { clicked => { root.tag-field-pick(i); } }
+                    Text {
+                        x: 8px;
+                        width: parent.width - 52px;
+                        text: it.label;
+                        color: Theme.fg;
+                        font-size: 13px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        accessible-role: none;
+                    }
+                    Text {
+                        x: parent.width - 44px;
+                        width: 36px;
+                        text: it.count;
+                        color: Theme.placeholder;
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                        accessible-role: none;
+                    }
+                }
+            }
+        }
+
+        // ---- the prompt before Empty where the ⋯ menu was, kept inside the window. A click outside it answers no, and
+        // goes no further.
+        if root.confirm-open: TouchArea {
+            clicked => { root.confirm-answered(false); }
+        }
+        if root.confirm-open: TrashConfirm {
+            x: max(4px, min(root.confirm-x, root.width - self.width - 4px));
+            y: max(4px, min(root.confirm-y, root.height - self.height - 4px));
+            title: root.confirm-title;
+            action: "Move to Trash";
+            answered(yes) => { root.confirm-answered(yes); }
+        }
+    }
+}

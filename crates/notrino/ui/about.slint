@@ -1,0 +1,327 @@
+import { Theme } from "theme.slint";
+import { AboutSlint } from "std-widgets.slint";
+import { TextButton, Tx, LinkButton } from "settings-controls.slint";
+
+// A place the About card lists (`settings::about`): its label, its path as shown (home as `~`, a long one cut in the
+// middle) and in full (what is read).
+export struct AboutPlace {
+    label: string,
+    path: string,
+    full: string,
+}
+
+// What the About card shows (`settings::about::about_facts`): the build and system lines, the places with their
+// buttons' text (`show-in`), and the project's page as shown (empty: no row) under its label.
+export struct AboutFacts {
+    build: string,
+    system: string,
+    places: [AboutPlace],
+    show-in: string,
+    link: string,
+    link-label: string,
+}
+
+// The About card: Settings' About section, and the About window's. At its head, a centered column: the wordmark and
+// the version, the build and the system. Then, left-aligned, one row per place (its label over its path, and its
+// button) and the project's page, each `row-h` apart. At its foot, Copy Info and Slint's AboutSlint. The head and the
+// foot are measured by their layouts; the rows sit at a fixed stride between them (a layout counts repeated rows only
+// once a layout pass has made them, too late for `content-h`'s first read).
+export component AboutCard inherits Rectangle {
+    in property <AboutFacts> facts;
+    // The app's version (`CARGO_PKG_VERSION`): "Version {version}" under the wordmark.
+    in property <string> version;
+    // Shows beside Copy Info ("Copied") while it isn't empty.
+    in property <string> flash;
+    // The card wears dark tokens: the wordmark takes its light-ink variant.
+    in property <bool> brand-dark;
+    // The wordmark (an image labeled "Nōtrino") and the version line are read. Off, they are decorative: Settings'
+    // sidebar says them, so VoiceOver reads them once.
+    in property <bool> speak-brand: false;
+    // As tall as the content lays out: the head, the rows, the foot.
+    out property <length> content-h: about-head.preferred-height + root.list-h + about-foot.preferred-height;
+    // A place's button (its index in `facts.places`), Copy Info, and the project's page.
+    callback show(int);
+    callback copy();
+    callback open-link();
+
+    // A row (a place, or the project's page) and the gap under it, at least 36 px: its two lines as the platform's font
+    // lays them out (`about-row-probe`), with 8 px to spare. Then all of them.
+    property <length> row-h: max(36px, about-row-probe.preferred-height + 8px);
+    property <length> list-h: (root.facts.places.length + (root.facts.link != "" ? 1 : 0)) * root.row-h;
+    // The wordmark (`ui/brand`, a copy of `docs/brand`'s on no background) for the card's polarity, and its height over
+    // its width (the viewBox's 720 × 260).
+    property <image> wordmark: root.brand-dark ? @image-url("brand/wordmark-dark.svg") : @image-url("brand/wordmark-light.svg");
+    property <float> wordmark-aspect: 260 / 720;
+
+    // Hidden measures, in the platform's font: a row's two lines (`row-h`), and AboutSlint's two-line version text at
+    // its 10 px.
+    Rectangle {
+        visible: false;
+        width: 0;
+        height: 0;
+        about-row-probe := VerticalLayout {
+            width: 0;
+            height: 0;
+            Tx {
+                text: "Ag";
+                font-size: 12px;
+                accessible-role: none;
+            }
+
+            Tx {
+                text: "Ag";
+                font-size: 11px;
+                accessible-role: none;
+            }
+        }
+
+        about-slint-probe := Text {
+            width: 0;
+            height: 0;
+            text: "Ag\nAg";
+            font-size: 10px;
+            accessible-role: none;
+        }
+    }
+
+    about-head := VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: self.preferred-height;
+        padding: 16px;
+        padding-bottom: 10px;
+        spacing: 6px;
+        HorizontalLayout {
+            alignment: center;
+            about-mark := Image {
+                source: root.wordmark;
+                width: 168px;
+                height: self.width * root.wordmark-aspect;
+                accessible-role: none;
+                // Read: an image node over the wordmark, labeled with the name (Slint's `accessible-role` is a
+                // constant, so the spoken one is a node of its own).
+                if root.speak-brand: Rectangle {
+                    accessible-role: image;
+                    accessible-label: "Nōtrino";
+                }
+            }
+        }
+
+        about-version := Tx {
+            text: "Version " + root.version;
+            font-size: 12px;
+            color: Theme.dim;
+            horizontal-alignment: center;
+            accessible-role: none;
+            // Read: a text node over the line, likewise.
+            if root.speak-brand: Rectangle {
+                accessible-role: text;
+                accessible-label: about-version.text;
+            }
+        }
+
+        Tx {
+            text: root.facts.build;
+            font-size: 12px;
+            color: Theme.dim;
+            horizontal-alignment: center;
+            overflow: elide;
+            accessible-role: text;
+        }
+
+        Tx {
+            text: root.facts.system;
+            font-size: 12px;
+            color: Theme.dim;
+            horizontal-alignment: center;
+            overflow: elide;
+            accessible-role: text;
+        }
+    }
+
+    for p[i] in root.facts.places: HorizontalLayout {
+        x: 16px;
+        y: about-head.height + i * root.row-h;
+        width: parent.width - 32px;
+        height: root.row-h - 4px;
+        spacing: 8px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            Tx {
+                text: p.label;
+                font-size: 12px;
+                overflow: elide;
+                accessible-role: text;
+            }
+
+            Tx {
+                text: p.path;
+                font-size: 11px;
+                color: Theme.dim;
+                overflow: elide;
+                accessible-role: text;
+                accessible-label: p.full;
+            }
+        }
+
+        VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            TextButton {
+                text: root.facts.show-in;
+                label: p.label + ": " + root.facts.show-in;
+                clicked => {
+                    root.show(i);
+                }
+            }
+        }
+    }
+
+    // The project's page, after the places: its label over the link (the URL without `https://`).
+    if root.facts.link != "": VerticalLayout {
+        x: 16px;
+        y: about-head.height + root.facts.places.length * root.row-h;
+        width: parent.width - 32px;
+        height: root.row-h - 4px;
+        alignment: center;
+        Tx {
+            text: root.facts.link-label;
+            font-size: 12px;
+            accessible-role: text;
+        }
+
+        HorizontalLayout {
+            alignment: start;
+            LinkButton {
+                text: root.facts.link;
+                clicked => {
+                    root.open-link();
+                }
+            }
+        }
+    }
+
+    about-foot := VerticalLayout {
+        x: 0;
+        y: about-head.height + root.list-h;
+        width: parent.width;
+        height: self.preferred-height;
+        padding: 16px;
+        padding-top: 8px;
+        spacing: 12px;
+        // Copy Info, centered, with `flash` ("Copied") beside it for a moment.
+        HorizontalLayout {
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            TextButton {
+                horizontal-stretch: 0;
+                text: "Copy Info";
+                clicked => {
+                    root.copy();
+                }
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+                if root.flash != "": Tx {
+                    x: 8px;
+                    width: min(self.preferred-width, parent.width - 8px);
+                    height: parent.height;
+                    text: root.flash;
+                    font-size: 12px;
+                    color: Theme.dim;
+                    accessible-role: text;
+                }
+            }
+        }
+
+        // Slint's own credit, as its royalty-free license asks of an About screen, its logo at half its own size: 128 by
+        // 48.5 px (its 256 by 97, the same shape; the widget lets it shrink to 48 px high) over its version line (two
+        // lines at its own 10 px, as the platform's font lays them out), inside its 12 px padding and 8 px spacing. (Its
+        // root asks for 100% of its parent, which a measured card can't give.)
+        HorizontalLayout {
+            alignment: center;
+            about-slint := AboutSlint {
+                width: 128px + 2 * 12px;
+                height: 12px + 48.5px + 8px + about-slint-probe.preferred-height + 12px;
+            }
+        }
+    }
+}
+
+// The About window (the menu bar's About Nōtrino): titled, 420 px wide and exactly as tall as its card, not resizable.
+// Its card is Settings' About card, and here the card's wordmark and version are read. `SettingsCtl` keeps it as
+// Settings' twin: the same facts, version and "Copied" (`about-flash`), the Settings window's colors, and the same
+// handlers behind its buttons. Esc and ⌘W close it, never quit; ⌘Q quits. Rust hides it on `close-requested`.
+export component AboutWindow inherits Window {
+    title: "About Nōtrino";
+    // 420 px wide and as tall as the card's content: min = max (Slint refuses `width` beside `min-width`).
+    min-width: 420px;
+    max-width: 420px;
+    min-height: card.content-h;
+    max-height: card.content-h;
+    background: Theme.head-bg;
+    default-font-family: Theme.font;
+
+    // Esc or ⌘W: hide the window.
+    callback close-requested();
+    // ⌘Q.
+    callback quit();
+    // The card's facts (`settings::about::about_facts`), its "Copied" (shown while it isn't empty) and the app's
+    // version (`CARGO_PKG_VERSION`), as the Settings window has them.
+    in property <AboutFacts> about;
+    in property <string> about-flash;
+    in property <string> version;
+    // The window wears dark tokens (`SettingsCtl`, as for Settings): the wordmark takes its light-ink variant.
+    in property <bool> brand-dark: true;
+    // A place's button (its index in `about.places`), Copy Info, and the project's page.
+    callback about-show(int);
+    callback about-copy();
+    callback about-open-link();
+
+    // Gives the window's key handling the keyboard (on every show).
+    public function focus-root() {
+        keys.focus();
+    }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            // Slint reports ⌘ as `control` on macOS (and Ctrl as `control` on Windows).
+            if e.text == Key.Escape || (e.modifiers.control && e.text == "w") {
+                root.close-requested();
+                return accept;
+            }
+            if e.modifiers.control && e.text == "q" {
+                root.quit();
+                return accept;
+            }
+            reject
+        }
+
+        // Inside `keys`, so Esc and ⌘W from a focused button still reach it.
+        card := AboutCard {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: self.content-h;
+            facts: root.about;
+            version: root.version;
+            flash: root.about-flash;
+            brand-dark: root.brand-dark;
+            speak-brand: true;
+            show(i) => {
+                root.about-show(i);
+            }
+            copy => {
+                root.about-copy();
+            }
+            open-link => {
+                root.about-open-link();
+            }
+        }
+    }
+}

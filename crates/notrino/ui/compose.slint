@@ -1,0 +1,593 @@
+import { Theme } from "theme.slint";
+import { EditorView, EditorBridge } from "editor.slint";
+import { NoteColumn, PieceRow, PictureAction, ColumnKey } from "column.slint";
+import { DragArea } from "drag.slint";
+import { LineBtn } from "line-btn.slint";
+import { BLine } from "browse-block.slint";
+import { ReadingView, ReadingScroll } from "reading.slint";
+
+component Tx inherits Text {
+    letter-spacing: self.font-size * Theme.tracking;
+    font-family: Theme.font;
+}
+
+// Footer / chip button. `tip` is a tooltip shown after a short hover (also while disabled).
+component Btn inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    // A monochrome (near-white) icon: drawn as a mask in `glyph-color` (`Theme.fg` unless set), so it shows on a light
+    // card too.
+    in property <bool> glyph;
+    // The glyph mask's color.
+    in property <color> glyph-color: Theme.fg;
+    in property <bool> on;
+    in property <bool> disabled;
+    in property <color> fill: transparent;
+    in property <length> fsize: Theme.font-size;
+    in property <length> padx: 8px;
+    in property <length> pady: 3px;
+    in property <int> weight: 400;
+    in property <bool> italic;
+    in property <string> tip;
+    in property <bool> tip-right;
+    // Accessible name: what a screen reader says, and what the smoke run presses the button by.
+    in property <string> a11y;
+    callback clicked;
+    property <bool> tip-on;
+
+    border-radius: Theme.button-radius;
+    opacity: disabled ? 0.4 : 1.0;
+    accessible-role: button;
+    accessible-label: root.a11y;
+    accessible-action-default => { if (!root.disabled) { root.clicked(); } }
+    background: on ? Theme.pressed : (ta.has-hover && !disabled ? (fill == transparent ? Theme.hover : fill) : fill);
+
+    ta := TouchArea {
+        clicked => { if (!root.disabled) { root.clicked(); } }
+        changed has-hover => { if (!self.has-hover) { root.tip-on = false; } }
+    }
+    Timer {
+        interval: 500ms;
+        running: ta.has-hover && root.tip != "";
+        triggered => { root.tip-on = true; }
+    }
+    HorizontalLayout {
+        padding-left: padx; padding-right: padx; padding-top: pady + (icon.width > 0 ? 2.5px : 0px); padding-bottom: pady;
+        alignment: center;
+        if icon.width > 0: Image { source: icon; width: 20px; height: 20px; image-fit: contain; colorize: root.glyph ? root.glyph-color : transparent; }
+        if icon.width == 0: Tx { text: label; font-size: fsize; font-weight: weight; font-italic: italic; vertical-alignment: center; color: Theme.fg; }
+    }
+    if tip-on && tip != "": Rectangle {
+        height: 22px;
+        width: tt.preferred-width + 16px;
+        y: -self.height - 4px;
+        x: tip-right ? parent.width - self.width : 0px;
+        background: Theme.tip-bg;
+        border-radius: 5px;
+        border-width: 1px;
+        border-color: Theme.tip-border;
+        tt := Tx { x: 8px; text: tip; font-size: 12px; color: Theme.fg; vertical-alignment: center; }
+    }
+}
+
+// An attached picture's chip in compose: its file name, or "Pasted picture".
+export struct PictureChip { label: string }
+
+export component ComposeCard inherits Rectangle {
+    in-out property <string> text <=> editor.text;
+    in property <bool> has-drafts;
+    in property <bool> can-save;
+    // The tokens are dark: the mark's light strokes read on the card (`brand/mark-dark.svg`).
+    in property <bool> brand-dark: true;
+    in property <bool> shot-on;
+    in property <image> thumb;
+    in property <length> thumb-w;
+    in property <length> thumb-h;
+    // The attached pictures, one chip row each below the screenshot chip, in compose and its append (`show-pictures`).
+    in property <[PictureChip]> pictures;
+    // A note is open for editing: an edit never takes the compose pictures, so their chips hide.
+    in property <bool> editing-note;
+    // A note still in the cloud (the note view): what its text area says in place of its text, while it downloads or
+    // once it couldn't; empty otherwise. `retry` adds Try Again.
+    in property <string> status;
+    in property <bool> retry;
+    callback retry-clicked();
+    // A note read formatted (`NoteCtl`'s reading): `ReadingView` in the editor area, over the single editor or the column
+    // of a note with pictures, which stays under it unseen, keeping the keyboard and the note's text. A key that edits
+    // (`ends-reading`) asks first (`reading-key`: reading ends, the caret at the end), then goes on to the editor.
+    in property <bool> reading;
+    in property <[BLine]> reading-lines;
+    in property <bool> reading-titled;
+    // `note_opens_at` is "end": a long note reads from its end (`plain-overflows`), any other from its top.
+    in property <bool> reading-from-end;
+    // The note's plain text is taller than the editor area: the editor (or the column) would scroll it. Only such a note
+    // is long, as a note's formatted lines can be a little taller than its plain ones.
+    property <bool> plain-overflows: (root.column-mode ? column.content-h : editor.content-h) > root.editor-area;
+    // Counts the notes read: each gets a view of its own.
+    in property <int> reading-opens;
+    // The last key that scrolled the note being read (`scroll-of`), and how many have: the view takes each.
+    property <ReadingScroll> reading-scroll;
+    property <int> reading-scrolls;
+    callback reading-key();
+    callback reading-line-clicked(int);
+    callback reading-link-clicked(string);
+    property <bool> show-pictures: !root.editing-note && !root.column-mode;
+    in property <string> toast;
+    in property <bool> toast-error;
+    // The word on the toast's button (a delete's "Undo"), right after its text; empty: no button.
+    in property <string> toast-action;
+    callback toast-action-clicked();
+    // The toast whole (a delete's line names its note in full). A toast that is cut (by the footer's width, or a
+    // delete's name cut at 40 characters) takes a click (`toast-clicked`), for a bubble with the line whole; one that
+    // fits takes none.
+    in property <string> toast-full;
+    callback toast-clicked();
+    property <bool> toast-cut: root.toast != "" && (root.toast-full != root.toast || toast-tx.width + 0.5px < toast-tx.preferred-width);
+    // The toast's text in the card (what the bubble anchors to).
+    out property <length> toast-left: footer.x + gap.x + toast-tx.x;
+    out property <length> toast-top: footer.y + gap.y + toast-tx.y;
+    out property <length> toast-h: toast-tx.height;
+    // The toast's button in the card, between these at the toast's height (`toast-top`, `toast-h`), while it has one:
+    // a click under the open bubble that lands on it does what the button does.
+    out property <length> toast-action-left: footer.x + gap.x + toast-tx.x + toast-tx.width + toast-row.spacing;
+    out property <length> toast-action-right: footer.x + gap.x + toast-tail.x - toast-row.spacing;
+    in-out property <bool> format-bar;
+    in property <bool> read-only <=> editor.read-only;
+    // The footer button's text after the check mark: "Save", "Save edit" or "Append".
+    in property <string> save-label: "Save";
+    out property <bool> editor-at-top <=> editor.at-top;
+    out property <bool> caret-first-line <=> editor.caret-first-line;
+    out property <bool> caret-last-line <=> editor.caret-last-line;
+    // The spelling menu or a picture's menu is open.
+    out property <bool> menu-open: editor.menu-open || column.menu-open;
+    out property <int> sel-start <=> editor.sel-start;
+    out property <int> sel-end <=> editor.sel-end;
+    // A pending IME composition where the keys go: the editor, or in column mode the run that has the keyboard.
+    out property <string> preedit: root.column-mode ? column.preedit : editor.preedit;
+    // The caret's top-left in the card (what the `#` popup anchors to): in column mode, the focused run's.
+    out property <length> caret-x: Theme.card-padding + (root.column-mode ? column.caret-x : editor.caret-view-x);
+    out property <length> caret-y: Theme.card-top-padding + (root.column-mode ? column.caret-y : editor.caret-view-y);
+    // The ⋯ button in the card (what the ⋯ menu anchors to).
+    out property <length> overflow-left: footer.x + overflow-btn.x;
+    out property <length> overflow-top: footer.y + overflow-btn.y;
+    out property <length> overflow-h: overflow-btn.height;
+    // The trash button in the card (what the delete prompt anchors to).
+    out property <length> trash-left: overflow-left + overflow-btn.width + 6px; // right after ⋯ (the footer's spacing)
+    out property <length> trash-top: overflow-top;
+    out property <length> trash-h: overflow-h;
+    // A note is open in edit mode (the button shows), and its text is here (it is on); or the box holds a draft
+    // reopened from the list (`trash-draft`: the button is Discard).
+    in property <bool> trash-visible;
+    in property <bool> trash-enabled;
+    in property <bool> trash-draft;
+    callback trash-clicked();
+    out property <length> spell-menu-h <=> editor.spell-menu-h;
+
+    // Column mode (a note with pictures, `ColumnCtl`): the note shows as `pieces`, a column of text runs and pictures,
+    // in place of the editor, which is hidden and disabled and holds the column's text joined (the mirror).
+    in property <bool> column-mode;
+    in property <[PieceRow]> pieces;
+    out property <length> column-content-h: column.content-h;
+    out property <length> column-w: column.column-w;
+    out property <int> focused-run: column.focused-run;
+    out property <int> run-caret: column.run-caret;
+    out property <int> run-anchor: column.run-anchor;
+    out property <bool> column-has-keyboard: column.has-keyboard;
+    out property <bool> column-picking: column.picking;
+    callback run-edited(int, string);
+    callback run-focused(int);
+    callback picture-clicked(int, bool);
+    callback picture-menu(int, length, length);
+    callback picture-action(PictureAction);
+    callback run-caret-moved(int, int, string);
+    callback column-key(ColumnKey) -> bool;
+    callback column-typed(string);
+    callback picture-drag(int, length) -> length;
+    callback picture-dropped(bool);
+    callback picture-resizing(int, length) -> length;
+    callback picture-resized(int, length);
+    in property <length> files-y: -1px;
+    callback files-hover(length) -> length;
+    out property <length> picture-menu-h: column.picture-menu-h;
+
+    // The most the card may be (the base gate): the editor area gives up the rest, down to nothing.
+    in property <length> max-h: 100000px;
+    property <length> editor-natural: max(Theme.editor-min, root.column-mode ? min(Theme.column-max, column.content-h) : min(Theme.editor-max, editor.content-h));
+    property <length> fixed-h: Theme.card-top-padding + Theme.card-padding + Theme.footer-h
+        + (shot-on ? Theme.chip-h : 0px) + (show-pictures ? pictures.length * Theme.picture-chip-h : 0px)
+        + (format-bar ? Theme.format-bar-h : 0px);
+    property <length> editor-area: max(0px, min(root.editor-natural, root.max-h - root.fixed-h));
+    // The card's natural height, and what it shows.
+    out property <length> want-h: root.fixed-h + root.editor-natural;
+    out property <length> card-h: root.fixed-h + root.editor-area;
+
+    callback edited();
+    callback save();
+    callback dismiss();
+    callback restore();
+    callback toggle-shot();
+    callback retake-shot();
+    // A picture chip's ×: removes picture `i`.
+    callback remove-picture(int);
+    // The footer's attach button: opens the picker.
+    callback attach-picture();
+    // `true` when ⌘ is held (the shortcut), `false` from the Aa bar.
+    callback wrap(string, bool);
+    callback undo();
+    callback redo();
+    callback history-clicked();
+    callback search-clicked();
+    // The footer's browse button.
+    callback browse-clicked();
+    // The ⋯ button; `overflow-open` is its pressed state.
+    callback overflow-clicked();
+    in property <bool> overflow-open;
+    // The footer's gaps move the panel (see `DragArea`).
+    callback drag-start();
+    callback drag-end();
+    callback recenter();
+    in property <int> view;
+    // `mark_place = "footer"` in settings.toml: the faint N at the footer's center instead of the top right corner.
+    in property <bool> mark-footer;
+
+    // In column mode the keyboard goes to the column (the run that last had it): the offsets are the single editor's.
+    public function focus-editor() { if root.column-mode { column.focus-current(); } else { editor.focus-editor(); } }
+    public function set-selection(a: int, b: int) { if root.column-mode { column.focus-current(); } else { editor.set-selection(a, b); } }
+    public function focus-run(i: int, at: int) { column.focus-run(i, at); }
+    public function focus-column() { column.focus-column(); }
+    public function caret-point(i: int, at: int) -> Point { column.caret-point(i, at) }
+    public function row-height(i: int) -> length { column.row-height(i) }
+    public function line-top(i: int, at: int) -> length { column.line-top(i, at) }
+    public function select-run(i: int, anchor: int, at: int) { column.select-run(i, anchor, at); }
+    public function probe-run(i: int, at: int, other: int) { column.probe-run(i, at, other); }
+    public function show-run-menu(i: int) { column.show-run-menu(i); }
+    public function reset-column() { column.reset(); }
+    public function renumber-run(i: int, caret: int) { column.renumber(i, caret); }
+    // Something outside the card took the keyboard.
+    public function column-keyboard-left() { column.keyboard-left(); }
+    public function probe(i: int, other: int) { editor.probe(i, other); }
+    public function close-menu() { editor.close-menu(); column.close-menu(); }
+    public function show-picture-menu() { column.show-picture-menu(); }
+    public function show-spell-menu() { editor.show-menu(); }
+    public function undo-step() { editor.undo-step(); }
+    public function redo-step() { editor.redo-step(); }
+
+    height: card-h;
+    background: Theme.card;
+    border-radius: Theme.card-radius;
+    clip: true;
+
+    // The faint N, placed like a title-bar icon: centered in the top band, its drawn right edge on the text's right edge.
+    // Shown in every view (the history drawer opens with `view` 1, which used to hide it). Decorative.
+    mark := Image {
+        source: root.brand-dark ? @image-url("brand/mark-dark.svg") : @image-url("brand/mark-light.svg");
+        height: 16px; width: self.height * 62 / 72;
+        x: root.width - Theme.card-padding - self.width * 58.2 / 62;
+        y: (Theme.card-top-padding - self.height) / 2 + self.height / 144;
+        opacity: 0.3;
+        visible: !root.mark-footer;
+        accessible-role: none;
+    }
+
+    // Whether `e` moves a caret (with ⇧, ⌥ or ⌘ too): an arrow, Home, End, Page Up or Down.
+    pure function moves-caret(e: KeyEvent) -> bool {
+        return e.text == Key.UpArrow || e.text == Key.DownArrow || e.text == Key.LeftArrow || e.text == Key.RightArrow
+            || e.text == Key.Home || e.text == Key.End || e.text == Key.PageUp || e.text == Key.PageDown;
+    }
+
+    // How `e` (a key that moves a caret, `moves-caret`) scrolls a note being read, as the editor would scroll it, with ⇧
+    // or ⌥ too: ↑ ↓ a line, Page Up and Down a page, Home and End (⌘↑ and ⌘↓ too) to its top and its end; ← → not at all.
+    pure function scroll-of(e: KeyEvent) -> ReadingScroll {
+        if e.text == Key.Home || (e.modifiers.control && e.text == Key.UpArrow) { return ReadingScroll.top; }
+        if e.text == Key.End || (e.modifiers.control && e.text == Key.DownArrow) { return ReadingScroll.end; }
+        if e.text == Key.UpArrow { return ReadingScroll.line-up; }
+        if e.text == Key.DownArrow { return ReadingScroll.line-down; }
+        if e.text == Key.PageUp { return ReadingScroll.page-up; }
+        if e.text == Key.PageDown { return ReadingScroll.page-down; }
+        return ReadingScroll.none;
+    }
+
+    // Whether `e` ends reading: any key but Esc, an arrow, Home, End, Page Up and Down, a modifier alone, Tab, Backtab and
+    // ⌘C. (⌘V, ⌘X, ⌘B and ⌘I edit.)
+    pure function ends-reading(e: KeyEvent) -> bool {
+        if e.modifiers.control && !e.modifiers.shift && !e.modifiers.alt && (e.text == "c" || e.text == "C") {
+            return false;
+        }
+        return !(e.text == Key.Escape || e.text == Key.UpArrow || e.text == Key.DownArrow || e.text == Key.LeftArrow
+            || e.text == Key.RightArrow || e.text == Key.Home || e.text == Key.End || e.text == Key.PageUp
+            || e.text == Key.PageDown || e.text == Key.Shift || e.text == Key.ShiftR || e.text == Key.Control
+            || e.text == Key.ControlR || e.text == Key.Alt || e.text == Key.AltGr || e.text == Key.Meta
+            || e.text == Key.MetaR || e.text == Key.CapsLock || e.text == Key.Tab || e.text == Key.Backtab);
+    }
+
+    property <bool> scope-focused: shortcuts.has-focus;
+    changed scope-focused => { if self.scope-focused { column.keyboard-left(); } }
+
+    shortcuts := FocusScope {
+        // Shortcuts run before the editor sees the key (the editor would insert a newline for ⌘↩).
+        // Esc and ⌘Q are left to bubble up to the window's key scope.
+        // It covers the padding, over the ring that drags the window: a click there must neither take the press (to
+        // focus this scope) nor the editor's focus. Without this the first ring press after each show was lost.
+        focus-on-click: false;
+        capture-key-pressed(e) => {
+            // First, so the key acts at the end: a save, a wrap or a paste as much as a letter.
+            if (root.reading && root.ends-reading(e)) { root.reading-key(); }
+            // While a note reads, a key that would move a caret (an arrow, Home, End, Page Up or Down, ⇧ held or not)
+            // scrolls the view instead (`scroll-of`), and goes no further: no caret moves unseen in the editor or the
+            // column under it, and nothing is selected there, so the key that ends reading acts at the end and ⌘C copies
+            // nothing. (A column's caret moves to the end only on the next turn, after that key acted.)
+            if (root.reading && root.moves-caret(e)) {
+                root.reading-scroll = root.scroll-of(e);
+                root.reading-scrolls += 1;
+                return accept;
+            }
+            if (e.modifiers.control && e.text == Key.Return) { root.save(); return accept; }
+            // ⇧⌘⌫ asks to trash the open note, or to discard the reopened draft; elsewhere it does nothing, and never
+            // reaches the editor.
+            if (e.modifiers.control && e.modifiers.shift && e.text == Key.Backspace) { root.trash-clicked(); return accept; }
+            if (e.modifiers.control && e.modifiers.shift && (e.text == "s" || e.text == "S")) { root.toggle-shot(); return accept; }
+            if (e.modifiers.control && e.modifiers.shift && !e.modifiers.alt && (e.text == "a" || e.text == "A")) { root.attach-picture(); return accept; }
+            // ⌘V in the single editor: the pictures on the pasteboard are attached; anything else pastes as ever. (In
+            // column mode the column asks, for the run or the picture that has the keyboard.)
+            if (e.modifiers.control && !e.modifiers.shift && !e.modifiers.alt && (e.text == "v" || e.text == "V")
+                    && !root.column-mode && editor.preedit == "" && EditorBridge.paste-pictures()) {
+                return accept;
+            }
+            // ⌘Z in a blank compose restores the newest draft; in a note (whose text may be empty after an edit) it undoes.
+            if (e.modifiers.control && e.text == "z" && editor.text == "" && root.view != 3) { root.restore(); return accept; }
+            if (e.modifiers.control && !e.modifiers.shift && e.text == "z") { root.undo(); return accept; }
+            if (e.modifiers.control && e.modifiers.shift && (e.text == "z" || e.text == "Z")) { root.redo(); return accept; }
+            // Off macOS, Ctrl+Y redoes too (Slint's TextInput takes it on Windows, past the undo groups and the column).
+            if (e.modifiers.control && !e.modifiers.shift && (e.text == "y" || e.text == "Y") && Platform.os != OperatingSystemType.macos) { root.redo(); return accept; }
+            if (e.modifiers.control && (e.text == "b" || e.text == "B")) { root.wrap("**", true); return accept; }
+            if (e.modifiers.control && (e.text == "i" || e.text == "I")) { root.wrap("*", true); return accept; }
+            return reject;
+        }
+
+        VerticalLayout {
+            padding: Theme.card-padding;
+            padding-top: Theme.card-top-padding;
+            spacing: 0px;
+
+            // ---- editor
+            Rectangle {
+                height: root.editor-area;
+                clip: true;
+                editor := EditorView {
+                    width: parent.width; height: parent.height;
+                    visible: !root.column-mode;
+                    enabled: !root.column-mode;
+                    // Under the formatted note, unseen (its caret too), it keeps the keyboard.
+                    opacity: root.reading ? 0 : 1;
+                    segs: EditorBridge.segs;
+                    right-click(x, y) => { EditorBridge.right-click(x, y) }
+                    edited => { root.edited(); }
+                }
+                if editor.text == "" && root.view != 3: HorizontalLayout {
+                    x: 6px; y: 4px; alignment: start;
+                    Tx { text: "Type a thought · ⌘"; color: Theme.placeholder; font-size: Theme.font-size; line-height-factor: 1.17; }
+                    Tx { text: "↩"; color: Theme.placeholder; font-size: Theme.font-size; font-family: "Apple Symbols"; line-height-factor: 1.17; }
+                    Tx { text: " saves · ⌥↑ recent"; color: Theme.placeholder; font-size: Theme.font-size; line-height-factor: 1.17; }
+                }
+                if root.status != "": HorizontalLayout {
+                    x: 6px; y: 4px; alignment: start; spacing: 8px;
+                    Tx {
+                        text: root.status; color: Theme.placeholder; font-size: Theme.font-size; line-height-factor: 1.17;
+                        vertical-alignment: center;
+                        accessible-role: AccessibleRole.text; accessible-label: self.text;
+                    }
+                    if root.retry: Btn { label: "Try Again"; a11y: "Try Again"; fsize: 12px; padx: 7px; pady: 1px; clicked => { root.retry-clicked(); } }
+                }
+                column := NoteColumn {
+                    width: parent.width; height: parent.height;
+                    visible: root.column-mode;
+                    // Under the formatted note, unseen, it keeps the keyboard.
+                    opacity: root.reading ? 0 : 1;
+                    pieces: root.pieces;
+                    read-only: root.read-only;
+                    run-edited(i, t) => { root.run-edited(i, t); }
+                    run-focused(i) => { root.run-focused(i); }
+                    picture-clicked(i, alt) => { root.picture-clicked(i, alt); }
+                    picture-menu(i, x, y) => { root.picture-menu(i, x, y); }
+                    picture-action(a) => { root.picture-action(a); }
+                    run-caret-moved(i, c, t) => { root.run-caret-moved(i, c, t); }
+                    column-key(k) => { root.column-key(k) }
+                    column-typed(t) => { root.column-typed(t); }
+                    picture-drag(i, y) => { root.picture-drag(i, y) }
+                    picture-dropped(drop) => { root.picture-dropped(drop); }
+                    picture-resizing(i, w) => { root.picture-resizing(i, w) }
+                    picture-resized(i, w) => { root.picture-resized(i, w); }
+                    files-y: root.files-y;
+                    files-hover(y) => { root.files-hover(y) }
+                }
+                // Over the editor and the column. A view of its own for each note read (`reading-opens`: a new model
+                // makes a new view), so each opens at its end or its top. An `if` would keep the last note's view,
+                // scrolled where it was, when reading ends and starts again before the window updates (a note link
+                // opens its note at once).
+                for _ in root.reading ? [root.reading-opens] : []: ReadingView {
+                    width: parent.width; height: parent.height;
+                    lines: root.reading-lines;
+                    titled: root.reading-titled;
+                    from-end: root.reading-from-end && root.plain-overflows;
+                    scroll-key: root.reading-scroll;
+                    scroll-asks: root.reading-scrolls;
+                    line-clicked(i) => { root.reading-line-clicked(i); }
+                    link-clicked(l) => { root.reading-link-clicked(l); }
+                }
+            }
+
+            // ---- screenshot chip
+            if shot-on: Rectangle {
+                height: Theme.chip-h;
+                HorizontalLayout {
+                    padding-left: 4px; padding-right: 4px; padding-top: 4px; spacing: 6px;
+                    Rectangle {
+                        width: root.thumb-w + 2px; height: root.thumb-h + 2px;
+                        y: 0px;
+                        border-radius: 4px; border-width: 1px; border-color: Theme.hairline;
+                        clip: true;
+                        Image { source: root.thumb; width: root.thumb-w; height: root.thumb-h; x: 1px; y: 1px; image-fit: fill; }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    VerticalLayout {
+                        alignment: center;
+                        Btn { label: "↻"; fsize: 12px; padx: 7px; pady: 1px; tip: "Retake"; tip-right: true; clicked => { root.retake-shot(); } }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Btn { label: "×"; fsize: 12px; padx: 7px; pady: 1px; tip: "Remove screenshot"; tip-right: true; clicked => { root.toggle-shot(); } }
+                    }
+                }
+            }
+
+            // ---- picture chips: one row per attached picture
+            if show-pictures: VerticalLayout {
+                for chip[i] in root.pictures: Rectangle {
+                    height: Theme.picture-chip-h;
+                    HorizontalLayout {
+                        padding-left: 4px; padding-right: 4px; spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            Image { source: @image-url("icons/picture.svg"); width: 16px; height: 16px; colorize: Theme.fg; accessible-role: none; }
+                        }
+                        Rectangle {
+                            horizontal-stretch: 1;
+                            accessible-role: AccessibleRole.text; // qualified: `text` here is the card's property
+                            accessible-label: "Picture " + chip.label;
+                            Tx {
+                                width: parent.width; height: parent.height;
+                                text: chip.label; overflow: elide;
+                                font-size: 12px; color: Theme.fg; vertical-alignment: center;
+                                accessible-role: none;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: center;
+                            Btn {
+                                label: "×"; fsize: 12px; padx: 7px; pady: 1px; tip: "Remove picture"; tip-right: true;
+                                a11y: "Remove picture " + chip.label;
+                                clicked => { root.remove-picture(i); }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- bold / italic bar (Aa)
+            if format-bar: Rectangle {
+                height: Theme.format-bar-h;
+                HorizontalLayout {
+                    padding-top: 4px; spacing: 6px; alignment: start;
+                    Btn { label: "B"; weight: 700; tip: "Bold ⌘B"; clicked => { root.wrap("**", false); } }
+                    Btn { label: "I"; italic: true; tip: "Italic ⌘I"; clicked => { root.wrap("*", false); } }
+                }
+            }
+
+            // ---- footer
+            footer := Rectangle {
+                height: Theme.footer-h;
+                // Under the buttons: the gaps between them (and the toast, unless it is cut: its text then opens the
+                // bubble) move the panel.
+                DragArea { drag-start => { root.drag-start(); } drag-end => { root.drag-end(); } recenter => { root.recenter(); } }
+                HorizontalLayout {
+                    padding-top: 6px; spacing: 6px;
+                    Btn {
+                        icon: @image-url("icons/search.svg"); glyph: true;
+                        on: root.view == 2; tip: "Search ⌘F"; a11y: "Search";
+                        clicked => { root.search-clicked(); }
+                    }
+                    Btn {
+                        icon: @image-url("icons/history.svg"); glyph: true;
+                        tip: "Recent ⌥↑"; a11y: "Recent notes";
+                        disabled: root.view == 3;
+                        clicked => { root.history-clicked(); }
+                    }
+                    Btn {
+                        icon: @image-url("icons/browse.svg"); glyph: true; a11y: "Browse notes";
+                        tip: "Browse notes ⇧⌘B";
+                        clicked => { root.browse-clicked(); }
+                    }
+                    overflow-btn := Btn {
+                        label: "⋯"; a11y: "More actions";
+                        on: root.overflow-open; tip: root.overflow-open ? "" : "More";
+                        clicked => { root.overflow-clicked(); }
+                    }
+                    if root.trash-visible: Btn {
+                        icon: @image-url("icons/trash.svg"); glyph: true; glyph-color: Theme.error;
+                        a11y: root.trash-draft ? "Discard draft" : "Delete";
+                        tip: root.trash-draft ? "Discard draft ⇧⌘⌫" : "Delete ⇧⌘⌫";
+                        disabled: !root.trash-enabled;
+                        clicked => { root.trash-clicked(); }
+                    }
+                    Btn {
+                        icon: @image-url("icons/camera.svg"); glyph: true;
+                        on: root.shot-on; tip: "Attach screenshot ⌘⇧S"; a11y: "Attach screenshot";
+                        clicked => { root.toggle-shot(); }
+                    }
+                    Btn {
+                        icon: @image-url("icons/picture.svg"); glyph: true; a11y: "Attach picture";
+                        tip: "Attach picture ⌘⇧A";
+                        // A note that can't be edited takes no pictures.
+                        disabled: root.read-only;
+                        clicked => { root.attach-picture(); }
+                    }
+                    Btn { label: "Aa"; a11y: "Text size"; on: root.format-bar; tip: "Bold / italic"; clicked => { root.format-bar = !root.format-bar; } }
+                    if has-drafts: Btn {
+                        icon: @image-url("icons/undo.svg"); glyph: true;
+                        tip: "Restore last draft ⌘Z"; a11y: "Restore draft";
+                        clicked => { root.restore(); }
+                    }
+                    gap := Rectangle {
+                        horizontal-stretch: 1;
+                        // The toast, and its button right after it; the text elides before the button.
+                        toast-row := HorizontalLayout {
+                            padding-left: 4px; padding-top: 3.5px; padding-bottom: 3.5px; spacing: 6px;
+                            toast-tx := Tx {
+                                horizontal-stretch: 1; min-width: 0px; max-width: self.preferred-width;
+                                text: root.toast; overflow: elide;
+                                color: root.toast-error ? Theme.error : Theme.dim;
+                                font-size: 12px; vertical-alignment: center;
+                            }
+                            if root.toast-action != "": LineBtn {
+                                label: root.toast-action;
+                                clicked => { root.toast-action-clicked(); }
+                            }
+                            toast-tail := Rectangle { horizontal-stretch: 1; }
+                        }
+                        // Over the toast's text, only while it is cut: else the press goes on to the drag area. A
+                        // screen reader finds it as a button named by the whole line.
+                        if root.toast-cut: TouchArea {
+                            x: toast-tx.x; y: toast-tx.y; width: toast-tx.width; height: toast-tx.height;
+                            mouse-cursor: MouseCursor.pointer;
+                            accessible-role: button;
+                            accessible-label: root.toast-full;
+                            accessible-action-default => { root.toast-clicked(); }
+                            clicked => { root.toast-clicked(); }
+                        }
+                    }
+                    Btn { label: "×"; a11y: "Close"; tip: "Close Esc"; tip-right: true; clicked => { root.dismiss(); } }
+                    Btn {
+                        label: "✓ " + root.save-label; a11y: root.save-label;
+                        fill: Theme.accent;
+                        disabled: !root.can-save;
+                        tip: root.save-label + " ⌘↩"; tip-right: true;
+                        clicked => { root.save(); }
+                    }
+                }
+
+                // The faint N at the footer's center, on the buttons' center line; with the drawer open too (the footer
+                // stays). Hidden rather than overlapping a button when the gap between the button groups is too narrow.
+                // Decorative.
+                footer-mark := Image {
+                    source: root.brand-dark ? @image-url("brand/mark-dark.svg") : @image-url("brand/mark-light.svg");
+                    height: 16px; width: self.height * 62 / 72;
+                    x: (parent.width - self.width) / 2;
+                    y: gap.y + (gap.height - self.height) / 2;
+                    opacity: 0.3;
+                    visible: root.mark-footer && self.x >= gap.x + 4px && self.x + self.width <= gap.x + gap.width - 4px;
+                    accessible-role: none;
+                }
+            }
+        }
+    }
+}

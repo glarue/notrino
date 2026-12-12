@@ -1,0 +1,29 @@
+//! Spell checking behind a small trait: NSSpellChecker on macOS, nothing elsewhere.
+//! All ranges are UTF-8 byte ranges into the text handed in (what Slint's text offsets use).
+use std::ops::Range;
+
+pub mod map;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(not(target_os = "macos"))]
+pub mod none;
+
+pub trait SpellChecker: Send {
+    /// Byte ranges of the misspelled words in `text`.
+    fn misspelled(&self, text: &str) -> Vec<Range<usize>>;
+    /// Up to five suggestions for the word at `word` (a byte range into `text`).
+    fn guesses(&self, text: &str, word: Range<usize>) -> Vec<String>;
+    /// Adds the word to the user's dictionary (persists system-wide).
+    fn learn(&self, word: &str);
+    /// Ignores the word for the rest of this session.
+    fn ignore(&self, word: &str);
+}
+
+/// The platform's spell checker.
+pub fn system() -> Box<dyn SpellChecker> {
+    #[cfg(target_os = "macos")]
+    return Box::new(macos::MacSpell::new());
+    #[cfg(not(target_os = "macos"))]
+    return Box::new(none::NoSpell);
+}

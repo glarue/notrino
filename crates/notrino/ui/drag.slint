@@ -1,0 +1,16 @@
+// A surface that moves the panel: a primary-button press starts AppKit's window drag (`drag-start`), the release or a
+// cancel ends it (`drag-end`: the card's rest follows the window); a double click recenters.
+// Put it under the controls; whatever sits above it takes its own clicks and never starts a drag.
+export component DragArea inherits TouchArea {
+    callback drag-start();
+    callback drag-end();
+    callback recenter();
+    pointer-event(e) => {
+        if e.kind == PointerEventKind.down && e.button == PointerEventButton.left {
+            root.drag-start();
+        } else if (e.kind == PointerEventKind.up && e.button == PointerEventButton.left) || e.kind == PointerEventKind.cancel {
+            root.drag-end();
+        }
+    }
+    double-clicked => { root.recenter(); }
+}

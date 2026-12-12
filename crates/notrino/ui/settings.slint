@@ -1,0 +1,803 @@
+import { Theme } from "theme.slint";
+import { PreviewTheme } from "preview-theme.slint";
+import { ScrollView } from "std-widgets.slint";
+import { SettingEditor, SettingRow, PaletteCard, Tx } from "settings-controls.slint";
+import { AboutCard, AboutFacts } from "about.slint";
+import { ConfirmSheet } from "settings-sheet.slint";
+
+// One Ledger section, laid out by Rust (`settings::ledger`): its group's title, description and icon (a one-color mask,
+// drawn with `colorize`), its top `y` and height `h` in the Ledger's content (the header, then its rows), and its rows
+// in `rows` (`first`, `count`).
+export struct LedgerSection {
+    title: string,
+    description: string,
+    icon: image,
+    y: length,
+    h: length,
+    first: int,
+    count: int,
+}
+
+// Decorative text in the preview: not an accessibility node.
+component Mini inherits Text {
+    font-family: Theme.font;
+    font-size: 9px;
+    color: PreviewTheme.fg;
+    vertical-alignment: center;
+    accessible-role: none;
+}
+
+// One hit row of the preview's results: a timestamp, a highlighted "lunch", the rest of the snippet and a draft pill or a tag pill.
+// `match-*` and `tag-*` are the highlight's and the pill's geometry, for the outlines.
+component MiniRow inherits Rectangle {
+    in property <bool> selected;
+    in property <string> time;
+    in property <string> rest;
+    // The draft pill, or else this row's tag as a pill in its own colors (`hue` picks them).
+    in property <bool> draft;
+    in property <string> tag;
+    in property <int> hue;
+    out property <length> match-x: hit.x;
+    out property <length> match-w: hit.width;
+    out property <length> tag-x: pill.x;
+    out property <length> tag-w: pill.width;
+    out property <length> tag-y: pill.y;
+    out property <length> tag-h: pill.height;
+
+    height: 20px;
+    border-radius: 5px;
+    background: root.selected ? PreviewTheme.row-selected : transparent;
+
+    Mini {
+        x: 6px;
+        text: root.time;
+        color: PreviewTheme.time-fg;
+    }
+
+    hit := Rectangle {
+        x: 34px;
+        y: (parent.height - self.height) / 2;
+        width: hit-text.preferred-width + 4px;
+        height: 12px;
+        border-radius: 3px;
+        background: PreviewTheme.hit-bg;
+        hit-text := Mini {
+            text: "lunch";
+            font-weight: 600;
+        }
+    }
+
+    Mini {
+        x: hit.x + hit.width + 2px;
+        width: pill.x - self.x - 4px;
+        text: root.rest;
+        overflow: elide;
+    }
+
+    pill := Rectangle {
+        x: parent.width - self.width - 6px;
+        y: (parent.height - self.height) / 2;
+        width: pill-text.preferred-width + 10px;
+        height: 12px;
+        border-radius: 6px;
+        background: root.draft ? PreviewTheme.pill-bg : PreviewTheme.tag-pill-bg[root.hue];
+        pill-text := Mini {
+            text: root.draft ? "draft" : root.tag;
+            font-size: 8px;
+            color: root.draft ? PreviewTheme.pill-fg : PreviewTheme.tag-pill-fg[root.hue];
+        }
+    }
+}
+
+// A zone's outline in the preview: no fill, the target's own radius.
+component Outline inherits Rectangle {
+    in property <string> name;
+    border-width: 1.5px;
+    border-color: PreviewTheme.fg;
+    accessible-role: image;
+    accessible-label: "Affects: " + root.name;
+}
+
+// A mini panel in the user's colors (`PreviewTheme`, which the window's own `Theme` may not be), with the outline of the
+// part `zone` (`settings::Zone`) changes, and under it "Affects <name>" (on the window, so in `Theme`). The names are
+// `Zone::name`'s (a test pins every one a row can name).
+component ZonePreview inherits Rectangle {
+    in property <int> zone;
+    // Below 100 opacity: stripes of the palette's accent, highlight and tag behind the cards (`SettingsWindow`'s
+    // `preview-backdrop`).
+    in property <bool> backdrop;
+    in property <color> backdrop-accent;
+    in property <color> backdrop-highlight;
+    in property <color> backdrop-tag;
+
+    property <[string]> names: [
+        "",
+        "the whole panel",
+        "the card",
+        "text",
+        "the list",
+        "the selected row",
+        "search matches",
+        "the draft pill",
+        "the screenshot chip",
+        "the footer",
+    ];
+    property <length> pad: 4px;
+
+    // The sample behind the cards below 100, under everything else: the panel's span (as the whole-panel outline).
+    if root.backdrop: sample := Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: card.y + card.height + root.pad;
+        border-radius: 12px;
+        clip: true;
+        HorizontalLayout {
+            Rectangle { background: root.backdrop-accent; }
+            Rectangle { background: root.backdrop-highlight; }
+            Rectangle { background: root.backdrop-tag; }
+            Rectangle { background: root.backdrop-accent; }
+            Rectangle { background: root.backdrop-highlight; }
+            Rectangle { background: root.backdrop-tag; }
+        }
+    }
+
+    // The results above the card.
+    results := Rectangle {
+        x: root.pad;
+        y: root.pad;
+        width: root.width - 2 * root.pad;
+        height: 3 * 20px + 8px;
+        border-radius: 10px;
+        background: PreviewTheme.card;
+        border-width: 1px;
+        border-color: PreviewTheme.card-border;
+        MiniRow {
+            x: 4px;
+            y: 4px;
+            width: parent.width - 8px;
+            time: "Mon";
+            rest: "at Rosa's";
+            tag: "#food";
+            hue: 1;
+        }
+
+        row2 := MiniRow {
+            x: 4px;
+            y: 24px;
+            width: parent.width - 8px;
+            selected: true;
+            draft: true;
+            time: "Tue";
+            rest: "with Sam, noon";
+        }
+
+        MiniRow {
+            x: 4px;
+            y: 44px;
+            width: parent.width - 8px;
+            time: "Fri";
+            rest: "notes";
+            tag: "#music";
+            hue: 4;
+        }
+    }
+
+    card := Rectangle {
+        x: root.pad;
+        y: results.y + results.height + 6px;
+        width: root.width - 2 * root.pad;
+        height: bar.height + note.height + footer.height;
+        border-radius: 10px;
+        background: PreviewTheme.card;
+        border-width: 1px;
+        border-color: PreviewTheme.card-border;
+
+        bar := Rectangle {
+            y: 0;
+            height: 26px;
+            Mini {
+                x: 10px;
+                text: "lunch";
+                font-size: 11px;
+            }
+        }
+
+        Rectangle {
+            y: bar.height;
+            height: 1px;
+            background: PreviewTheme.hairline;
+        }
+
+        note := Rectangle {
+            y: bar.height;
+            height: 44px;
+            note-text := Mini {
+                x: 10px;
+                y: 8px;
+                height: 14px;
+                text: "Lunch with Sam on Tuesday";
+                font-size: 10px;
+            }
+
+            Mini {
+                x: 10px;
+                y: 24px;
+                height: 14px;
+                text: "Add a thought…";
+                font-size: 10px;
+                color: PreviewTheme.placeholder;
+            }
+        }
+
+        footer := Rectangle {
+            y: bar.height + note.height;
+            height: 28px;
+            Rectangle {
+                y: 0;
+                height: 1px;
+                background: PreviewTheme.hairline;
+            }
+
+            chip := Rectangle {
+                x: 8px;
+                y: (parent.height - self.height) / 2;
+                width: 34px;
+                height: 18px;
+                border-radius: 4px;
+                background: PreviewTheme.hover;
+                border-width: 1px;
+                border-color: PreviewTheme.hairline;
+                Mini {
+                    text: "shot";
+                    font-size: 8px;
+                    color: PreviewTheme.dim;
+                }
+            }
+
+            save := Rectangle {
+                x: parent.width - self.width - 8px;
+                y: (parent.height - self.height) / 2;
+                width: 38px;
+                height: 18px;
+                border-radius: Theme.button-radius;
+                background: PreviewTheme.selection;
+                Mini {
+                    text: "Save";
+                }
+            }
+        }
+    }
+
+    // One outline per zone, drawn over the panel (the order of `settings::Zone`).
+    if root.zone == 1: Outline {
+        name: root.names[1];
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: card.y + card.height + root.pad;
+        border-radius: 12px;
+    }
+    if root.zone == 2: Outline {
+        name: root.names[2];
+        x: card.x;
+        y: card.y;
+        width: card.width;
+        height: card.height;
+        border-radius: card.border-radius;
+    }
+    if root.zone == 3: Outline {
+        name: root.names[3];
+        x: card.x + note-text.x - 3px;
+        y: card.y + note.y + note-text.y - 1px;
+        width: note-text.preferred-width + 6px;
+        height: note-text.height + 2px;
+        border-radius: 3px;
+    }
+    if root.zone == 4: Outline {
+        name: root.names[4];
+        x: results.x;
+        y: results.y;
+        width: results.width;
+        height: results.height;
+        border-radius: results.border-radius;
+    }
+    if root.zone == 5: Outline {
+        name: root.names[5];
+        x: results.x + row2.x;
+        y: results.y + row2.y;
+        width: row2.width;
+        height: row2.height;
+        border-radius: row2.border-radius;
+    }
+    if root.zone == 6: Outline {
+        name: root.names[6];
+        x: results.x + row2.x + row2.match-x;
+        y: results.y + row2.y + (row2.height - 12px) / 2;
+        width: row2.match-w;
+        height: 12px;
+        border-radius: 3px;
+    }
+    if root.zone == 7: Outline {
+        name: root.names[7];
+        x: results.x + row2.x + row2.tag-x;
+        y: results.y + row2.y + row2.tag-y;
+        width: row2.tag-w;
+        height: row2.tag-h;
+        border-radius: row2.tag-h / 2;
+    }
+    if root.zone == 8: Outline {
+        name: root.names[8];
+        x: card.x + chip.x;
+        y: card.y + footer.y + chip.y;
+        width: chip.width;
+        height: chip.height;
+        border-radius: chip.border-radius;
+    }
+    if root.zone == 9: Outline {
+        name: root.names[9];
+        x: card.x;
+        y: card.y + footer.y;
+        width: card.width;
+        height: footer.height;
+        border-bottom-left-radius: card.border-radius;
+        border-bottom-right-radius: card.border-radius;
+    }
+
+    Text {
+        x: root.pad;
+        y: card.y + card.height + 14px;
+        width: root.width - 2 * root.pad;
+        text: root.zone > 0 && root.zone < root.names.length ? "Affects " + root.names[root.zone] : "";
+        font-family: Theme.font;
+        font-size: 12px;
+        letter-spacing: self.font-size * Theme.tracking;
+        color: Theme.dim;
+        horizontal-alignment: center;
+        // The outline says it.
+        accessible-role: none;
+    }
+}
+
+// The Settings window: titled, a fixed 860 × 600. Esc (when nothing inside takes it) and ⌘W close it, never quit;
+// ⌘Q quits. Rust hides it on `close-requested` (and on the title bar's close button).
+// Left to right: the index (the subdued wordmark and the version at its foot), the Ledger (every setting on one
+// scrolling page, laid out by Rust: `settings::ledger`, ending with the About section) and the preview of the part the
+// hovered (or open) row changes. A question Rust asks (`ConfirmSheet`) covers all three.
+export component SettingsWindow inherits Window {
+    title: "Nōtrino Settings";
+    // 860 × 600, not resizable: min = max (Slint refuses `width` beside `min-width`).
+    min-width: 860px;
+    max-width: 860px;
+    min-height: 600px;
+    max-height: 600px;
+    background: Theme.head-bg;
+    default-font-family: Theme.font;
+
+    // Esc or ⌘W: hide the window.
+    callback close-requested();
+    // ⌘Q.
+    callback quit();
+    // Esc pressed: true when something inside consumed it (the window stays).
+    callback esc() -> bool;
+
+    // The rows (`settings::rows::rows`, each `h` set by the Ledger), the palette cards, and a footer line (a failed
+    // save, a settings file kept aside), hidden when empty.
+    in property <[SettingRow]> rows;
+    in property <[PaletteCard]> palettes;
+    in property <string> notice;
+    // The window is the active one, from Rust (winit's focus changes): Slint takes the focus from a field when the
+    // window deactivates, and a color field doesn't commit then.
+    in property <bool> window-active: true;
+    // Every editor's edits, forwarded. A color map's drag sends each step through `setting-dragged`, `done` on the
+    // release (only that one is saved).
+    callback setting-changed(id: string, value: string);
+    callback setting-dragged(id: string, value: string, done: bool);
+    callback revert(id: string);
+    callback revert-palette();
+    callback toggle-expand(id: string);
+    callback setting-action(id: string, verb: string);
+
+    // The sheet over the window (`settings::ctl::Sheet`, worded by `sheet_copy`): its title (empty: no sheet), detail and
+    // two buttons. Its answer goes to Rust; so does Esc's no, through `esc`.
+    in property <string> sheet-title;
+    in property <string> sheet-detail;
+    in property <string> sheet-confirm;
+    in property <string> sheet-cancel;
+    callback sheet-answered(confirmed: bool);
+
+    // The Ledger's layout, from Rust: the sections, each row's top (`row-y`, parallel to `rows`), the content height
+    // and the header height (`ledger::HEADER_H`).
+    in property <[LedgerSection]> sections;
+    in property <[length]> row-y;
+    in property <length> content-h;
+    in property <length> header-h: 52px;
+    // About's section, the last (display-only: no setting), from Rust: its top. Its card (`AboutCard`) runs from under
+    // its header to the end of the content, as tall as the card's content lays out (`about-card-h`, which Rust lays the
+    // Ledger out with). Its facts come from `settings::about::about_facts`. `about-flash` ("Copied") shows beside Copy
+    // Info while it isn't empty.
+    in property <length> about-y;
+    in property <AboutFacts> about;
+    in property <string> about-flash;
+    out property <length> about-card-h: about-card.content-h;
+    // A place's button (its index in `about.places`), Copy Info, and the project's page.
+    callback about-show(int);
+    callback about-copy();
+    callback about-open-link();
+    // The window wears dark tokens (`SettingsCtl::color_window`): the brand images take their light-ink variant.
+    in property <bool> brand-dark: true;
+    // The app's version (`CARGO_PKG_VERSION`), from Rust: "Version {version}" at the index's foot and in the About card.
+    in property <string> version;
+    // The list's scroll, two-way with the Flickable's `content-y` (a user scroll or its coast keeps it bound); Rust's
+    // jumps write it. `ledger-scroll` is how far down the list is.
+    in-out property <length> ledger-viewport-y;
+    out property <length> ledger-scroll: -root.ledger-viewport-y;
+    out property <length> ledger-view-h: ledger.visible-height;
+    // The index item last clicked (or -1): marked until the user scrolls, since a jump near the end stops short of its
+    // section. Otherwise the section holding the viewport top is.
+    in property <int> index-pick: -1;
+    // The preview shows the hovered row's zone, else `pin-zone` (the open color editor's).
+    in property <int> pin-zone;
+    // Below 100 opacity (the value being edited), a striped sample in the palette's accent, highlight and tag sits
+    // behind the preview's cards so the see-through shows; at 100, nothing (from Rust: `SettingsCtl::color_window`).
+    in property <bool> preview-backdrop;
+    in property <color> backdrop-accent;
+    in property <color> backdrop-highlight;
+    in property <color> backdrop-tag;
+    out property <int> preview-zone: root.hovered >= 0 && root.hovered < root.rows.length
+        ? root.rows[root.hovered].zone : root.pin-zone;
+    callback index-clicked(int);
+    // The user scrolled the list (wheel, trackpad or scroll bar): Rust stops a running jump.
+    callback user-scrolled();
+
+    property <int> hovered: -1;
+    // The inset groups' margin in the Ledger, and a row's inset within its group.
+    property <length> gutter: 12px;
+    property <length> inset: 10px;
+    // The sidebar's subdued wordmark (`ui/brand`, a copy of `docs/brand`'s on no background) for the window's polarity,
+    // and its height over its width (the viewBox's 720 × 260).
+    property <image> wordmark-subdued: root.brand-dark
+        ? @image-url("brand/wordmark-subdued-dark.svg") : @image-url("brand/wordmark-subdued-light.svg");
+    property <float> wordmark-aspect: 260 / 720;
+
+    function holds-top(i: int) -> bool {
+        return root.ledger-scroll >= root.sections[i].y - 0.5px
+            && (i + 1 >= root.sections.length || root.ledger-scroll < root.sections[i + 1].y - 0.5px);
+    }
+
+    // Gives the window's key handling the keyboard (on every show).
+    public function focus-root() {
+        keys.focus();
+    }
+
+    keys := FocusScope {
+        key-pressed(e) => {
+            if e.text == Key.Escape {
+                if !root.esc() {
+                    root.close-requested();
+                }
+                return accept;
+            }
+            // Slint reports ⌘ as `control` on macOS (and Ctrl as `control` on Windows).
+            if e.modifiers.control && e.text == "w" {
+                root.close-requested();
+                return accept;
+            }
+            if e.modifiers.control && e.text == "q" {
+                root.quit();
+                return accept;
+            }
+            reject
+        }
+
+        // Inside `keys`, so Esc and ⌘W from a focused field still reach it.
+        VerticalLayout {
+            HorizontalLayout {
+                // The index: one item per section, and at its foot the subdued wordmark over the version.
+                Rectangle {
+                    width: 150px;
+                    // A window too short for the foot clips it below the index.
+                    clip: true;
+                    index := VerticalLayout {
+                        alignment: start;
+                        padding: 8px;
+                        padding-top: 14px;
+                        spacing: 2px;
+                        for s[i] in root.sections: Rectangle {
+                            property <bool> current: root.index-pick >= 0 ? root.index-pick == i : root.holds-top(i);
+                            height: 30px;
+                            border-radius: 6px;
+                            background: self.current ? Theme.row-selected : ta.has-hover ? Theme.row-hover : transparent;
+                            accessible-role: button;
+                            accessible-label: "Jump to " + s.title;
+                            accessible-checkable: true;
+                            accessible-checked: self.current;
+                            accessible-action-default => {
+                                root.index-clicked(i);
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 8px;
+                                padding-right: 6px;
+                                spacing: 8px;
+                                cross-axis-alignment: center;
+                                Image {
+                                    source: s.icon;
+                                    colorize: Theme.fg;
+                                    width: 16px;
+                                    height: 16px;
+                                    accessible-role: none;
+                                }
+
+                                Tx {
+                                    text: s.title;
+                                    overflow: elide;
+                                    accessible-role: none;
+                                }
+                            }
+
+                            ta := TouchArea {
+                                clicked => {
+                                    root.index-clicked(i);
+                                }
+                            }
+                        }
+                    }
+
+                    // The foot, faded: 16 px above the bottom, or just under the index when there is no room for it.
+                    VerticalLayout {
+                        x: 0;
+                        y: max(parent.height - 16px - self.height, index.preferred-height + 16px);
+                        width: parent.width - 1px;
+                        height: self.preferred-height;
+                        spacing: 4px;
+                        HorizontalLayout {
+                            alignment: center;
+                            Image {
+                                source: root.wordmark-subdued;
+                                width: 84px;
+                                height: self.width * root.wordmark-aspect;
+                                opacity: 0.6;
+                                accessible-role: image;
+                                accessible-label: "Nōtrino";
+                            }
+                        }
+
+                        Tx {
+                            text: "Version " + root.version;
+                            font-size: 11px;
+                            color: Theme.dim;
+                            horizontal-alignment: center;
+                            accessible-role: text;
+                        }
+                    }
+
+                    Rectangle {
+                        x: parent.width - 1px;
+                        width: 1px;
+                        background: Theme.hairline;
+                    }
+                }
+
+                ledger := ScrollView {
+                    horizontal-stretch: 1;
+                    content-width: self.visible-width;
+                    content-height: root.content-h;
+                    content-y <=> root.ledger-viewport-y;
+                    scrolled => {
+                        root.user-scrolled();
+                    }
+
+                    // Each section's rows sit in an inset group.
+                    for s in root.sections: Rectangle {
+                        x: root.gutter;
+                        y: s.y + root.header-h;
+                        width: ledger.visible-width - 2 * root.gutter;
+                        height: s.h - root.header-h;
+                        border-radius: 8px;
+                        background: Theme.tip-bg;
+                        border-width: 1px;
+                        border-color: Theme.tip-border;
+                    }
+
+                    // About's card (its section's inset group above draws its ground), from under its header to the end.
+                    // Its wordmark and version are decorative here: the sidebar's foot says them, so VoiceOver reads them
+                    // once.
+                    about-card := AboutCard {
+                        x: root.gutter;
+                        y: root.about-y + root.header-h;
+                        width: ledger.visible-width - 2 * root.gutter;
+                        height: root.content-h - self.y;
+                        facts: root.about;
+                        version: root.version;
+                        flash: root.about-flash;
+                        brand-dark: root.brand-dark;
+                        show(i) => {
+                            root.about-show(i);
+                        }
+                        copy => {
+                            root.about-copy();
+                        }
+                        open-link => {
+                            root.about-open-link();
+                        }
+                    }
+
+                    // Under the rows: a click on any empty spot of the list takes the keyboard from a text field.
+                    TouchArea {
+                        width: ledger.visible-width;
+                        height: root.content-h;
+                        clicked => {
+                            root.focus-root();
+                        }
+                    }
+
+                    // The rows, each at its `row-y` in a slot of its `h`; the editor keeps its own laid-out height.
+                    for r[j] in root.rows: TouchArea {
+                        x: root.gutter + root.inset;
+                        y: root.row-y[j];
+                        width: ledger.visible-width - 2 * (root.gutter + root.inset);
+                        height: r.h;
+                        // A click on the row but not on a control (theirs win) takes the keyboard from a text field.
+                        clicked => {
+                            root.focus-root();
+                        }
+                        changed has-hover => {
+                            if self.has-hover {
+                                root.hovered = j;
+                            } else if root.hovered == j {
+                                root.hovered = -1;
+                            }
+                        }
+
+                        // A hairline between two rows of a group.
+                        if j > 0 && root.rows[j - 1].group == r.group: Rectangle {
+                            x: 1px - root.inset;
+                            y: 0;
+                            width: parent.width + 2 * (root.inset - 1px);
+                            height: 1px;
+                            background: Theme.hairline;
+                        }
+
+                        editor := SettingEditor {
+                            y: 0;
+                            width: parent.width;
+                            height: self.preferred-height;
+                            setting: r;
+                            palettes: root.palettes;
+                            window-active: root.window-active;
+                            setting-changed(id, value) => {
+                                root.setting-changed(id, value);
+                            }
+                            // A press in a color map takes the keyboard, as a click elsewhere does (the editor has
+                            // committed a field being typed in first).
+                            setting-dragged(id, value, done) => {
+                                root.focus-root();
+                                root.setting-dragged(id, value, done);
+                            }
+                            revert(id) => {
+                                root.revert(id);
+                            }
+                            revert-palette => {
+                                root.revert-palette();
+                            }
+                            toggle-expand(id) => {
+                                root.toggle-expand(id);
+                            }
+                            setting-action(id, verb) => {
+                                root.setting-action(id, verb);
+                            }
+                        }
+                    }
+
+                    // The headers, over the rows: each sticks to the top inside its own section, so the next one pushes
+                    // it up and away.
+                    for s in root.sections: Rectangle {
+                        y: s.y + clamp(root.ledger-scroll - s.y, 0px, s.h - root.header-h);
+                        width: ledger.visible-width;
+                        height: root.header-h;
+                        background: Theme.head-bg;
+                        // A pinned header covers its rows from the pointer too: clicks and hover stop here (a Rectangle
+                        // alone lets them through), while its scroll-event's default reject passes the wheel on.
+                        TouchArea {
+                            clicked => {
+                                root.focus-root();
+                            }
+                        }
+
+                        VerticalLayout {
+                            padding-left: root.gutter + 4px;
+                            padding-right: root.gutter;
+                            alignment: center;
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 8px;
+                                cross-axis-alignment: center;
+                                Image {
+                                    source: s.icon;
+                                    colorize: Theme.fg;
+                                    width: 16px;
+                                    height: 16px;
+                                    accessible-role: none;
+                                }
+
+                                Tx {
+                                    text: s.title;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                    accessible-role: text;
+                                    accessible-label: s.title + " section";
+                                }
+                            }
+
+                            Tx {
+                                text: s.description;
+                                font-size: 12px;
+                                color: Theme.dim;
+                                overflow: elide;
+                                accessible-role: text;
+                            }
+                        }
+                    }
+                }
+
+                // The preview: pinned, it does not scroll.
+                Rectangle {
+                    width: 240px;
+                    Rectangle {
+                        x: 0;
+                        width: 1px;
+                        background: Theme.hairline;
+                    }
+
+                    ZonePreview {
+                        x: 16px;
+                        y: 24px;
+                        width: parent.width - 32px;
+                        height: parent.height - 48px;
+                        zone: root.preview-zone;
+                        backdrop: root.preview-backdrop;
+                        backdrop-accent: root.backdrop-accent;
+                        backdrop-highlight: root.backdrop-highlight;
+                        backdrop-tag: root.backdrop-tag;
+                    }
+                }
+            }
+
+            if root.notice != "": Rectangle {
+                height: 28px;
+                Rectangle {
+                    y: 0;
+                    height: 1px;
+                    background: Theme.hairline;
+                }
+
+                Text {
+                    x: 24px;
+                    width: parent.width - 48px;
+                    height: parent.height;
+                    text: root.notice;
+                    color: Theme.dim;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+        }
+    }
+
+    // Drawn last, over everything.
+    if root.sheet-title != "": ConfirmSheet {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        title: root.sheet-title;
+        detail: root.sheet-detail;
+        confirm-text: root.sheet-confirm;
+        cancel-text: root.sheet-cancel;
+        answered(confirmed) => {
+            root.sheet-answered(confirmed);
+        }
+    }
+}

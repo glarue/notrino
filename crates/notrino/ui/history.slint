@@ -1,0 +1,275 @@
+import { Theme } from "theme.slint";
+import { TagRef, TagPill } from "tags.slint";
+
+// Mirrors `panel::history::Row`. kind: 0 day header, 1 note, 2 draft. `y` / `h` are absolute list coordinates. A `rich`
+// row draws its line `styled` (its links and tags colored text: `history_ctl::to_hrow`); `fit-tags` are the tags it
+// doesn't show inline.
+export struct HRow {
+    kind: int, y: length, h: length, time: string, text: string, tags: [TagRef],
+    styled: styled-text, rich: bool, fit-tags: [TagRef],
+    shot: bool, draft-mark: bool, label: string, count: int, selected: bool,
+}
+
+// One indicator line piece; x from the card's left edge, y relative to the hinge center-line.
+export struct InkRect { x: length, y: length, w: length, h: length, a: float }
+
+component Tx inherits Text {
+    letter-spacing: self.font-size * Theme.tracking;
+    font-family: Theme.font;
+}
+
+// What a note row shows after its text, `gap` apart: its draft pill, its tag pills (`tags`) and 📷.
+component RowEnd inherits Rectangle {
+    in property <bool> draft-mark;
+    in property <[TagRef]> tags;
+    in property <bool> shot;
+    in property <length> gap;
+    HorizontalLayout {
+        spacing: root.gap;
+        if root.draft-mark: Rectangle {
+            width: pill.preferred-width + 12px; height: 16px; y: (parent.height - self.height) / 2;
+            background: Theme.pill-bg; border-radius: 8px;
+            pill := Tx { text: "draft"; font-size: 10px; color: Theme.pill-fg; horizontal-alignment: center; vertical-alignment: center; }
+        }
+        if root.tags.length > 0: HorizontalLayout {
+            spacing: 4px;
+            for t in root.tags: TagPill { tag: t; y: (parent.height - self.height) / 2; }
+        }
+        if root.shot: Tx { text: "📷"; font-size: 11px; color: Theme.tags-fg; vertical-alignment: center; }
+    }
+}
+
+component NoteRow inherits Rectangle {
+    in property <HRow> r;
+    in property <bool> hover;
+    in property <bool> reduce-motion;
+    property <length> pad: 8px;
+    property <length> gap: 8px;
+    property <length> time-w: 38px;
+    // A rich row that shows some of its tags inline drops their pills (`fit-tags`) only when its whole line fits beside
+    // every pill (`room`, measured against all of them apart from the row, so which pills show never feeds back into
+    // it); a row Slint cuts keeps every pill, so a tag past the cut keeps its own.
+    property <bool> drops: r.rich && r.fit-tags.length < r.tags.length;
+    property <length> room: root.width - 2 * root.pad - root.time-w - root.gap
+        - (every-end.preferred-width > 0 ? every-end.preferred-width + root.gap : 0px);
+    property <[TagRef]> pills: root.drops && line.preferred-width <= root.room ? r.fit-tags : r.tags;
+    border-radius: 6px;
+    accessible-role: list-item;
+    accessible-label: r.text;
+    background: r.selected ? Theme.row-selected : (hover ? Theme.row-hover : transparent);
+    animate background { duration: reduce-motion ? 0ms : 120ms; easing: ease-out; }
+    HorizontalLayout {
+        padding-left: root.pad; padding-right: root.pad; spacing: root.gap;
+        Tx { text: r.time; width: root.time-w; font-size: 13px; color: Theme.time-fg; vertical-alignment: center; opacity: r.kind == 2 ? 0.55 : 1.0; font-italic: r.kind == 2; }
+        line := HorizontalLayout {
+            horizontal-stretch: 1;
+            spacing: 4px;
+            if !r.rich: Tx {
+                horizontal-stretch: 1; overflow: elide; vertical-alignment: center;
+                text: (r.kind == 2 ? "unsaved draft: " : "") + r.text;
+                font-size: 13px; color: Theme.fg; font-italic: r.kind == 2; opacity: r.kind == 2 ? 0.55 : 1.0;
+            }
+            // A styled draft: "unsaved draft:" italic, its line upright, both dim.
+            if r.rich && r.kind == 2: Tx {
+                text: "unsaved draft:"; vertical-alignment: center;
+                font-size: 13px; color: Theme.fg; font-italic: true; opacity: 0.55;
+            }
+            // One line at its own height, centered in the row; Slint cuts it with "…" (`max-lines: 1`, the vendored
+            // patch).
+            if r.rich: VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                StyledText {
+                    text: r.styled;
+                    max-lines: 1;
+                    default-font-size: 13px;
+                    default-font-family: Theme.font;
+                    default-color: Theme.fg;
+                    opacity: r.kind == 2 ? 0.55 : 1.0;
+                    accessible-role: text;
+                    accessible-label: r.text;
+                }
+            }
+        }
+        if r.draft-mark || root.pills.length > 0 || r.shot: end := RowEnd {
+            draft-mark: r.draft-mark; tags: root.pills; shot: r.shot; gap: root.gap;
+        }
+    }
+    // Every pill, measured and never shown (hidden, VoiceOver skips it); empty unless the row may drop some.
+    every-end := RowEnd {
+        visible: false; width: 0px; height: 0px; gap: root.gap;
+        draft-mark: root.drops && r.draft-mark; tags: root.drops ? r.tags : []; shot: root.drops && r.shot;
+    }
+}
+
+export component HistoryList inherits Rectangle {
+    in property <[HRow]> rows;
+    in property <length> list-top;
+    in property <length> top-stretch;
+    // Full list viewport height; the region (`height` = drawer-h) reveals its lower part.
+    in property <length> view-h;
+    // The pinned day label fades in over the last this many px of an open (0 = always shown).
+    in property <length> label-print: 0px;
+    // How much of the full viewport the drawer still hides. Under one device pixel is seated: at a fractional scale the
+    // snap to device pixels rounds a whole list height down by that much.
+    property <length> gap: root.view-h - root.height < 1phx ? 0px : root.view-h - root.height;
+    // The pinned day label's opacity: it prints on over the last `label-print` px of an open.
+    property <float> label-alpha: root.label-print > 0px ? clamp(1 - root.gap / root.label-print, 0, 1) : 1;
+    in property <string> sticky-label;
+    in property <int> sticky-count;
+    in property <string> start-label;
+    in property <bool> at-end;
+    in property <bool> empty-history;
+    in property <bool> reduce-motion;
+    in property <string> scrub-label;
+    in property <float> scrub-alpha;
+    in property <length> scrub-y;
+    callback row-clicked(int);
+    callback row-hovered(int);
+    // Non-macOS wheel fallback; `dy` > 0 scrolls toward older rows' opposite as the platform reports it.
+    callback wheel(length, bool);
+
+    property <int> hovered: -1;
+    // `height` is set by the parent (drawer-h); nothing is drawn or hit-tested when closed.
+    visible: self.height > 0.5px;
+    clip: true;
+    border-radius: Theme.card-radius;
+
+    // Behind everything: catches wheel over gaps and the header.
+    TouchArea {
+        scroll-event(e) => { root.wheel(e.delta-y, e.modifiers.alt); accept }
+    }
+
+    // C' edge: the cap sits behind the rows and is revealed as they are pulled down (only at the true end).
+    Rectangle {
+        visible: root.at-end;
+        y: 0px; height: root.top-stretch; width: parent.width;
+        opacity: min(1.0, root.top-stretch / 30px);
+        // WebKit `.cap { top: 4px }`.
+        Tx {
+            y: 4px; text: "· Start of your notes — " + root.start-label + " ·";
+            font-size: 11px; color: Theme.cap-fg; horizontal-alignment: center;
+            width: parent.width;
+        }
+    }
+    Rectangle {
+        y: 0px; height: 36px; width: parent.width;
+        opacity: 0.35 * min(1.0, root.top-stretch / 38px);
+        background: @linear-gradient(180deg, Theme.glow 0%, transparent 100%);
+    }
+
+    // Rows, in a clipped viewport that starts below the pinned day header (24px, drawn after the rows), so a row never
+    // shows through it. The rows keep their on-screen positions: the inner `y` makes up for the viewport's offset.
+    rows-view := Rectangle {
+        clip: true;
+        y: root.sticky-label != "" ? root.top-stretch + root.height - root.view-h + 24px : 0px;
+        height: parent.height - self.y;
+        Rectangle {
+            x: Theme.card-padding; width: parent.width - 2 * Theme.card-padding;
+            y: -root.list-top + root.top-stretch - parent.y;
+            for r[i] in root.rows: Rectangle {
+                y: r.y; height: r.h; width: parent.width;
+                if r.kind == 0: Rectangle {
+                    background: Theme.head-bg;
+                    HorizontalLayout {
+                        padding-left: 8px; spacing: 6px; alignment: start;
+                        Tx { text: r.label; font-size: 11px; color: Theme.head-fg; vertical-alignment: center; }
+                        Tx { text: r.count; font-size: 11px; color: Theme.head-fg; vertical-alignment: center; opacity: 0.8; }
+                    }
+                }
+                if r.kind != 0: nr := NoteRow {
+                    r: r; reduce-motion: root.reduce-motion;
+                    hover: root.hovered == i;
+                    ta := TouchArea {
+                        clicked => { root.row-clicked(i); }
+                        scroll-event(e) => { root.wheel(e.delta-y, e.modifiers.alt); accept }
+                        changed has-hover => {
+                            if (self.has-hover) { root.hovered = i; root.row-hovered(i); }
+                            else if (root.hovered == i) { root.hovered = -1; root.row-hovered(-1); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fills the full viewport, bottom-anchored like the rows: the drawer uncovers it rather than carrying it.
+    if root.empty-history: Tx {
+        text: "No notes yet"; font-size: 13px; color: Theme.placeholder;
+        horizontal-alignment: center; vertical-alignment: center; width: parent.width;
+        y: root.height - root.view-h; height: root.view-h;
+    }
+
+    // Sticky day header: pinned to the full viewport's top, so a partly open drawer clips it rather than carrying it.
+    // As the drawer seats, the band fades in over its last 24 px and the label prints on over the last `label-print` px,
+    // so the moving edge never slices through the text.
+    if root.sticky-label != "": Rectangle {
+        x: Theme.card-padding; y: root.top-stretch + root.height - root.view-h; width: parent.width - 2 * Theme.card-padding; height: 24px;
+        accessible-role: text; accessible-label: root.sticky-label;
+        background: Theme.head-bg;
+        opacity: root.label-print > 0px ? clamp(1 - root.gap / self.height, 0, 1) : 1;
+        HorizontalLayout {
+            padding-left: 8px; spacing: 6px; alignment: start;
+            sticky-text := Tx { text: root.sticky-label; font-size: 11px; color: Theme.head-fg; vertical-alignment: center; opacity: root.label-alpha; }
+            Tx { text: root.sticky-count; font-size: 11px; color: Theme.head-fg; vertical-alignment: center; opacity: 0.8 * root.label-alpha; }
+        }
+    }
+
+    // Scrub callout.
+    if root.scrub-alpha > 0.01: Rectangle {
+        height: 22px; width: sc.preferred-width + 16px;
+        x: parent.width - self.width - 8px; y: root.scrub-y;
+        opacity: root.scrub-alpha;
+        background: Theme.tip-bg; border-radius: 5px; border-width: 1px; border-color: Theme.tip-border;
+        sc := Tx { x: 8px; text: root.scrub-label; font-size: 12px; color: Theme.fg; vertical-alignment: center; }
+    }
+}
+
+// The pull indicator, drawn on a zero-height hinge; `ink` y is relative to the hinge center-line.
+export component Indicator inherits Rectangle {
+    in property <[InkRect]> ink;
+    in property <bool> chev-visible;
+    in property <int> chev-dir;
+    in property <float> chev-len;
+    in property <float> chev-angle;
+    in property <length> chev-lift;
+    in property <length> chev-stroke;
+    in property <float> chev-alpha;
+    // Chevron width (indicator config `chevron_px`).
+    in property <length> chev-w: 14px;
+    // Flat stroke ends (`chevron_cap = "butt"`); otherwise square.
+    in property <bool> chev-butt;
+    // The vertex point (`vertex`): on, its center's y relative to the hinge center-line, and its diameter.
+    in property <bool> chev-dot;
+    in property <length> chev-dot-y;
+    in property <length> chev-dot-d;
+    height: 0px;
+
+    for r in root.ink: Rectangle {
+        visible: r.a > 0.002 && r.w > 0px;
+        x: r.x; y: r.y; width: r.w; height: r.h;
+        background: Theme.ink; opacity: r.a;
+    }
+    Path {
+        visible: root.chev-visible && root.chev-alpha > 0.002;
+        property <float> half: root.chev-w / 1px / 2;
+        property <angle> ang: root.chev-angle * 1deg;
+        property <float> dx: half * root.chev-len * cos(ang);
+        property <float> dy: half * root.chev-len * sin(ang);
+        property <float> ye: 7 + root.chev-dir * dy / 2;
+        property <float> ya: 7 - root.chev-dir * dy / 2;
+        width: root.chev-w; height: 14px;
+        x: (parent.width - self.width) / 2; y: -7px - root.chev-lift;
+        viewbox-width: root.chev-w / 1px; viewbox-height: 14;
+        commands: "M " + (half - dx) + " " + ye + " L " + half + " " + ya + " L " + (half + dx) + " " + ye;
+        stroke: Theme.ink; stroke-width: root.chev-stroke; stroke-line-join: miter; fill: transparent;
+        stroke-line-cap: root.chev-butt ? LineCap.butt : LineCap.square;
+        opacity: root.chev-alpha;
+    }
+    // Over the chevron's apex, at full strength.
+    if root.chev-dot && root.chev-visible: dot := Rectangle {
+        x: (parent.width - root.chev-dot-d) / 2; y: root.chev-dot-y - root.chev-dot-d / 2;
+        width: root.chev-dot-d; height: root.chev-dot-d; border-radius: root.chev-dot-d / 2;
+        background: Theme.spark;
+    }
+}
