@@ -86,6 +86,15 @@ pub fn claim(path: &Path, wait: Duration, alive: impl Fn(u32) -> bool) -> Claim 
     }
 }
 
+/// Whether the lock file at `path` is held: by another Nōtrino when asked before this one's [`claim`] (a lock this
+/// process holds counts too). The lock is tried once and, when it was free, let go at once. A missing file is never
+/// made (nobody holds it), a PID is never written, and a file that can't be opened or locked at all counts as free, as
+/// [`claim`] would go on then too.
+pub fn held_elsewhere(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else { return false };
+    matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+}
+
 /// Opens the lock file at `path`, or makes it and its folder; never empties it (the holder's PID is in it).
 fn open(path: &Path) -> io::Result<File> {
     if let Some(dir) = path.parent() {
@@ -384,6 +393,24 @@ mod tests {
         let c = claim(&path, Duration::from_millis(200), |_| true);
         assert!(matches!(c, Claim::Running(Some(p)) if p == std::process::id()), "{c:?}");
         assert!(start.elapsed() >= Duration::from_millis(200), "{:?}", start.elapsed());
+    }
+
+    /// The probe sees a held lock, and never makes, writes or keeps the file.
+    #[test]
+    fn held_elsewhere_sees_a_held_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let path = lock_in(&d);
+        assert!(!held_elsewhere(&path), "no lock file");
+        assert!(!path.parent().unwrap().exists(), "the probe made nothing");
+        let held = claim(&path, Duration::ZERO, |_| true);
+        assert!(matches!(held, Claim::Owner(_)), "{held:?}");
+        assert!(held_elsewhere(&path));
+        drop(held);
+        std::fs::write(&path, "4321").unwrap();
+        assert!(!held_elsewhere(&path));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "4321", "the probe wrote no PID");
+        let c = claim(&path, Duration::ZERO, |_| true);
+        assert!(matches!(c, Claim::Owner(_)), "the probe kept no lock: {c:?}");
     }
 
     /// The lock's folder can't be made (a file is in the way): the launch goes on without the lock.

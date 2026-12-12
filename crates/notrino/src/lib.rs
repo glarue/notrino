@@ -47,6 +47,7 @@ pub mod thumbs;
 pub mod toast;
 pub mod trash_wait;
 pub mod trace;
+pub mod update;
 pub mod viewer;
 pub mod watch;
 pub mod window;
