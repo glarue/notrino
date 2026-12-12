@@ -43,7 +43,12 @@ pub enum Outcome {
 
 /// `update.json` beside `settings.toml`, in the config home. Tests pass their own path.
 pub fn path() -> PathBuf {
-    notrino_core::config::Settings::default_path().with_file_name(FILE)
+    path_in(&notrino_core::config::Settings::default_path())
+}
+
+/// `update.json` beside the settings file `settings_file`.
+fn path_in(settings_file: &Path) -> PathBuf {
+    settings_file.with_file_name(FILE)
 }
 
 /// The record at `path`; empty when the file is missing, unreadable or malformed (logged, unless it's missing).
@@ -255,8 +260,8 @@ mod tests {
 
     #[test]
     fn the_record_sits_beside_settings_toml() {
-        let settings = notrino_core::config::Settings::default_path();
-        assert_eq!(path().parent(), settings.parent());
-        assert_eq!(path().file_name().unwrap(), FILE);
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path().join("Notrino");
+        assert_eq!(path_in(&home.join("settings.toml")), home.join(FILE));
     }
 }

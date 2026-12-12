@@ -47,16 +47,18 @@ pub trait Backend: Send + Sync + 'static {
     fn hand_off(&self, args: &[String]) -> Result<(), String>;
 }
 
-/// Whether an automatic check is due: never in the first [`FIRST_CHECK_DELAY`] after launch, then when nothing was
-/// checked yet or [`CHECK_INTERVAL`] has passed on the wall clock since `last_check` (so a Mac that slept through it
-/// is due on wake). A `last_check` after `now` (the clock was set back) is due, so checks never stop.
+/// Whether an automatic check is due: never in the first [`FIRST_CHECK_DELAY`] after launch, then once per launch,
+/// then whenever [`CHECK_INTERVAL`] has passed on the wall clock since `last_check` (so a Mac that slept through it is
+/// due on wake). So it is due when nothing was checked yet, when `last_check` is from before this launch (earlier
+/// than `now - since_launch`), when a day has passed, or when `last_check` is after `now` (the clock was set back, and
+/// checks never stop).
 pub fn due(last_check: Option<SystemTime>, now: SystemTime, since_launch: Duration) -> bool {
     if since_launch < FIRST_CHECK_DELAY {
         return false;
     }
     match last_check.map(|t| now.duration_since(t)) {
         None | Some(Err(_)) => true,
-        Some(Ok(since)) => since >= CHECK_INTERVAL,
+        Some(Ok(ago)) => ago > since_launch || ago >= CHECK_INTERVAL,
     }
 }
 
@@ -96,12 +98,28 @@ mod tests {
         assert!(!due(Some(now() - 5 * DAY), now(), Duration::from_secs(59)));
     }
 
-    /// The day is wall-clock time since the last check, so a Mac that slept through it is due on wake.
+    /// Within one launch, the day is wall-clock time since the last check, so a Mac that slept through it is due on
+    /// wake.
     #[test]
     fn due_after_a_day_by_the_wall_clock() {
-        assert!(!due(Some(now() - (DAY - MINUTE)), now(), UP));
-        assert!(due(Some(now() - DAY), now(), UP));
-        assert!(due(Some(now() - 5 * DAY), now(), UP), "after days asleep");
+        let up = 30 * DAY;
+        assert!(!due(Some(now() - (DAY - MINUTE)), now(), up));
+        assert!(due(Some(now() - DAY), now(), up));
+        assert!(due(Some(now() - 5 * DAY), now(), up), "after days asleep");
+    }
+
+    /// Each launch checks once after its first minute, however recent an earlier run's check.
+    #[test]
+    fn due_once_per_launch_even_after_a_recent_check() {
+        assert!(due(Some(now() - HOUR), now(), MINUTE));
+        assert!(due(Some(now() - 2 * MINUTE), now(), Duration::from_secs(90)));
+    }
+
+    /// The check this launch made counts: the next is a day after it.
+    #[test]
+    fn due_not_again_soon_after_this_launchs_check() {
+        assert!(!due(Some(now() - HOUR), now(), 2 * HOUR));
+        assert!(!due(Some(now() - 2 * HOUR), now(), 2 * HOUR), "checked the moment it launched");
     }
 
     /// A last check in the future (the clock was set back) is due now, so checks never stop.
