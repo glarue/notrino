@@ -1596,7 +1596,8 @@ mod tests {
             .min()
             .unwrap();
         eprintln!("1MB parse_blocks (best of 3): {el:?}");
-        assert!(el.as_millis() < 200, "{el:?}");
+        let limit = crate::fixtures::time_limit(200);
+        assert!(el < limit, "{el:?} (limit {limit:?})");
     }
 
     /// The `n`th line of `body`'s blocks, pictures found by `classify`.

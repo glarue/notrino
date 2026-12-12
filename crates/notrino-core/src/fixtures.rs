@@ -18,3 +18,30 @@ pub const DENSE_CHUNK: &str = "## Heading\n\nlorem **ipsum** [[amet]] #tag\n- [ 
 pub fn dense_megabyte() -> String {
     DENSE_CHUNK.repeat(1_000_000 / DENSE_CHUNK.len() + 1)
 }
+
+/// The factor CI sets in `NOTRINO_TIME_SCALE` so a shared runner's slower clock doesn't fail a wall-clock limit: a whole
+/// number of 1 or more, else 1 (unset, empty, junk, 0). Pure, so a test needn't touch the process environment.
+fn time_scale_from(var: Option<&str>) -> u64 {
+    var.and_then(|v| v.trim().parse::<u64>().ok()).filter(|&n| n >= 1).unwrap_or(1)
+}
+
+/// A wall-clock limit of `ms` milliseconds, times `NOTRINO_TIME_SCALE` (1 when unset). Every test that asserts a measured
+/// time against a constant goes through this; waits and inputs to the code under test don't.
+pub fn time_limit(ms: u64) -> std::time::Duration {
+    std::time::Duration::from_millis(ms.saturating_mul(time_scale_from(std::env::var("NOTRINO_TIME_SCALE").ok().as_deref())))
+}
+
+#[cfg(test)]
+mod time_limit_tests {
+    use super::*;
+
+    #[test]
+    fn the_scale_is_one_unless_the_variable_says_more() {
+        assert_eq!(time_scale_from(None), 1);
+        assert_eq!(time_scale_from(Some("3")), 3);
+        assert_eq!(time_scale_from(Some(" 3 ")), 3);
+        for bad in ["", "junk", "0", "-2", "1.5"] {
+            assert_eq!(time_scale_from(Some(bad)), 1, "{bad:?}");
+        }
+    }
+}

@@ -2248,7 +2248,7 @@ fn a_block_save_never_waits_and_lands_through_the_hop() {
     let hold = r.st.io.hold();
     let t = Instant::now();
     r.b.edit_tick(1300);
-    assert!(t.elapsed() < crate::stall::BOUND, "waited {:?}", t.elapsed());
+    assert!(t.elapsed() < crate::stall::bound(), "waited {:?} (limit {:?})", t.elapsed(), crate::stall::bound());
     assert_eq!(phase(&r), Some(Phase::Saving));
     assert_eq!(status(&r), (String::new(), false));
     assert_eq!(body(&root, "n.md"), "first");

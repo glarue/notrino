@@ -2921,9 +2921,9 @@ mod tests {
             save = save.min(t1.elapsed());
             assert_eq!(r.result.kind, EditKind::Saved);
         }
-        let limit = Duration::from_millis(if cfg!(debug_assertions) { 1000 } else { 200 });
-        assert!(open < limit, "open {open:?}");
-        assert!(save < limit, "save {save:?}");
+        let limit = crate::stall::time_limit(if cfg!(debug_assertions) { 1000 } else { 200 });
+        assert!(open < limit, "open {open:?} (limit {limit:?})");
+        assert!(save < limit, "save {save:?} (limit {limit:?})");
     }
 
     /// A saved note the index can't read, `STREAK` times in a row, raises the index's line; once it can be read, the

@@ -2773,7 +2773,8 @@ mod tests {
         let took = start.elapsed();
         ix.end_held_write();
         assert_eq!(read.unwrap().len(), 2);
-        assert!(took < crate::seams::BOUND, "the reader waited {} ms", took.as_millis());
+        let bound = crate::fixtures::time_limit(crate::seams::BOUND.as_millis() as u64);
+        assert!(took < bound, "the reader waited {} ms (limit {} ms)", took.as_millis(), bound.as_millis());
     }
 
     /// A write the writer commits shows in the reader's next read.
@@ -4011,7 +4012,8 @@ mod tests {
             .min()
             .unwrap();
         eprintln!("1MB upsert (best of 3): {el:?}");
-        assert!(el.as_millis() < 200, "{el:?}");
+        let limit = crate::fixtures::time_limit(200);
+        assert!(el < limit, "{el:?} (limit {limit:?})");
     }
 
     fn shot_note(s: &NoteStore, ix: &mut Index, body: &str, at: &str) -> crate::note::NoteRef {

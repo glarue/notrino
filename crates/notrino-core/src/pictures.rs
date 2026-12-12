@@ -784,6 +784,7 @@ mod tests {
             .min()
             .unwrap();
         eprintln!("dense 1MB Column::split (best of 3): {el:?}");
-        assert!(el.as_millis() < 500, "{el:?}");
+        let limit = crate::fixtures::time_limit(500);
+        assert!(el < limit, "{el:?} (limit {limit:?})");
     }
 }

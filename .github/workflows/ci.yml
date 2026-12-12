@@ -10,6 +10,9 @@ jobs:
         # Windows comes back with the Windows work; its build hasn't been kept up.
         os: [macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # Wall-clock limits in the tests are multiplied by this (a shared runner is slower than a dev machine).
+      NOTRINO_TIME_SCALE: "3"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

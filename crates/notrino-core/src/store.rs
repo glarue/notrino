@@ -1805,7 +1805,8 @@ mod tests {
             .min()
             .unwrap();
         eprintln!("1MB create (best of 3): {el:?}");
-        assert!(el < std::time::Duration::from_millis(200), "{el:?}");
+        let limit = crate::fixtures::time_limit(200);
+        assert!(el < limit, "{el:?} (limit {limit:?})");
     }
 
     fn with_history(h: History) -> (tempfile::TempDir, NoteStore, Arc<History>) {
@@ -3493,7 +3494,8 @@ mod replace_tests {
             body.push('x');
         }
         eprintln!("1MB replace_body (best of 3): {el:?}");
-        assert!(el < std::time::Duration::from_millis(200), "{el:?}");
+        let limit = crate::fixtures::time_limit(200);
+        assert!(el < limit, "{el:?} (limit {limit:?})");
     }
 
     #[test]
