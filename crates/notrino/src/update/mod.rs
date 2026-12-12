@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime};
 
 pub mod place;
 pub mod record;
+pub mod velo;
 
 use place::Placement;
 

@@ -49,6 +49,16 @@ fn main() -> ExitCode {
         let home = config::home();
         log::warn!("settings not copied to {} yet ({e}); using {}", home.with_file_name(config::HOME).display(), home.display());
     }
+    // Velopack's startup hook: it handles its install and update arguments and applies an update downloaded earlier.
+    // It sits after the `--ocr` branch (the helper must never replace the app under the running Nōtrino) and before the
+    // instance lock (applying exits this process, and the updater starts the new one), and applies only when no other
+    // Nōtrino runs and no failed update is recorded. A development build logs an error and goes on.
+    velopack::VelopackApp::build()
+        .set_auto_apply_on_startup(notrino::update::apply_at_launch(
+            instance::held_elsewhere(&instance::lock_path()),
+            &notrino::update::record::load(&notrino::update::record::path()),
+        ))
+        .run();
     // One Nōtrino per user. A second launch hands off to the running one (which opens Settings, as opening it again
     // does) and exits; a relaunch waits for the old one to quit. Kept until `main` returns; the OS lets go on any exit.
     let relaunched = std::env::args_os().skip(1).any(|a| a == instance::RELAUNCHED_ARG);

@@ -35,6 +35,7 @@ base64 = "0.22"
 # Its `OPERATING_SYSTEM_OVERRIDE` lets a test read `Platform.os` as another OS, and `styled_text::get_raw_text` reads a
 # styled line back (`lines::styled`) (slint pins this version).
 i-slint-core = { version = "1.18.1", default-features = false, features = ["std"] }
+velopack = "=1.2.161"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 slint = { version = "1.18.1", default-features = false, features = ["renderer-femtovg-wgpu"] }
