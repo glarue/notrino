@@ -1,7 +1,8 @@
 #!/bin/bash
 # Runs scripts/release-prep.sh against throwaway git repos (NOTRINO_RELEASE_ROOT), never this one. Each refusal exits 1
-# with a one-line reason and leaves the repo as it was. A good run bumps both crates and the lock, dates the CHANGELOG
-# section, makes one commit and an annotated tag, and pushes nothing.
+# with a one-line reason and leaves the repo as it was. A good run bumps both crates and the lock (unless they're at the
+# version already: the first release), dates the CHANGELOG section, makes one commit and an annotated tag, and pushes
+# nothing.
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -127,9 +128,13 @@ for bad in 0.2 v0.2.0 0.2.0-rc.1 01.2.0 0.2.0.1 abc ""; do
     refuse "$a" "version '$bad'" "x\.y\.z" "$bad"
 done
 
-refuse "$a" "the same version" "greater" 0.1.0
-refuse "$a" "a lower version" "greater" 0.0.9
-refuse "$a" "another lower version" "greater" 0.0.10
+refuse "$a" "a version lower than Cargo.toml's" "lower than crates/notrino/Cargo\.toml" 0.0.9
+refuse "$a" "another version lower than Cargo.toml's" "lower than crates/notrino/Cargo\.toml" 0.0.10
+
+git_a tag v0.1.1
+refuse "$a" "the newest tag's version" "tag v0\.1\.1 already exists" 0.1.1
+refuse "$a" "a version below the newest tag" "not greater than the newest tag v0\.1\.1" 0.1.0
+git_a tag -d v0.1.1 >/dev/null
 
 refuse "$a" "a missing CHANGELOG section" "CHANGELOG" 0.3.0
 
@@ -208,5 +213,33 @@ done
 [ "$(git -C "$b/repo" cat-file -t v0.10.0)" = tag ] || fail "no annotated v0.10.0"
 [ -z "$(git -C "$b/repo" status --porcelain=v1 --untracked-files=all)" ] || fail "tree not clean after 0.10.0"
 echo "ok: 0.9.0 → 0.10.0 from a dated section"
+
+# --- The first release on fixture c: crates already at 0.1.0, no tags, a committed unreleased section ---
+c="$tmp/c"
+make_fixture "$c" 0.1.0
+git_c() { git -C "$c/repo" "$@"; }
+printf '# Changelog\n\n## 0.1.0 — unreleased\n\n- The first release.\n' > "$c/repo/CHANGELOG.md"
+git_c commit -q -a -m "Notes for 0.1.0"
+base="$(git_c rev-parse HEAD)"
+kept_before="$(cd "$c/repo" && shasum Cargo.lock crates/notrino/Cargo.toml crates/notrino-core/Cargo.toml)"
+
+run_prep "$c" 0.1.0
+[ "$status" -eq 0 ] || fail "first release: exit $status ($(cat "$tmp/err"))"
+[ "$(tail -n1 "$tmp/out")" = "git push --atomic origin main v0.1.0" ] ||
+    fail "first release: last line is '$(tail -n1 "$tmp/out")', expected the push command"
+[ "$kept_before" = "$(cd "$c/repo" && shasum Cargo.lock crates/notrino/Cargo.toml crates/notrino-core/Cargo.toml)" ] ||
+    fail "first release: the manifests or the lock changed"
+printf '# Changelog\n\n## 0.1.0 — %s\n\n- The first release.\n' "$today" | diff -u - "$c/repo/CHANGELOG.md" ||
+    fail "first release: CHANGELOG.md isn't the 0.1.0 section dated $today"
+[ "$(git_c rev-list --count "$base..HEAD")" = 1 ] || fail "first release: expected exactly one new commit"
+[ "$(git_c log -1 --format=%B)" = "Release 0.1.0$nl$nl$trailer" ] || fail "first release: commit message: $(git_c log -1 --format=%B)"
+[ "$(git_c show --name-only --format= HEAD)" = CHANGELOG.md ] ||
+    fail "first release: the commit holds: $(git_c show --name-only --format= HEAD | tr '\n' ' ')"
+[ -z "$(git_c status --porcelain=v1 --untracked-files=all)" ] || fail "first release: tree not clean: $(git_c status --short)"
+[ "$(git_c cat-file -t v0.1.0)" = tag ] || fail "first release: v0.1.0 isn't an annotated tag"
+[ "$(git_c rev-parse 'v0.1.0^{commit}')" = "$(git_c rev-parse HEAD)" ] || fail "first release: v0.1.0 doesn't point at HEAD"
+[ "$(git_c tag -l --format='%(contents)' v0.1.0)" = "Nōtrino 0.1.0" ] ||
+    fail "first release: tag message: $(git_c tag -l --format='%(contents)' v0.1.0)"
+echo "ok: the first release, 0.1.0 at Cargo's version: only the CHANGELOG committed, manifests and lock untouched, tagged"
 
 echo "PASS: release-prep-test"
