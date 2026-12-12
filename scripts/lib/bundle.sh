@@ -20,7 +20,8 @@ notrino_version() {
   sed -n 's/^version = "\(.*\)"$/\1/p' "$NOTRINO_ROOT/crates/notrino/Cargo.toml" | head -n1
 }
 
-# notrino_bundle <binary> <app-path> <identity>: a fresh signed bundle at <app-path>.
+# notrino_bundle <binary> <app-path> <identity>: a fresh signed bundle at <app-path>; an empty <identity> leaves it
+# unsigned (Velopack signs it).
 # A fresh bundle each time: copying over the binary of a running Nōtrino would rewrite the file it runs from.
 # LSEnvironment MallocLargeCache=0: libmalloc otherwise keeps freed large blocks (a 30 MB screenshot decode)
 # charged to the app. It reads the variable only at process start, so it has to come from the launch; re-executing
@@ -82,8 +83,28 @@ notrino_bundle() {
 </dict>
 </plist>
 PLIST
-  codesign --force --sign "$identity" --identifier "$NOTRINO_BUNDLE_ID" "$app"
-  codesign --verify --strict "$app"
+  if [[ -n "$identity" ]]; then
+    codesign --force --sign "$identity" --identifier "$NOTRINO_BUNDLE_ID" "$app"
+    codesign --verify --strict "$app"
+  fi
+}
+
+# notrino_dmg <app-path> <dmg-path>: a UDZO image named Nōtrino holding Nōtrino.app and an Applications symlink,
+# replacing any image already at <dmg-path>.
+notrino_dmg() {
+  local app="$1" dmg="$2" stage
+  stage="$(mktemp -d)"
+  ditto "$app" "$stage/Nōtrino.app"
+  ln -s /Applications "$stage/Applications"
+  # `diskutil image` replaces `hdiutil create` (deprecated) where it exists; older macOS has only hdiutil. Neither
+  # overwrites, so the last image goes first.
+  rm -f "$dmg"
+  if diskutil image create from --help >/dev/null 2>&1; then
+    diskutil image create from --format UDZO --volumeName "Nōtrino" "$stage" "$dmg" >/dev/null || { rm -rf "$stage"; return 1; }
+  else
+    hdiutil create -volname "Nōtrino" -srcfolder "$stage" -format UDZO "$dmg" >/dev/null || { rm -rf "$stage"; return 1; }
+  fi
+  rm -rf "$stage"
 }
 
 # Whether a Nōtrino with this bundle id is running (asked of the OS by AppleScript; never a process signal).

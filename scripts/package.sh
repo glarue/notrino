@@ -33,19 +33,7 @@ DMG="target/release/Nōtrino-$VERSION.dmg"
 
 notrino_bundle "$ROOT/target/release/notrino" "$APP" "$IDENTITY"
 
-STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
-ditto "$APP" "$STAGE/Nōtrino.app"
-ln -s /Applications "$STAGE/Applications"
-
-# `diskutil image` replaces `hdiutil create` (deprecated) where it exists; older macOS has only hdiutil. Neither
-# overwrites, so the last image goes first.
-rm -f "$DMG"
-if diskutil image create from --help >/dev/null 2>&1; then
-    diskutil image create from --format UDZO --volumeName "Nōtrino" "$STAGE" "$DMG" >/dev/null
-else
-    hdiutil create -volname "Nōtrino" -srcfolder "$STAGE" -format UDZO "$DMG" >/dev/null
-fi
+notrino_dmg "$APP" "$DMG"
 if [[ $INSTALL -eq 1 ]]; then
   notrino_install "$APP"
 fi
