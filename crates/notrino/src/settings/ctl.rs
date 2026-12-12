@@ -2994,6 +2994,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// Paused on the disk image, the card offers Move to Applications; a move that fails says why in the card's line,
+    /// in both windows, and still offers the move.
+    #[test]
+    fn the_about_card_says_why_a_move_failed() {
+        use crate::update::mover::fakes::{FakeOps, ON_DMG};
+        let (r, about) = rig_with_about_window();
+        let record = r._sd.path().join(crate::update::record::FILE);
+        let u = UpdateCtl::new(Some(FakeBackend::new(Vec::new())), Placement::DiskImage, record, false);
+        let ops = Rc::new(FakeOps::new());
+        ops.fail.set(Some("copy"));
+        u.set_mover(ON_DMG.into(), ops.clone());
+        crate::app::connect_updates(&u, &r.sc);
+        about.show().unwrap();
+        let card = || (about.get_update_line().to_string(), about.get_update_action().to_string());
+        let paused = "Updates are paused: Nōtrino is running from the disk image.";
+        assert_eq!(card(), (paused.to_owned(), "Move to Applications".to_owned()));
+        let button = spoken(&about, "Move to Applications");
+        assert_eq!(button.len(), 1, "its button");
+        button[0].invoke_accessible_default_action();
+        assert_eq!(card(), ("Couldn't move Nōtrino: copying it failed".to_owned(), "Move to Applications".to_owned()));
+        assert_eq!(spoken(&about, "Couldn't move Nōtrino: copying it failed").len(), 1);
+        assert_eq!((r.win.get_update_line(), r.win.get_update_action()), (about.get_update_line(), about.get_update_action()));
+    }
+
     /// The card's switch is the `check_updates` setting, in either window: it shows the stored value, and toggling it
     /// stores the new one (saved after the usual delay) and tells the updater. Settings draws it once, in its About
     /// card, with no row of its own.

@@ -5,12 +5,12 @@
 //! next launch settles that restart (`record::launch_outcome`): an update that didn't apply shows as Failed, and isn't
 //! fetched again by an automatic check that day. The backend's checks and downloads run on a worker thread, and what
 //! they give lands back here through the event loop (`slint::invoke_from_event_loop`). Each change of status goes to
-//! whoever listens (`on_change`), worded for the About card by `status_line` and `status_action`, for the panel's
-//! footer once by `take_ready_hint`.
+//! whoever listens (`on_change`), worded for the About card by `status_line` (`UpdateCtl::line`, which also says why a
+//! move to Applications failed) and `status_action`, for the panel's footer once by `take_ready_hint`.
 
 use std::cell::{Cell, RefCell};
 use std::panic::{self, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -93,12 +93,16 @@ pub fn status_action(s: &Status) -> &'static str {
 }
 
 /// The About card's status line for `s`; empty in Idle. A check's time is local `HH:MM`, as the panel shows times. A
-/// translocated app is named by the folder its original is in ("Downloads").
+/// translocated app is named by the folder its original is in ("Downloads"), unless that is an Applications folder
+/// (`in_applications`), where it is installed already and only macOS's temporary copy of it runs.
 pub fn status_line(s: &Status) -> String {
     let name = crate::DISPLAY_NAME;
     match s {
         Status::Off => "Updates are off in development builds.".into(),
         Status::Paused(Placement::DiskImage) => format!("Updates are paused: {name} is running from the disk image."),
+        Status::Paused(Placement::Translocated { original }) if in_applications(original, dirs::home_dir().as_deref()) => {
+            format!("Updates are paused: macOS is running {name} from a temporary copy.")
+        }
         Status::Paused(Placement::Translocated { original }) => {
             let folder = original.parent().map(|p| p.file_name().map_or_else(|| p.display().to_string(), |f| f.to_string_lossy().into_owned()));
             format!("Updates are paused: {name} is running from {}.", folder.unwrap_or_default())
@@ -112,6 +116,36 @@ pub fn status_line(s: &Status) -> String {
         Status::Ready(v) => format!("{name} {v} is ready."),
         Status::Failed(why) => format!("Couldn't update: {why}"),
     }
+}
+
+/// The About card's line after a move to Applications failed, `why` its short reason (`mover::WHY_COPY` and the rest).
+pub fn move_failed_line(why: &str) -> String {
+    format!("Couldn't move {}: {why}", crate::DISPLAY_NAME)
+}
+
+/// Whether `original` is in `/Applications` or `~/Applications` (`home`'s), or in a folder in either. Compared by path
+/// component after `.` and `..` are resolved, ignoring case as APFS does by default. A home folder's name is a macOS
+/// short name, ASCII only, so its spelling can differ in case alone.
+fn in_applications(original: &Path, home: Option<&Path>) -> bool {
+    let normal = |p: &Path| {
+        let mut v: Vec<String> = Vec::new();
+        for c in p.components() {
+            match c {
+                Component::Normal(n) => v.push(n.to_string_lossy().to_lowercase()),
+                Component::ParentDir => {
+                    v.pop();
+                }
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+        v
+    };
+    let o = normal(original);
+    let inside = |folder: &Path| {
+        let f = normal(folder);
+        o.len() > f.len() && o.starts_with(&f)
+    };
+    inside(Path::new(super::mover::APPLICATIONS)) || home.is_some_and(|h| inside(&h.join("Applications")))
 }
 
 /// The updater, on the UI thread; the app host owns it beside `SettingsCtl`. Without a backend (a development build)
@@ -136,6 +170,8 @@ pub struct UpdateCtl {
     mover: RefCell<Option<(PathBuf, Rc<dyn MoveOps>)>>,
     /// Move to Applications started the moved copy; the quit is on its way.
     moved: Cell<bool>,
+    /// Why the last Move to Applications failed: the line says so (`line`) until the status changes or the next move.
+    move_failed: RefCell<Option<String>>,
     /// The `check_updates` setting.
     auto: Cell<bool>,
     clock: Clock,
@@ -186,6 +222,7 @@ impl UpdateCtl {
             handed_off: Cell::new(false),
             mover: RefCell::new(None),
             moved: Cell::new(false),
+            move_failed: RefCell::new(None),
             auto: Cell::new(auto),
             clock,
             started: Cell::new(now),
@@ -244,6 +281,16 @@ impl UpdateCtl {
         self.status.borrow().clone()
     }
 
+    /// The About card's line now: `status_line`, or, while paused after a move to Applications failed, why it failed
+    /// (`move_failed_line`).
+    pub fn line(&self) -> String {
+        let s = self.status();
+        match (&s, self.move_failed.borrow().as_deref()) {
+            (Status::Paused(_), Some(why)) => move_failed_line(why),
+            _ => status_line(&s),
+        }
+    }
+
     /// Runs `f` with each new status.
     pub fn on_change(&self, f: impl Fn(&Status) + 'static) {
         self.listeners.borrow_mut().push(Rc::new(f));
@@ -266,7 +313,8 @@ impl UpdateCtl {
     /// (`mover::move_to_applications`, from the bundle `set_mover` gave), then quits as Quit does (`set_quit_hook`), so
     /// that updates can apply. On the UI thread: the replace question is a native alert.
     ///
-    /// A move the user cancels, or one that fails, quits nothing, and updates stay paused (a failure is logged). A press
+    /// A move the user cancels, or one that fails, quits nothing, and updates stay paused; a failure is logged, and the
+    /// line says why it failed (`line`) until the status changes or the next move, which listeners are told. A press
     /// after a done move does nothing (its quit is on the way), nor does one anywhere else or without a bundle.
     pub fn move_to_applications(&self) {
         if self.moved.get() {
@@ -280,15 +328,31 @@ impl UpdateCtl {
             log::warn!("Move to Applications without a bundle to move");
             return;
         };
-        match guarded(|| mover::move_to_applications(&running, &bundle, &*ops)) {
+        let had_note = self.move_failed.take().is_some();
+        let moved = guarded(|| mover::move_to_applications(&running, &bundle, &*ops));
+        let note = match &moved {
             Ok(Moved::Done(dest)) => {
                 log::info!("moved to {}; quitting", dest.display());
-                self.moved.set(true);
-                let quit = self.quit.borrow().clone();
-                quit();
+                None
             }
-            Ok(Moved::Cancelled) => log::info!("Move to Applications cancelled: the app already there stays"),
-            Err(why) => log::warn!("couldn't move {} to Applications: {why}", crate::DISPLAY_NAME),
+            Ok(Moved::Cancelled) => {
+                log::info!("Move to Applications cancelled: the app already there stays");
+                None
+            }
+            Err(why) => {
+                log::warn!("couldn't move {} to Applications: {why}", crate::DISPLAY_NAME);
+                Some(why.clone())
+            }
+        };
+        let line_changed = had_note || note.is_some();
+        self.move_failed.replace(note);
+        if line_changed {
+            self.notify();
+        }
+        if matches!(moved, Ok(Moved::Done(_))) {
+            self.moved.set(true);
+            let quit = self.quit.borrow().clone();
+            quit();
         }
     }
 
@@ -454,12 +518,19 @@ impl UpdateCtl {
         }
     }
 
-    /// Shows `s`, telling each listener, when it is new.
+    /// Shows `s`, telling each listener, when it is new; a move's failure is no longer the line.
     fn set(&self, s: Status) {
         if *self.status.borrow() == s {
             return;
         }
-        self.status.replace(s.clone());
+        self.status.replace(s);
+        self.move_failed.replace(None);
+        self.notify();
+    }
+
+    /// Tells each listener the status, after it or the line (`line`) changed.
+    fn notify(&self) {
+        let s = self.status();
         let listeners = self.listeners.borrow().clone();
         for f in listeners {
             f(&s);
@@ -863,6 +934,11 @@ mod tests {
             (Status::Off, "Updates are off in development builds.", ""),
             (Status::Paused(Placement::DiskImage), "Updates are paused: Nōtrino is running from the disk image.", "Move to Applications"),
             (Status::Paused(Placement::Translocated { original: downloads }), "Updates are paused: Nōtrino is running from Downloads.", "Move to Applications"),
+            (
+                Status::Paused(Placement::Translocated { original: "/Applications/Nōtrino.app".into() }),
+                "Updates are paused: macOS is running Nōtrino from a temporary copy.",
+                "Move to Applications",
+            ),
             (Status::Paused(Placement::ReadOnly), "Updates are paused: Nōtrino can't change its own folder.", ""),
             (Status::Idle, "", "Check for Updates"),
             (Status::Checking, "Checking for updates…", ""),
@@ -874,6 +950,35 @@ mod tests {
         for (s, line, action) in rows {
             assert_eq!((status_line(&s).as_str(), status_action(&s)), (line, action), "{s:?}");
         }
+    }
+
+    /// An original in `/Applications` or `~/Applications`, or a folder in either, is in Applications, however its path
+    /// is spelled (case, `.`, `..`, a trailing `/`); a folder that only starts with the name isn't, nor is anything else.
+    #[test]
+    fn in_applications_by_path() {
+        let home = Some(Path::new("/Users/someone"));
+        for p in [
+            "/Applications/Nōtrino.app",
+            "/applications/Nōtrino.app/",
+            "/Applications/Utilities/Nōtrino.app",
+            "/Users/someone/Applications/Nōtrino.app",
+            "/Users/Someone/./applications/Nōtrino.app",
+            "/Users/someone/Downloads/../Applications/Nōtrino.app",
+        ] {
+            assert!(in_applications(Path::new(p), home), "{p}");
+        }
+        for p in [
+            "/Users/someone/Downloads/Nōtrino.app",
+            "/Applications Old/Nōtrino.app",
+            "/ApplicationsOld/Nōtrino.app",
+            "/Applications",
+            "/Users/other/Applications/Nōtrino.app",
+            "/Applications/../Users/someone/Downloads/Nōtrino.app",
+        ] {
+            assert!(!in_applications(Path::new(p), home), "{p}");
+        }
+        assert!(in_applications(Path::new("/Applications/Nōtrino.app"), None));
+        assert!(!in_applications(Path::new("/Users/someone/Applications/Nōtrino.app"), None), "no home: only /Applications");
     }
 
     /// The card's button does what it says: Check for Updates checks.
@@ -941,7 +1046,6 @@ mod tests {
         assert_eq!(copies(&ops), 1);
         assert_eq!(r.quits(), 0, "failed");
         assert_eq!(r.u.status(), Status::Paused(Placement::DiskImage));
-        assert!(r.seen().is_empty());
         r.u.act();
         assert_eq!(copies(&ops), 2, "a failed move can be tried again");
 
@@ -954,6 +1058,51 @@ mod tests {
         let r = rig_with(Some(FakeBackend::new(vec![])), Placement::DiskImage, true);
         r.u.act();
         assert_eq!(r.quits(), 0, "nothing to move it with");
+    }
+
+    /// A move that fails says why in the card's line, `Couldn't move Nōtrino: <why>`, while updates stay paused and the
+    /// button still offers the move; listeners are told. The next move clears it, whether it moves or is cancelled, and
+    /// so does any change of status.
+    #[test]
+    fn a_failed_move_says_why_until_the_next_move_or_a_change() {
+        use super::super::mover::fakes::{FakeOps, IN_APPLICATIONS, ON_DMG};
+        let paused = "Updates are paused: Nōtrino is running from the disk image.";
+        let failing = || {
+            let r = rig_with(Some(FakeBackend::new(vec![])), Placement::DiskImage, true);
+            let ops = Rc::new(FakeOps::new());
+            ops.fail.set(Some("copy"));
+            r.u.set_mover(ON_DMG.into(), ops.clone());
+            assert_eq!(r.u.line(), paused);
+            r.u.act();
+            assert_eq!(r.u.line(), "Couldn't move Nōtrino: copying it failed");
+            assert_eq!(status_action(&r.u.status()), "Move to Applications");
+            assert_eq!(r.u.status(), Status::Paused(Placement::DiskImage));
+            assert_eq!(r.seen(), [Status::Paused(Placement::DiskImage)], "told, for the line");
+            assert_eq!(r.quits(), 0);
+            ops.fail.set(None);
+            (r, ops)
+        };
+
+        let (r, ops) = failing();
+        r.u.act();
+        assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("disk image"));
+        assert_eq!(r.u.line(), paused, "moved");
+        assert_eq!(r.seen().len(), 2);
+        assert_eq!(r.quits(), 1);
+
+        let (r, ops) = failing();
+        ops.put(IN_APPLICATIONS, "old");
+        r.u.act();
+        assert_eq!(ops.log().last(), Some(&format!("confirm_replace {IN_APPLICATIONS}")));
+        assert_eq!(r.u.line(), paused, "cancelled");
+        assert_eq!(r.seen().len(), 2);
+
+        // Nothing changes a paused status today; any change would end the line all the same.
+        let (r, _ops) = failing();
+        r.u.set(Status::Checking);
+        assert_eq!(r.u.line(), "Checking for updates…");
+        r.u.set(Status::Paused(Placement::DiskImage));
+        assert_eq!(r.u.line(), paused);
     }
 
     /// Restart writes the version it hands off to into the record before the hand-off (`updating_to`, which the next

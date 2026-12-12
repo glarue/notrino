@@ -46,6 +46,19 @@ pub enum Moved {
     Cancelled,
 }
 
+// Why a move failed, as the About card says it (`ctl::move_failed_line`: "Couldn't move Nōtrino: <why>").
+/// Nothing to move: not on the disk image, not translocated.
+pub const WHY_NOT_MOVABLE: &str = "it isn't on the disk image or translocated";
+/// A copy left by an earlier move couldn't be removed.
+pub const WHY_STALE: &str = "an earlier copy is in the way";
+pub const WHY_COPY: &str = "copying it failed";
+pub const WHY_QUARANTINE: &str = "its quarantine couldn't be cleared";
+/// The app already in Applications couldn't go to the Trash.
+pub const WHY_TRASH: &str = "the one in Applications couldn't go to the Trash";
+pub const WHY_RENAME: &str = "the copy couldn't take its place";
+/// The moved copy didn't start.
+pub const WHY_START: &str = "the copy didn't open";
+
 /// The bundle's name in Applications.
 fn app_name() -> String {
     format!("{}.app", crate::DISPLAY_NAME)
@@ -62,12 +75,13 @@ fn app_name() -> String {
 /// 4. The copy is started. Then a translocated app's original goes to the Trash. A trash failure is logged, not fatal,
 ///    and nothing on the disk image is ever trashed.
 ///
-/// `Cancelled` when the user keeps the app already there. An error says what failed, and nothing was started.
+/// `Cancelled` when the user keeps the app already there. An error is the short reason the About card shows (one of
+/// the `WHY_` lines; what failed, with its paths and error, is logged), and nothing was started.
 pub fn move_to_applications(running: &Placement, bundle: &Path, ops: &dyn MoveOps) -> Result<Moved, String> {
     let (source, original) = match running {
         Placement::Translocated { original } => (original.as_path(), Some(original.as_path())),
         Placement::DiskImage => (bundle, None),
-        Placement::Writable | Placement::ReadOnly => return Err(format!("{} doesn't run from the disk image or translocated", crate::DISPLAY_NAME)),
+        Placement::Writable | Placement::ReadOnly => return Err(WHY_NOT_MOVABLE.into()),
     };
     let folder = if ops.applications_writable() { PathBuf::from(APPLICATIONS) } else { ops.home_applications() };
     let dest = folder.join(app_name());
@@ -77,7 +91,7 @@ pub fn move_to_applications(running: &Placement, bundle: &Path, ops: &dyn MoveOp
     }
     let staged = folder.join(format!(".{}.moving", app_name()));
     if ops.exists(&staged) {
-        ops.remove(&staged).map_err(|e| format!("couldn't remove {}: {e}", staged.display()))?;
+        failed(ops.remove(&staged), WHY_STALE, || format!("couldn't remove {}", staged.display()))?;
     }
     if let Err(why) = swap_in(ops, source, &staged, &dest, replacing) {
         if ops.exists(&staged) {
@@ -87,7 +101,7 @@ pub fn move_to_applications(running: &Placement, bundle: &Path, ops: &dyn MoveOp
         }
         return Err(why);
     }
-    ops.relaunch(&dest).map_err(|e| format!("couldn't start {}: {e}", dest.display()))?;
+    failed(ops.relaunch(&dest), WHY_START, || format!("couldn't start {}", dest.display()))?;
     // A translocated app replaced in place: its original is now the app just moved in.
     if let Some(original) = original.filter(|o| !ops.same_item(o, &dest)) {
         if let Err(e) = ops.trash(original) {
@@ -98,14 +112,22 @@ pub fn move_to_applications(running: &Placement, bundle: &Path, ops: &dyn MoveOp
 }
 
 /// Copies `source` to `staged` and clears its quarantine; only then trashes the app at `dest` (when `replacing`) and
-/// renames the copy to `dest`. Stops at the first failure, saying what failed.
+/// renames the copy to `dest`. Stops at the first failure, with its short reason.
 fn swap_in(ops: &dyn MoveOps, source: &Path, staged: &Path, dest: &Path, replacing: bool) -> Result<(), String> {
-    ops.copy(source, staged).map_err(|e| format!("couldn't copy {} to {}: {e}", source.display(), staged.display()))?;
-    ops.clear_quarantine(staged).map_err(|e| format!("couldn't clear the quarantine of {}: {e}", staged.display()))?;
+    failed(ops.copy(source, staged), WHY_COPY, || format!("couldn't copy {} to {}", source.display(), staged.display()))?;
+    failed(ops.clear_quarantine(staged), WHY_QUARANTINE, || format!("couldn't clear the quarantine of {}", staged.display()))?;
     if replacing {
-        ops.trash(dest).map_err(|e| format!("couldn't move {} to the Trash: {e}", dest.display()))?;
+        failed(ops.trash(dest), WHY_TRASH, || format!("couldn't move {} to the Trash", dest.display()))?;
     }
-    ops.rename(staged, dest).map_err(|e| format!("couldn't rename {} to {}: {e}", staged.display(), dest.display()))
+    failed(ops.rename(staged, dest), WHY_RENAME, || format!("couldn't rename {} to {}", staged.display(), dest.display()))
+}
+
+/// `r`, or its failure as the short reason `why`, with `what` failed and the error logged.
+fn failed(r: io::Result<()>, why: &str, what: impl FnOnce() -> String) -> Result<(), String> {
+    r.map_err(|e| {
+        log::warn!("{}: {e}", what());
+        why.to_owned()
+    })
 }
 
 /// The real ops: `ditto`, `xattr`, the Finder's Trash, `open`, and an `NSAlert` for the question.
@@ -488,13 +510,13 @@ mod tests {
     /// is removed, the old app and the original are where they were, and nothing is started or trashed.
     #[test]
     fn a_failed_copy_changes_nothing() {
-        for fail in ["copy", "clear_quarantine", "trash"] {
+        for (fail, why) in [("copy", WHY_COPY), ("clear_quarantine", WHY_QUARANTINE), ("trash", WHY_TRASH)] {
             let ops = FakeOps::new();
             ops.put(IN_APPLICATIONS, "old");
             ops.replace.set(true);
             ops.fail.set(Some(fail));
             let moved = move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops);
-            assert!(moved.is_err(), "{fail}: {moved:?}");
+            assert_eq!(moved, Err(why.to_owned()), "{fail}");
             assert_eq!(ops.log().last().map(String::as_str), Some(format!("remove {STAGED}").as_str()), "{fail}");
             assert!(!ops.log().iter().any(|l| l.starts_with("relaunch") || l == &format!("trash {DOWNLOADS}")), "{fail}");
             assert_eq!(ops.names("/Applications"), ["Nōtrino.app"], "{fail}: nothing left beside it");
@@ -509,7 +531,7 @@ mod tests {
     fn a_failed_relaunch_trashes_nothing() {
         let ops = FakeOps::new();
         ops.fail.set(Some("relaunch"));
-        assert!(move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops).is_err());
+        assert_eq!(move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops), Err(WHY_START.to_owned()));
         assert_eq!(ops.log().last().map(String::as_str), Some(format!("relaunch {IN_APPLICATIONS}").as_str()));
         assert_eq!(ops.app(DOWNLOADS).as_deref(), Some("downloaded"));
         assert!(ops.trashed().is_empty());
@@ -524,6 +546,26 @@ mod tests {
         assert_eq!(moved, Ok(Moved::Done(IN_APPLICATIONS.into())));
         assert_eq!(ops.log()[..2], lines(&[&format!("remove {STAGED}"), &format!("copy {ON_DMG} → {STAGED}")]));
         assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("disk image"));
+    }
+
+    /// A stale copy that can't be removed stops the move before anything is copied; a copy that can't take the old
+    /// app's place is removed, with the old app in the Trash. Each says why in a few words.
+    #[test]
+    fn a_failed_swap_says_why() {
+        let ops = FakeOps::new();
+        ops.put(STAGED, "half");
+        ops.fail.set(Some("remove"));
+        assert_eq!(move_to_applications(&Placement::DiskImage, Path::new(ON_DMG), &ops), Err(WHY_STALE.to_owned()));
+        assert_eq!(ops.log(), lines(&[&format!("remove {STAGED}")]));
+
+        let ops = FakeOps::new();
+        ops.put(IN_APPLICATIONS, "old");
+        ops.replace.set(true);
+        ops.fail.set(Some("rename"));
+        assert_eq!(move_to_applications(&Placement::DiskImage, Path::new(ON_DMG), &ops), Err(WHY_RENAME.to_owned()));
+        assert_eq!(ops.log().last(), Some(&format!("remove {STAGED}")));
+        assert!(ops.names("/Applications").is_empty());
+        assert_eq!(ops.trashed(), ["old"]);
     }
 
     /// A quarantined app in Applications, run translocated, is replaced by its own copy without the question (it is
@@ -595,7 +637,7 @@ mod tests {
     fn nothing_to_move_from_elsewhere() {
         for running in [Placement::Writable, Placement::ReadOnly] {
             let ops = FakeOps::new();
-            assert!(move_to_applications(&running, Path::new(ON_DMG), &ops).is_err(), "{running:?}");
+            assert_eq!(move_to_applications(&running, Path::new(ON_DMG), &ops), Err(WHY_NOT_MOVABLE.to_owned()), "{running:?}");
             assert!(ops.log().is_empty(), "{running:?}");
         }
     }
