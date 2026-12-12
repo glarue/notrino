@@ -2,6 +2,8 @@ name: Release
 # A v<x.y.z> tag (scripts/release-prep.sh makes it) builds, signs and notarizes that version, publishes it as the
 # latest GitHub release (the DMG and Velopack's feed and packages) and points the Homebrew cask at it.
 # Secrets live in the `release` environment; each step gets only the ones it uses, through env:.
+# Re-runnable: a draft left by an earlier run is packed again and finished; a published release is never packed or
+# changed again, and only the cask is brought up to it.
 on:
   push:
     tags: ['v*.*.*']
@@ -38,15 +40,33 @@ jobs:
           bash scripts/release/notes.sh "$version"
           echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
 
+      # none, draft or published (gh finds a draft by its tag too). A failed lookup counts as none: creating the
+      # release then fails if there is one, and never touches it.
+      - name: Look for an earlier run's release of this tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if draft="$(gh release view "v$RELEASE_VERSION" --json isDraft --jq .isDraft)"; then
+            if [[ "$draft" == true ]]; then state=draft; else state=published; fi
+          else
+            state=none
+          fi
+          echo "v$RELEASE_VERSION: $state"
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+
       - uses: actions/setup-dotnet@v4
+        if: steps.release.outputs.state != 'published'
         with:
           dotnet-version: 10.0.x
       - name: Install vpk
+        if: steps.release.outputs.state != 'published'
         run: |
           dotnet tool install -g vpk --version 1.2.161
           echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
 
       - name: Import the Developer ID certificate into a temporary keychain
+        if: steps.release.outputs.state != 'published'
         env:
           DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
           DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
@@ -67,7 +87,8 @@ jobs:
           # codesign uses the key without a prompt.
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" \
             > /dev/null
-          # The search list: ours first, then the user's keychains as they were (one quoted path per line).
+          # pack.sh names this keychain (NOTRINO_KEYCHAIN); it also goes first in the search list, which codesign
+          # consults for the certificate chain. The user's keychains follow as they were (one quoted path per line).
           keychains=("$keychain")
           while IFS= read -r line; do
             line="${line#*\"}"
@@ -77,6 +98,7 @@ jobs:
           security list-keychains -d user -s "${keychains[@]}"
 
       - name: Store the notary credentials as the notarytool profile notrino-notary
+        if: steps.release.outputs.state != 'published'
         env:
           ASC_KEY_P8_BASE64: ${{ secrets.ASC_KEY_P8_BASE64 }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -90,26 +112,41 @@ jobs:
           rm -f "$p8"
 
       - name: Build, sign, notarize and pack
+        if: steps.release.outputs.state != 'published'
         env:
+          # codesign, notarytool and vpk read the identity and the notary profile from this keychain only.
+          NOTRINO_KEYCHAIN: ${{ runner.temp }}/notrino-release.keychain-db
           # Authenticates vpk's download of the last release (for the delta package).
           GITHUB_TOKEN: ${{ github.token }}
         run: bash scripts/release/pack.sh "$RELEASE_VERSION"
 
-      # A draft first, so the feed (releases/latest) never points at a release whose assets are still uploading.
-      - name: Upload a draft release
+      # Assets go up to a draft first, so the feed (releases/latest) never points at a release whose assets are still
+      # uploading. An earlier run's draft gets this run's assets in place of its own. A published release is left as
+      # it is; its DMG comes down for the cask's checksum.
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+          STATE: ${{ steps.release.outputs.state }}
         run: |
+          tag="v$RELEASE_VERSION"
+          dist=target/release/dist
+          if [[ "$STATE" == published ]]; then
+            echo "$tag is already published; leaving it as it is"
+            mkdir -p "$dist"
+            gh release download "$tag" --pattern "Notrino-$RELEASE_VERSION.dmg" --dir "$dist" --clobber
+            exit 0
+          fi
           assets=()
-          for file in target/release/dist/*; do
+          for file in "$dist"/*; do
             if [[ "${file##*/}" != notes.md ]]; then assets+=("$file"); fi
           done
-          gh release create "v$RELEASE_VERSION" --draft --title "Nōtrino $RELEASE_VERSION" \
-            --notes-file target/release/dist/notes.md "${assets[@]}"
-      - name: Publish it as the latest release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release edit "v$RELEASE_VERSION" --draft=false --latest
+          if [[ "$STATE" == draft ]]; then
+            gh release upload "$tag" --clobber "${assets[@]}"
+          else
+            gh release create "$tag" --draft --title "Nōtrino $RELEASE_VERSION" --notes-file "$dist/notes.md" \
+              "${assets[@]}"
+          fi
+          gh release edit "$tag" --draft=false --latest
 
       - name: Point the Homebrew cask at this release
         env:

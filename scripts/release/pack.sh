@@ -8,6 +8,8 @@
 #   NOTRINO_SIGN_IDENTITY   the codesigning identity (default: the first 'Developer ID Application:' identity)
 #   NOTRINO_NOTARY_PROFILE  the notarytool keychain profile (default: notrino-notary)
 #   VPK                     the vpk command (default: vpk)
+#   NOTRINO_KEYCHAIN        a keychain file holding the identity and the notary profile; codesign, notarytool and
+#                           vpk then read only it (CI sets it; default: the user's keychain search list)
 #   GITHUB_TOKEN            when set, authenticates vpk's download of the last release (CI sets it)
 set -euo pipefail
 
@@ -27,11 +29,14 @@ version_re='^[0-9]+\.[0-9]+\.[0-9]+$'
 
 NOTARY_PROFILE="${NOTRINO_NOTARY_PROFILE:-notrino-notary}"
 VPK="${VPK:-vpk}"
+# Passed on as ${KEYCHAIN:+--keychain "$KEYCHAIN"}: nothing when unset, one quoted path when set.
+KEYCHAIN="${NOTRINO_KEYCHAIN:-}"
 [[ "$(uname -m)" == arm64 ]] || die "releases are arm64 only; run this on Apple Silicon, not under Rosetta"
 command -v "$VPK" >/dev/null || die "'$VPK' not found (dotnet tool install -g vpk --version 1.2.161, or set VPK)"
+[[ -z "$KEYCHAIN" || -f "$KEYCHAIN" ]] || die "NOTRINO_KEYCHAIN names no keychain file: $KEYCHAIN"
 IDENTITY="${NOTRINO_SIGN_IDENTITY:-}"
 if [[ -z "$IDENTITY" ]]; then
-  IDENTITY="$(security find-identity -v -p codesigning |
+  IDENTITY="$(security find-identity -v -p codesigning ${KEYCHAIN:+"$KEYCHAIN"} |
     sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -n1 || true)"
   [[ -n "$IDENTITY" ]] || die "no 'Developer ID Application:' codesigning identity found (or set NOTRINO_SIGN_IDENTITY)"
 fi
@@ -75,7 +80,7 @@ fi
 "$VPK" pack --yes --skip-updates -u Notrino -v "$VERSION" -p "$APP" -e notrino --packTitle "Nōtrino" \
   --signAppIdentity "$IDENTITY" \
   --signEntitlements "$ROOT/crates/notrino/assets/notrino.entitlements" \
-  --notaryProfile "$NOTARY_PROFILE" \
+  --notaryProfile "$NOTARY_PROFILE" ${KEYCHAIN:+--keychain "$KEYCHAIN"} \
   --releaseNotes "$DIST/notes.md" \
   -o "$VELOPACK"
 
@@ -86,16 +91,22 @@ PACKED_APP="$(find "$PORTABLE" -maxdepth 1 -name '*.app' -type d)"
 [[ -n "$PACKED_APP" && -d "$PACKED_APP" ]] || die "Notrino-osx-Portable.zip doesn't hold exactly one .app"
 notrino_dmg "$PACKED_APP" "$DMG"
 
-# 7. Sign, notarize and staple the DMG. A submission that fails, times out or isn't Accepted stops here, naming the
-# command that prints Apple's log of it.
-codesign --sign "$IDENTITY" --timestamp "$DMG"
+# 7. Sign, notarize and staple the DMG. A submission whose status isn't Accepted (failed, timed out, Invalid) stops
+# here, with Apple's log of it when there is one.
+codesign --sign "$IDENTITY" ${KEYCHAIN:+--keychain "$KEYCHAIN"} --timestamp "$DMG"
 status=0
-submitted="$(xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait --timeout 1h 2>&1 |
-  tee /dev/stderr)" || status=$?
-if [[ "$status" -ne 0 || "$submitted" != *"status: Accepted"* ]]; then
-  submission="$(awk '$1 == "id:" { print $2; exit }' <<<"$submitted")"
-  echo "Apple's log: xcrun notarytool log ${submission:-<submission id>} --keychain-profile $NOTARY_PROFILE" >&2
-  die "the DMG's notarization failed, timed out or wasn't accepted"
+submitted="$(xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" ${KEYCHAIN:+--keychain "$KEYCHAIN"} \
+  --wait --timeout 1h --output-format json)" || status=$?
+printf '%s\n' "$submitted"
+result="$(plutil -extract status raw -o - - <<<"$submitted" 2>/dev/null || true)"
+if [[ "$status" -ne 0 || "$result" != Accepted ]]; then
+  submission="$(plutil -extract id raw -o - - <<<"$submitted" 2>/dev/null || true)"
+  if [[ -n "$submission" ]]; then
+    echo "Apple's log (xcrun notarytool log $submission --keychain-profile $NOTARY_PROFILE):" >&2
+    xcrun notarytool log "$submission" --keychain-profile "$NOTARY_PROFILE" ${KEYCHAIN:+--keychain "$KEYCHAIN"} >&2 ||
+      echo "(no log yet; run that command again later)" >&2
+  fi
+  die "the DMG wasn't notarized (status: ${result:-none}, notarytool exit $status)"
 fi
 xcrun stapler staple "$DMG"
 
