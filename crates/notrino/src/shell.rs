@@ -51,6 +51,8 @@ pub trait Host {
     fn hide_viewer(&mut self);
     /// Gives the shown browse window the keyboard again, where it is.
     fn focus_browse(&mut self);
+    /// Checks for a newer Nōtrino now, whatever the setting says (`UpdateCtl::check_now`).
+    fn check_for_updates(&mut self);
 }
 
 /// The window a picture was opened from.
@@ -91,6 +93,8 @@ pub enum Input {
     OpenAbout,
     /// Esc, ⌘W or the close button in the About window.
     AboutClosed,
+    /// The tray's "Check for Updates…": the About window, where the status shows, and a check now.
+    CheckForUpdates,
     /// ⌘⇧B in the panel, its footer button or ⋯ row, the tray's "Browse notes", or a `notrino://` link.
     OpenBrowse,
     /// ⌘W or the close button in the browse window.
@@ -281,17 +285,11 @@ impl Shell {
                     host.restore_front();
                 }
             }
-            // As Settings: shows or raises the About window, never touching Settings or the panel.
-            Input::OpenAbout => {
-                let opening = !self.about_open;
-                if !self.visible && !self.other_window() {
-                    host.record_front();
-                }
-                if !host.show_about() && opening {
-                    return;
-                }
-                self.about_open = true;
-                host.set_dock(self.dock());
+            Input::OpenAbout => self.open_about(host),
+            // The check runs even when the window can't show.
+            Input::CheckForUpdates => {
+                self.open_about(host);
+                host.check_for_updates();
             }
             Input::AboutClosed => {
                 if !self.about_open {
@@ -359,6 +357,19 @@ impl Shell {
             Input::PickerOpened => self.picker_open = self.visible,
             Input::PickerClosed => self.picker_open = false,
         }
+    }
+
+    /// As Settings: shows or raises the About window, never touching Settings or the panel.
+    fn open_about(&mut self, host: &mut impl Host) {
+        let opening = !self.about_open;
+        if !self.visible && !self.other_window() {
+            host.record_front();
+        }
+        if !host.show_about() && opening {
+            return;
+        }
+        self.about_open = true;
+        host.set_dock(self.dock());
     }
 
     /// The keyboard left the app: in Hide on click away the panel hides (once a save running ends), and focus stays
@@ -532,6 +543,9 @@ mod tests {
         }
         fn focus_browse(&mut self) {
             self.calls.push("focus_browse");
+        }
+        fn check_for_updates(&mut self) {
+            self.calls.push("check_for_updates");
         }
     }
 
@@ -1015,6 +1029,23 @@ mod tests {
         h.calls.clear();
         s.handle(Input::AboutClosed, &mut h);
         assert!(h.calls.is_empty(), "nothing to close");
+    }
+
+    /// The tray's Check for Updates… opens the About window as About Nōtrino does (or raises it), then checks; a window
+    /// that can't show still checks.
+    #[test]
+    fn check_for_updates_opens_about_and_checks() {
+        let (mut s, mut h) = (Shell::new(WindowBehavior::Normal), FakeHost::default());
+        s.handle(Input::CheckForUpdates, &mut h);
+        assert_eq!(h.calls, ["record_front", "show_about", "dock:Regular", "check_for_updates"]);
+        assert!(s.about_open);
+        h.calls.clear();
+        s.handle(Input::CheckForUpdates, &mut h);
+        assert_eq!(h.calls, ["show_about", "dock:Regular", "check_for_updates"], "a raise");
+        let (mut s, mut h) = (Shell::new(WindowBehavior::Normal), FakeHost { show_fails: true, ..Default::default() });
+        s.handle(Input::CheckForUpdates, &mut h);
+        assert_eq!(h.calls, ["record_front", "show_about", "check_for_updates"]);
+        assert!(!s.about_open);
     }
 
     #[test]

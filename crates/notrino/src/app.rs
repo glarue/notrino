@@ -14,7 +14,7 @@ use raw_window_handle::HasWindowHandle;
 use slint::winit_030::winit::event::WindowEvent as WinitEvent;
 use slint::winit_030::EventResult;
 use slint::ComponentHandle;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use notrino_core::pages::PageUri;
@@ -50,6 +50,7 @@ use crate::settings::ledger::LedgerCtl;
 use crate::settings::SettingsStore;
 use crate::trace;
 use crate::trash_wait::TrashNews;
+use crate::update::ctl::{status_action, status_line, UpdateCtl};
 use crate::viewer::ctl::{Graphics, ViewerCtl};
 use crate::viewer::ViewPicture;
 use crate::{attach, capture, linkpick, placement, EditorBridge, PanelWindow, PictureChip};
@@ -73,6 +74,8 @@ struct AppHost {
     browse: Rc<BrowseCtl>,
     /// The About window: Settings' twin (`SettingsCtl::attach_about_window`), centered on every fresh show.
     about_win: crate::AboutWindow,
+    /// The updater, whose status the About card shows.
+    update: Rc<UpdateCtl>,
     /// Where the state file has the browse window (read when the host is built, written when a hide moves it): its
     /// first show of a run puts it back there.
     browse_frame: Option<crate::statefile::WinFrame>,
@@ -267,6 +270,10 @@ impl Host for AppHost {
         if let Err(e) = self.about_win.hide() {
             log::warn!("about window failed to hide: {e}");
         }
+    }
+
+    fn check_for_updates(&mut self) {
+        self.update.check_now();
     }
 
     /// As `show_settings`: a raise brings it back to the front as it was; a fresh show starts on Today
@@ -819,6 +826,9 @@ impl crate::settings::Apply for AppApply {
         // The browse window's rows, open or not, at once.
         if let Some(b) = BROWSE.with(|b| b.borrow().clone()) {
             b.set_row_pictures(s.row_pictures);
+        }
+        if let Some(u) = UPDATES.with(|u| u.borrow().clone()) {
+            u.set_auto(s.check_updates);
         }
         let (behavior, position) = (s.window_behavior, s.panel_position);
         // Deferred when the app is busy (a reload while Settings opens, inside `pump`).
@@ -1489,6 +1499,8 @@ thread_local! {
     static BROWSE: RefCell<Option<Rc<BrowseCtl>>> = const { RefCell::new(None) };
     /// The picture viewer's ctl, as `BROWSE` holds the browse window's.
     static VIEWER: RefCell<Option<Rc<ViewerCtl>>> = const { RefCell::new(None) };
+    /// The updater (`connect_updates`), which a change of the `check_updates` setting reaches (`AppApply::apply`).
+    static UPDATES: RefCell<Option<Rc<UpdateCtl>>> = const { RefCell::new(None) };
     /// Polls the stalled lines (`service::poll_stalled`) while one is listed (`stall_poll`).
     static STALL_TIMER: slint::Timer = slint::Timer::default();
 }
@@ -3941,36 +3953,87 @@ fn tray_icon_image() -> Icon {
 }
 
 /// The menu-bar menu, top to bottom: each item's title and the input it raises.
-fn tray_items() -> [(String, Input); 5] {
+fn tray_items() -> [(String, Input); 6] {
     [
         ("New note".into(), Input::TrayNewNote),
         ("Browse notes".into(), Input::OpenBrowse),
         (format!("About {}", crate::DISPLAY_NAME), Input::OpenAbout),
+        ("Check for Updates…".into(), Input::CheckForUpdates),
         ("Settings…".into(), Input::OpenSettings),
         (format!("Quit {}", crate::DISPLAY_NAME), Input::Quit),
     ]
 }
 
-fn build_tray() -> Result<TrayIcon, String> {
+/// What a menu-bar menu item raises, by its id: read on any thread (`MenuEvent`'s handler), so an item added later
+/// routes once its id is pushed here.
+type TrayRoutes = Arc<std::sync::Mutex<Vec<(MenuId, Input)>>>;
+
+/// The menu-bar icon and its menu, kept for the app's life so items can be added and removed while it runs
+/// (`Menu::insert`, `Menu::remove`): each item with the input it raises, in menu order, and the routes the menu's
+/// handler reads.
+pub(crate) struct Tray {
+    pub(crate) icon: TrayIcon,
+    #[allow(dead_code)] // held for items added and removed while the app runs
+    pub(crate) menu: Menu,
+    #[allow(dead_code)] // held for items added and removed while the app runs
+    pub(crate) items: Vec<(MenuItem, Input)>,
+    #[allow(dead_code)] // held for items added and removed while the app runs
+    pub(crate) routes: TrayRoutes,
+}
+
+fn build_tray() -> Result<Tray, String> {
     let menu = Menu::new();
     let items: Vec<(MenuItem, Input)> = tray_items().into_iter().map(|(title, i)| (MenuItem::new(&title, true, None), i)).collect();
     for (item, _) in &items {
         menu.append(item).map_err(|e| e.to_string())?;
     }
-    let routes: Vec<_> = items.iter().map(|(item, i)| (item.id().clone(), *i)).collect();
+    let routes: TrayRoutes = Arc::new(std::sync::Mutex::new(items.iter().map(|(item, i)| (item.id().clone(), *i)).collect()));
+    let r = routes.clone();
     // Any thread: the Ctl settings hook is the main thread's, so Settings opens through the dispatch queue.
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-        if let Some(&(_, i)) = routes.iter().find(|(id, _)| *id == e.id) {
+        let raised = r.lock().ok().and_then(|r| r.iter().find(|(id, _)| *id == e.id).map(|&(_, i)| i));
+        if let Some(i) = raised {
             dispatch_later(i);
         }
     }));
-    let builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(crate::DISPLAY_NAME);
+    let builder = TrayIconBuilder::new().with_menu(Box::new(menu.clone())).with_tooltip(crate::DISPLAY_NAME);
     // macOS draws a template from its alpha alone, tinted for the menu bar and its highlight.
     #[cfg(target_os = "macos")]
     let builder = builder.with_icon_templated(tray_icon_image());
     #[cfg(not(target_os = "macos"))]
     let builder = builder.with_icon(tray_icon_image());
-    builder.build().map_err(|e| e.to_string())
+    let icon = builder.build().map_err(|e| e.to_string())?;
+    Ok(Tray { icon, menu, items, routes })
+}
+
+/// Shows `u`'s status in `sc`'s About card (and the About window's), now and at every change; the card's button runs
+/// what the status offers (`UpdateCtl::act`), and a change of the `check_updates` setting reaches `u` (`UPDATES`).
+pub(crate) fn connect_updates(u: &Rc<UpdateCtl>, sc: &Rc<SettingsCtl>) {
+    let show = {
+        let sc = Rc::downgrade(sc);
+        move |s: &crate::update::Status| {
+            if let Some(sc) = sc.upgrade() {
+                sc.set_update(&status_line(s), status_action(s));
+            }
+        }
+    };
+    show(&u.status());
+    u.on_change(show);
+    let w = Rc::downgrade(u);
+    sc.set_update_action_hook(move || {
+        if let Some(u) = w.upgrade() {
+            u.act();
+        }
+    });
+    UPDATES.with(|x| *x.borrow_mut() = Some(u.clone()));
+}
+
+/// This run's updater: Velopack's (none in a development build), for the bundle where it runs (outside a bundle,
+/// where it is), its record beside `settings.toml`, checking on its own as the setting says.
+fn updater(st: &AppState) -> Rc<UpdateCtl> {
+    use crate::update::place::{classify, MacProbe, Placement};
+    let placement = crate::platform::app_paths().bundle.as_deref().map_or(Placement::Writable, |b| classify(b, &MacProbe));
+    UpdateCtl::new(crate::update::velo::velopack_backend(), placement, crate::update::record::path(), st.settings.get().check_updates)
 }
 
 /// Routes a press of either global shortcut (any thread; once per run: global-hotkey keeps the first handler). Only
@@ -4251,6 +4314,10 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
     // This app's facts in the About section, and the About window as its twin (each show fills it again).
     sc.set_about(about_info(&st));
     sc.attach_about_window(&about_win);
+    // The updater: its status in both About cards, its first look a minute from now.
+    let update = updater(&st);
+    connect_updates(&update, &sc);
+    update.start();
     connect_system_appearance(&ctl, &panel, &sc);
     // The tray is built later (once the NSWindow exists); toasts reach it through this slot.
     let toaster = Rc::new(RefCell::new(None::<crate::toast::Toaster>));
@@ -4329,7 +4396,7 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
         viewer_win.show()?;
     }
 
-    let keep = Rc::new(RefCell::new(None::<(PanelWindow, Option<TrayIcon>)>));
+    let keep = Rc::new(RefCell::new(None::<(PanelWindow, Option<Tray>)>));
     let keep2 = keep.clone();
     let st2 = st.clone();
     let p2 = panel.clone_strong();
@@ -4341,6 +4408,7 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
     let v2 = viewer.clone();
     let b2 = browse.clone();
     let sc2 = sc.clone();
+    let up2 = update.clone();
     let hk2 = hotkeys.clone();
     let ts2 = tray_switch.clone();
     // The NSWindows appear a little after the loop starts: poll until the panel's and (macOS) the viewer's window
@@ -4404,6 +4472,7 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
                     browse_win: bw2.clone_strong(),
                     browse: b2.clone(),
                     about_win: aw2.clone_strong(),
+                    update: up2.clone(),
                     browse_frame: saved.browse.and_then(|b| b.frame),
                     browse_placed: false,
                     viewer_win: vw2.clone_strong(),
@@ -4423,7 +4492,8 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
         // Built whatever the icon switch says, and hidden at once when the switch is off and there is no fallback (no
         // flash while the shortcuts attach); the sync below shows it again if Open Nōtrino turns out to be broken.
         let tray = build_tray().map_err(|e| log::warn!("tray failed: {e}")).ok();
-        if let Some(t) = tray.clone() {
+        let icon = tray.as_ref().map(|t| t.icon.clone());
+        if let Some(t) = icon.clone() {
             ts2.set_sink(move |on| {
                 if let Err(e) = t.set_visible(on) {
                     log::warn!("couldn't {} the menu-bar icon: {e}", if on { "show" } else { "hide" });
@@ -4433,7 +4503,7 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
         ts2.sync_unattached(&settings, st2.forces_icon());
         // A degraded toast holds a switched-off icon on until it ends.
         let ts = ts2.clone();
-        *toaster.borrow_mut() = Some(crate::toast::Toaster::new(tray.clone(), Rc::new(move |on| ts.hold(on))));
+        *toaster.borrow_mut() = Some(crate::toast::Toaster::new(icon, Rc::new(move |on| ts.hold(on))));
         // Drafts waiting in memory pin their warning on the icon, held on, until they are written.
         let pin = toaster.clone();
         ctl2.set_waiting_sink(move |line| {
@@ -10837,16 +10907,17 @@ pub(crate) mod key_tests {
         assert_eq!(w.ctl.nav.note_base_hash(), Some(file_hash()));
     }
 
-    /// The menu-bar menu: New note, Browse notes, About Nōtrino just above Settings…, then Quit. About Nōtrino goes
-    /// through the Shell to the About window (`AppHost::show_about`) and leaves Settings alone: it isn't shown, and its
-    /// Ledger stays at the top.
+    /// The menu-bar menu: New note, Browse notes, About Nōtrino, Check for Updates… just above Settings…, then Quit.
+    /// About Nōtrino goes through the Shell to the About window (`AppHost::show_about`) and leaves Settings alone: it
+    /// isn't shown, and its Ledger stays at the top. Check for Updates… opens the About window too, and checks
+    /// (`AppHost::check_for_updates`).
     #[test]
     fn the_menu_bar_about_opens_the_about_window() {
         let items = tray_items();
         let labels: Vec<&str> = items.iter().map(|(l, _)| l.as_str()).collect();
-        assert_eq!(labels, ["New note", "Browse notes", "About Nōtrino", "Settings…", "Quit Nōtrino"]);
+        assert_eq!(labels, ["New note", "Browse notes", "About Nōtrino", "Check for Updates…", "Settings…", "Quit Nōtrino"]);
         let inputs: Vec<Input> = items.iter().map(|&(_, i)| i).collect();
-        assert_eq!(inputs, [Input::TrayNewNote, Input::OpenBrowse, Input::OpenAbout, Input::OpenSettings, Input::Quit]);
+        assert_eq!(inputs, [Input::TrayNewNote, Input::OpenBrowse, Input::OpenAbout, Input::CheckForUpdates, Input::OpenSettings, Input::Quit]);
         /// The windows' side of `AppHost`: what shows and hides.
         struct Windows(Vec<&'static str>);
         impl Host for Windows {
@@ -10899,6 +10970,9 @@ pub(crate) mod key_tests {
                 self.0.push("hide_viewer");
             }
             fn focus_browse(&mut self) {}
+            fn check_for_updates(&mut self) {
+                self.0.push("check_for_updates");
+            }
         }
         let r = crate::settings::ctl::tests::rig();
         r.win.window().set_size(slint::LogicalSize::new(860.0, 600.0));
@@ -10906,6 +10980,10 @@ pub(crate) mod key_tests {
         let mut host = Windows(Vec::new());
         Shell::new(notrino_core::WindowBehavior::Normal).handle(inputs[2], &mut host);
         assert_eq!(host.0, ["show_about"]);
+        assert_eq!(r.win.get_ledger_scroll(), 0.0, "Settings stays at the top");
+        let mut host = Windows(Vec::new());
+        Shell::new(notrino_core::WindowBehavior::Normal).handle(inputs[3], &mut host);
+        assert_eq!(host.0, ["show_about", "check_for_updates"]);
         assert_eq!(r.win.get_ledger_scroll(), 0.0, "Settings stays at the top");
     }
 

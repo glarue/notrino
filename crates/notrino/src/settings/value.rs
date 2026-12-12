@@ -155,6 +155,7 @@ pub fn read(s: &Settings, slot: Mode, id: &str) -> Option<String> {
         "precapture" => b(s.precapture),
         "ocr_enabled" => b(s.ocr_enabled),
         "spell_check" => b(s.spell_check),
+        "check_updates" => b(s.check_updates),
         "appearance.palette" => s.appearance.palette.clone(),
         "appearance.mode" => name(s.appearance.mode, &MODE),
         "appearance.reduce_motion" => name(s.appearance.reduce_motion, &REDUCE),
@@ -219,6 +220,7 @@ pub fn write(s: &mut Settings, slot: Mode, id: &str, raw: &str) -> Result<(), Se
                 "precapture" => s.precapture = v,
                 "ocr_enabled" => s.ocr_enabled = v,
                 "spell_check" => s.spell_check = v,
+                "check_updates" => s.check_updates = v,
                 "haptic" => s.haptic = Some(v),
                 _ => return Err(SetError::UnknownId),
             }
@@ -293,6 +295,7 @@ pub fn clear(s: &mut Settings, slot: Mode, id: &str) -> Result<(), SetError> {
         "precapture" => s.precapture = def.precapture,
         "ocr_enabled" => s.ocr_enabled = def.ocr_enabled,
         "spell_check" => s.spell_check = def.spell_check,
+        "check_updates" => s.check_updates = def.check_updates,
         "appearance.palette" => s.appearance.palette = def.appearance.palette,
         "appearance.mode" => s.appearance.mode = def.appearance.mode,
         "appearance.reduce_motion" => s.appearance.reduce_motion = def.appearance.reduce_motion,
@@ -334,6 +337,22 @@ mod tests {
         assert_eq!(s.note_opens_at, notrino_core::NoteOpensAt::Top, "a bad value leaves it");
         clear(&mut s, Mode::Dark, "note_opens_at").unwrap();
         assert_eq!(s.note_opens_at, notrino_core::NoteOpensAt::End);
+    }
+
+    /// `check_updates` reads `true` by default, takes `false` (kept as `check_updates = false` in settings.toml), and
+    /// its reset puts `true` back.
+    #[test]
+    fn check_updates_reads_true_takes_false_and_resets_to_true() {
+        let mut s = Settings::default();
+        assert_eq!(read(&s, Mode::Dark, "check_updates").unwrap(), "true");
+        write(&mut s, Mode::Dark, "check_updates", "false").unwrap();
+        assert_eq!((s.check_updates, read(&s, Mode::Dark, "check_updates").unwrap().as_str()), (false, "false"));
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert!(text.contains("check_updates = false"), "{text}");
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), s);
+        assert!(matches!(write(&mut s, Mode::Dark, "check_updates", "yes"), Err(SetError::BadValue(_))));
+        clear(&mut s, Mode::Dark, "check_updates").unwrap();
+        assert!(s.check_updates);
     }
 
     #[test]

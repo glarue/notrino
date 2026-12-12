@@ -325,6 +325,9 @@ pub struct Settings {
     /// Where a long note opened from the list first shows: `"end"` (default) or `"top"`.
     #[serde(default)]
     pub note_opens_at: NoteOpensAt,
+    /// Check for a newer Nōtrino about a minute after launch and then every day. "Check for Updates…" works either way.
+    #[serde(default = "default_check_updates")]
+    pub check_updates: bool,
     // Tables after scalars.
     #[serde(default, deserialize_with = "lenient_appearance")]
     pub appearance: Appearance,
@@ -361,6 +364,9 @@ fn default_menu_bar_icon() -> bool {
 fn default_spell_check() -> bool {
     true
 }
+fn default_check_updates() -> bool {
+    true
+}
 
 impl Default for Settings {
     fn default() -> Self {
@@ -386,6 +392,7 @@ impl Default for Settings {
             mark_place: MarkPlace::Corner,
             row_pictures: RowPictures::Thumbnail,
             note_opens_at: NoteOpensAt::End,
+            check_updates: default_check_updates(),
             appearance: Appearance::default(),
         }
     }
@@ -421,6 +428,7 @@ fn shape(ours: &Settings) -> Settings {
         mark_place: d.mark_place,
         row_pictures: d.row_pictures,
         note_opens_at: d.note_opens_at,
+        check_updates: d.check_updates,
         appearance: Appearance {
             palette: a.palette,
             mode: a.mode,
@@ -864,6 +872,7 @@ mod tests {
             mark_place: MarkPlace::Corner,
             row_pictures: RowPictures::Thumbnail,
             note_opens_at: NoteOpensAt::End,
+            check_updates: true,
             appearance: Appearance::default(),
         }
     }
@@ -883,7 +892,7 @@ mod tests {
     fn roundtrip_save_load() {
         let d = tempdir().unwrap();
         let p = d.path().join("sub/settings.toml");
-        let s = Settings { root: "/tmp/x".into(), hotkey: "Alt+K".into(), drafts_keep: 3, drafts_days: 2, deleted_days: 5, screenshot_default: true, ocr_enabled: false, hotkey_screenshot: "Alt+S".into(), precapture: false, after_save_earlier: AfterSave::List, panel_position: PanelPosition::Remember, window_behavior: WindowBehavior::AlwaysOnTop, max_list_h: 300, results_placement: Some(ResultsPlacement::Push), haptic: Some(false), scrub_speed: Some(4), menu_bar_icon: false, spell_check: false, mark_place: MarkPlace::Footer, row_pictures: RowPictures::Glyph, note_opens_at: NoteOpensAt::Top, appearance: Appearance::default() };
+        let s = Settings { root: "/tmp/x".into(), hotkey: "Alt+K".into(), drafts_keep: 3, drafts_days: 2, deleted_days: 5, screenshot_default: true, ocr_enabled: false, hotkey_screenshot: "Alt+S".into(), precapture: false, after_save_earlier: AfterSave::List, panel_position: PanelPosition::Remember, window_behavior: WindowBehavior::AlwaysOnTop, max_list_h: 300, results_placement: Some(ResultsPlacement::Push), haptic: Some(false), scrub_speed: Some(4), menu_bar_icon: false, spell_check: false, mark_place: MarkPlace::Footer, row_pictures: RowPictures::Glyph, note_opens_at: NoteOpensAt::Top, check_updates: false, appearance: Appearance::default() };
         s.save(&p).unwrap();
         assert_eq!(Settings::load(&p).unwrap(), s);
     }
@@ -1287,6 +1296,21 @@ mod tests {
         let p = d.path().join("settings.toml");
         std::fs::write(&p, "precapture = false\n").unwrap();
         assert!(Settings::load(&p).unwrap().spell_check);
+    }
+
+    /// Update checks are on by default and in a file without the key; `check_updates = false` is kept.
+    #[test]
+    fn check_updates_defaults_on_and_round_trips() {
+        assert!(Settings::default().check_updates);
+        let d = tempdir().unwrap();
+        let p = d.path().join("settings.toml");
+        std::fs::write(&p, "precapture = false\n").unwrap();
+        let mut s = Settings::load(&p).unwrap();
+        assert!(s.check_updates);
+        s.check_updates = false;
+        s.save(&p).unwrap();
+        assert!(std::fs::read_to_string(&p).unwrap().contains("check_updates = false"));
+        assert_eq!(Settings::load(&p).unwrap(), s);
     }
 
     #[test]

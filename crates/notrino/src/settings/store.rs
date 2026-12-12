@@ -967,6 +967,7 @@ pub(crate) mod tests {
             ("appearance.mode", "light"),
             ("color.bg", "#203040"),
             ("haptic", "false"),
+            ("check_updates", "false"),
         ] {
             st.set(id, v).unwrap();
         }

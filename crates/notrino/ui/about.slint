@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { AboutSlint } from "std-widgets.slint";
-import { TextButton, Tx, LinkButton } from "settings-controls.slint";
+import { TextButton, Tx, LinkButton, Switch } from "settings-controls.slint";
 
 // A place the About card lists (`settings::about`): its label, its path as shown (home as `~`, a long one cut in the
 // middle) and in full (what is read).
@@ -22,10 +22,12 @@ export struct AboutFacts {
 }
 
 // The About card: Settings' About section, and the About window's. At its head, a centered column: the wordmark and
-// the version, the build and the system. Then, left-aligned, one row per place (its label over its path, and its
-// button) and the project's page, each `row-h` apart. At its foot, Copy Info and Slint's AboutSlint. The head and the
-// foot are measured by their layouts; the rows sit at a fixed stride between them (a layout counts repeated rows only
-// once a layout pass has made them, too late for `content-h`'s first read).
+// the version, the build and the system. Then, left-aligned, the updater: its status line beside the button that fits
+// it, over the switch for automatic checks and the Release notes link. Then one row per place (its label over its
+// path, and its button) and the project's page, each `row-h` apart. At its foot, Copy Info and Slint's AboutSlint. The
+// head, the updater and the foot are measured by their layouts (the updater's rows have fixed heights, so the card
+// keeps its height whatever the status); the rows sit at a fixed stride between them (a layout counts repeated rows
+// only once a layout pass has made them, too late for `content-h`'s first read).
 export component AboutCard inherits Rectangle {
     in property <AboutFacts> facts;
     // The app's version (`CARGO_PKG_VERSION`): "Version {version}" under the wordmark.
@@ -37,17 +39,30 @@ export component AboutCard inherits Rectangle {
     // The wordmark (an image labeled "Nōtrino") and the version line are read. Off, they are decorative: Settings'
     // sidebar says them, so VoiceOver reads them once.
     in property <bool> speak-brand: false;
-    // As tall as the content lays out: the head, the rows, the foot.
-    out property <length> content-h: about-head.preferred-height + root.list-h + about-foot.preferred-height;
+    // The updater's status line (`update::ctl::status_line`; empty: none) and the button that fits it
+    // (`status_action`; empty: none), and the `check_updates` setting, which the card's switch shows.
+    in property <string> update-line;
+    in property <string> update-action;
+    in property <bool> update-auto;
+    // As tall as the content lays out: the head, the updater, the rows, the foot.
+    out property <length> content-h: about-head.preferred-height + about-update.preferred-height + root.list-h + about-foot.preferred-height;
     // A place's button (its index in `facts.places`), Copy Info, and the project's page.
     callback show(int);
     callback copy();
     callback open-link();
+    // The updater's button, its switch (the new state), and the running version's release notes.
+    callback update-action-clicked();
+    callback update-auto-changed(bool);
+    callback release-notes();
 
     // A row (a place, or the project's page) and the gap under it, at least 36 px: its two lines as the platform's font
     // lays them out (`about-row-probe`), with 8 px to spare. Then all of them.
     property <length> row-h: max(36px, about-row-probe.preferred-height + 8px);
     property <length> list-h: (root.facts.places.length + (root.facts.link != "" ? 1 : 0)) * root.row-h;
+    // The updater's status row: two lines of its 12 px text as the platform's font lays them out
+    // (`about-update-probe`), with 8 px to spare, 36 px at least. Then where the places start, under the updater.
+    property <length> update-row-h: max(36px, about-update-probe.preferred-height + 8px);
+    property <length> places-y: about-head.height + about-update.height;
     // The wordmark (`ui/brand`, a copy of `docs/brand`'s on no background) for the card's polarity, and its height over
     // its width (the viewBox's 720 × 260).
     property <image> wordmark: root.brand-dark ? @image-url("brand/wordmark-dark.svg") : @image-url("brand/wordmark-light.svg");
@@ -80,6 +95,14 @@ export component AboutCard inherits Rectangle {
             height: 0;
             text: "Ag\nAg";
             font-size: 10px;
+            accessible-role: none;
+        }
+
+        about-update-probe := Tx {
+            width: 0;
+            height: 0;
+            text: "Ag\nAg";
+            font-size: 12px;
             accessible-role: none;
         }
     }
@@ -140,9 +163,77 @@ export component AboutCard inherits Rectangle {
         }
     }
 
+    // The updater: its status line (wrapped to two lines at most, the rest elided; read in full) and the button that
+    // fits it, then the switch for automatic checks and, at the right, the running version's release notes.
+    about-update := VerticalLayout {
+        x: 16px;
+        y: about-head.height;
+        width: parent.width - 32px;
+        height: self.preferred-height;
+        spacing: 4px;
+        padding-bottom: 6px;
+        HorizontalLayout {
+            height: root.update-row-h;
+            spacing: 8px;
+            Rectangle {
+                horizontal-stretch: 1;
+                if root.update-line != "": Tx {
+                    width: parent.width;
+                    height: parent.height;
+                    text: root.update-line;
+                    font-size: 12px;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    accessible-role: text;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                if root.update-action != "": TextButton {
+                    text: root.update-action;
+                    clicked => {
+                        root.update-action-clicked();
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            height: 24px;
+            spacing: 8px;
+            cross-axis-alignment: center;
+            Switch {
+                on: root.update-auto;
+                label: "Automatically check for updates";
+                toggled(on) => {
+                    root.update-auto-changed(on);
+                }
+            }
+
+            Tx {
+                text: "Automatically check for updates";
+                font-size: 12px;
+                accessible-role: none;
+            }
+
+            Rectangle {
+                horizontal-stretch: 1;
+            }
+
+            LinkButton {
+                text: "Release notes";
+                clicked => {
+                    root.release-notes();
+                }
+            }
+        }
+    }
+
     for p[i] in root.facts.places: HorizontalLayout {
         x: 16px;
-        y: about-head.height + i * root.row-h;
+        y: root.places-y + i * root.row-h;
         width: parent.width - 32px;
         height: root.row-h - 4px;
         spacing: 8px;
@@ -182,7 +273,7 @@ export component AboutCard inherits Rectangle {
     // The project's page, after the places: its label over the link (the URL without `https://`).
     if root.facts.link != "": VerticalLayout {
         x: 16px;
-        y: about-head.height + root.facts.places.length * root.row-h;
+        y: root.places-y + root.facts.places.length * root.row-h;
         width: parent.width - 32px;
         height: root.row-h - 4px;
         alignment: center;
@@ -205,7 +296,7 @@ export component AboutCard inherits Rectangle {
 
     about-foot := VerticalLayout {
         x: 0;
-        y: about-head.height + root.list-h;
+        y: root.places-y + root.list-h;
         width: parent.width;
         height: self.preferred-height;
         padding: 16px;
@@ -271,17 +362,24 @@ export component AboutWindow inherits Window {
     callback close-requested();
     // ⌘Q.
     callback quit();
-    // The card's facts (`settings::about::about_facts`), its "Copied" (shown while it isn't empty) and the app's
-    // version (`CARGO_PKG_VERSION`), as the Settings window has them.
+    // The card's facts (`settings::about::about_facts`), its "Copied" (shown while it isn't empty), the app's version
+    // (`CARGO_PKG_VERSION`) and the updater's line, button and setting, as the Settings window has them.
     in property <AboutFacts> about;
     in property <string> about-flash;
     in property <string> version;
+    in property <string> update-line;
+    in property <string> update-action;
+    in property <bool> update-auto;
     // The window wears dark tokens (`SettingsCtl`, as for Settings): the wordmark takes its light-ink variant.
     in property <bool> brand-dark: true;
-    // A place's button (its index in `about.places`), Copy Info, and the project's page.
+    // A place's button (its index in `about.places`), Copy Info, the project's page, the updater's button and switch,
+    // and the release notes.
     callback about-show(int);
     callback about-copy();
     callback about-open-link();
+    callback update-action-clicked();
+    callback update-auto-changed(bool);
+    callback about-release-notes();
 
     // Gives the window's key handling the keyboard (on every show).
     public function focus-root() {
@@ -313,6 +411,9 @@ export component AboutWindow inherits Window {
             flash: root.about-flash;
             brand-dark: root.brand-dark;
             speak-brand: true;
+            update-line: root.update-line;
+            update-action: root.update-action;
+            update-auto: root.update-auto;
             show(i) => {
                 root.about-show(i);
             }
@@ -321,6 +422,15 @@ export component AboutWindow inherits Window {
             }
             open-link => {
                 root.about-open-link();
+            }
+            update-action-clicked => {
+                root.update-action-clicked();
+            }
+            update-auto-changed(on) => {
+                root.update-auto-changed(on);
+            }
+            release-notes => {
+                root.about-release-notes();
             }
         }
     }

@@ -412,18 +412,26 @@ export component SettingsWindow inherits Window {
     in property <[length]> row-y;
     in property <length> content-h;
     in property <length> header-h: 52px;
-    // About's section, the last (display-only: no setting), from Rust: its top. Its card (`AboutCard`) runs from under
-    // its header to the end of the content, as tall as the card's content lays out (`about-card-h`, which Rust lays the
-    // Ledger out with). Its facts come from `settings::about::about_facts`. `about-flash` ("Copied") shows beside Copy
-    // Info while it isn't empty.
+    // About's section, the last (no rows: its one setting is its card's switch), from Rust: its top. Its card
+    // (`AboutCard`) runs from under its header to the end of the content, as tall as the card's content lays out
+    // (`about-card-h`, which Rust lays the Ledger out with). Its facts come from `settings::about::about_facts`.
+    // `about-flash` ("Copied") shows beside Copy Info while it isn't empty.
     in property <length> about-y;
     in property <AboutFacts> about;
     in property <string> about-flash;
     out property <length> about-card-h: about-card.content-h;
-    // A place's button (its index in `about.places`), Copy Info, and the project's page.
+    // The card's updater: its status line and button (`update::ctl`), and the `check_updates` setting its switch shows.
+    in property <string> update-line;
+    in property <string> update-action;
+    in property <bool> update-auto;
+    // A place's button (its index in `about.places`), Copy Info, the project's page, the updater's button and switch,
+    // and the release notes.
     callback about-show(int);
     callback about-copy();
     callback about-open-link();
+    callback update-action-clicked();
+    callback update-auto-changed(bool);
+    callback about-release-notes();
     // The window wears dark tokens (`SettingsCtl::color_window`): the brand images take their light-ink variant.
     in property <bool> brand-dark: true;
     // The app's version (`CARGO_PKG_VERSION`), from Rust: "Version {version}" at the index's foot and in the About card.
@@ -600,6 +608,16 @@ export component SettingsWindow inherits Window {
                         border-color: Theme.tip-border;
                     }
 
+                    // Under the rows and About's card: a click on any empty spot of the list takes the keyboard from a
+                    // text field.
+                    TouchArea {
+                        width: ledger.visible-width;
+                        height: root.content-h;
+                        clicked => {
+                            root.focus-root();
+                        }
+                    }
+
                     // About's card (its section's inset group above draws its ground), from under its header to the end.
                     // Its wordmark and version are decorative here: the sidebar's foot says them, so VoiceOver reads them
                     // once.
@@ -612,6 +630,9 @@ export component SettingsWindow inherits Window {
                         version: root.version;
                         flash: root.about-flash;
                         brand-dark: root.brand-dark;
+                        update-line: root.update-line;
+                        update-action: root.update-action;
+                        update-auto: root.update-auto;
                         show(i) => {
                             root.about-show(i);
                         }
@@ -621,14 +642,14 @@ export component SettingsWindow inherits Window {
                         open-link => {
                             root.about-open-link();
                         }
-                    }
-
-                    // Under the rows: a click on any empty spot of the list takes the keyboard from a text field.
-                    TouchArea {
-                        width: ledger.visible-width;
-                        height: root.content-h;
-                        clicked => {
-                            root.focus-root();
+                        update-action-clicked => {
+                            root.update-action-clicked();
+                        }
+                        update-auto-changed(on) => {
+                            root.update-auto-changed(on);
+                        }
+                        release-notes => {
+                            root.about-release-notes();
                         }
                     }
 

@@ -1,0 +1,646 @@
+//! `UpdateCtl`: the updater on the UI thread. While the `check_updates` setting is on, it checks the feed about a
+//! minute after launch and then whenever a day has passed since the last check (`update::due`, by the wall clock),
+//! looking every `TICK`; "Check for Updates…" checks at any time. A check that finds a newer version downloads it, and
+//! the update is then ready for a restart. The backend's calls run on a worker thread, and what they give lands back
+//! here through the event loop (`slint::invoke_from_event_loop`). Each change of status goes to whoever listens
+//! (`on_change`), worded for the About card by `status_line` and `status_action`.
+
+use std::cell::{Cell, RefCell};
+use std::panic::{self, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::rc::{Rc, Weak};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime};
+
+use super::place::Placement;
+use super::{due, record, Backend, Status, FIRST_CHECK_DELAY, TICK};
+
+/// The reason a backend call gives when it panicked.
+const STOPPED: &str = "the updater stopped unexpectedly";
+
+/// What a job on the worker gave.
+enum Done {
+    /// The newer version on the feed, if any.
+    Checked(Result<Option<String>, String>),
+    /// The download of this version.
+    Downloaded(String, Result<(), String>),
+}
+
+/// The wall clock (`SystemTime::now`, or a test's).
+type Clock = Rc<dyn Fn() -> SystemTime>;
+type Listener = Rc<dyn Fn(&Status)>;
+
+thread_local! {
+    /// The `UpdateCtl`s on this thread (the app's one, on the UI thread), for what the worker gives to land in
+    /// (`land_all`).
+    static LIVE: RefCell<Vec<Weak<UpdateCtl>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The About card's button for a status (`action`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Check for Updates: `UpdateCtl::check_now`.
+    Check,
+    /// Move to Applications: `UpdateCtl::move_to_applications`.
+    MoveToApplications,
+    /// Restart to Update: `UpdateCtl::restart_to_update`.
+    Restart,
+}
+
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::Check => "Check for Updates",
+            Action::MoveToApplications => "Move to Applications",
+            Action::Restart => "Restart to Update",
+        }
+    }
+}
+
+/// The button the About card shows for `s`, if any: Check for Updates when a check can start, Move to Applications
+/// where a move would let updates apply, Restart to Update once an update is ready.
+pub fn action(s: &Status) -> Option<Action> {
+    match s {
+        Status::Idle | Status::UpToDate { .. } | Status::Failed(_) => Some(Action::Check),
+        Status::Paused(Placement::DiskImage | Placement::Translocated { .. }) => Some(Action::MoveToApplications),
+        Status::Ready(_) => Some(Action::Restart),
+        Status::Off | Status::Paused(Placement::ReadOnly | Placement::Writable) | Status::Checking | Status::Downloading(_) => None,
+    }
+}
+
+/// The About card's button label for `s` (`action`); empty for none.
+pub fn status_action(s: &Status) -> &'static str {
+    action(s).map_or("", Action::label)
+}
+
+/// The About card's status line for `s`; empty in Idle. A check's time is local `HH:MM`, as the panel shows times. A
+/// translocated app is named by the folder its original is in ("Downloads").
+pub fn status_line(s: &Status) -> String {
+    let name = crate::DISPLAY_NAME;
+    match s {
+        Status::Off => "Updates are off in development builds.".into(),
+        Status::Paused(Placement::DiskImage) => format!("Updates are paused: {name} is running from the disk image."),
+        Status::Paused(Placement::Translocated { original }) => {
+            let folder = original.parent().map(|p| p.file_name().map_or_else(|| p.display().to_string(), |f| f.to_string_lossy().into_owned()));
+            format!("Updates are paused: {name} is running from {}.", folder.unwrap_or_default())
+        }
+        Status::Paused(Placement::ReadOnly) => format!("Updates are paused: {name} can't change its own folder."),
+        // Never made: a writable app isn't paused.
+        Status::Paused(Placement::Writable) | Status::Idle => String::new(),
+        Status::Checking => "Checking for updates…".into(),
+        Status::UpToDate { at } => format!("Up to date · checked at {}", chrono::DateTime::<chrono::Local>::from(*at).format("%H:%M")),
+        Status::Downloading(v) => format!("Downloading {name} {v}…"),
+        Status::Ready(v) => format!("{name} {v} is ready."),
+        Status::Failed(why) => format!("Couldn't update: {why}"),
+    }
+}
+
+/// The updater, on the UI thread; the app host owns it beside `SettingsCtl`. Without a backend (a development build)
+/// it is `Off`, and where Nōtrino can't replace itself `Paused`: neither ever asks the feed.
+pub struct UpdateCtl {
+    me: Weak<UpdateCtl>,
+    backend: Option<Arc<dyn Backend>>,
+    /// The record's file (`record::path`, beside `settings.toml`).
+    record_path: PathBuf,
+    status: RefCell<Status>,
+    /// The `check_updates` setting.
+    auto: Cell<bool>,
+    clock: Clock,
+    /// The wall-clock time this launch started (`start`), for `due`. Not an `Instant`: those stand still while the Mac
+    /// sleeps, which would make every wake look like a new launch.
+    started: Cell<SystemTime>,
+    /// When this run last asked the feed, answered or not: a failed check waits for the next due time too.
+    asked: Cell<Option<SystemTime>>,
+    /// The first look, `FIRST_CHECK_DELAY` after `start` ...
+    first: slint::Timer,
+    /// ... then one every `TICK`.
+    ticker: slint::Timer,
+    listeners: RefCell<Vec<Listener>>,
+    /// What the worker gave, waiting to land here.
+    tx: mpsc::Sender<Done>,
+    rx: mpsc::Receiver<Done>,
+    /// The worker running the job that is out, if any.
+    worker: RefCell<Option<JoinHandle<()>>>,
+}
+
+impl UpdateCtl {
+    /// The updater over `backend` (none: a development build) for an app at `placement`, its record at
+    /// `record_path`, with the `check_updates` setting `auto`. Nothing runs until `start`.
+    pub fn new(backend: Option<Arc<dyn Backend>>, placement: Placement, record_path: PathBuf, auto: bool) -> Rc<Self> {
+        Self::with_clock(backend, placement, record_path, auto, Rc::new(SystemTime::now))
+    }
+
+    /// `new`, reading the wall clock through `clock`.
+    pub(crate) fn with_clock(backend: Option<Arc<dyn Backend>>, placement: Placement, record_path: PathBuf, auto: bool, clock: Clock) -> Rc<Self> {
+        let status = match (&backend, placement) {
+            (None, _) => Status::Off,
+            (Some(_), Placement::Writable) => Status::Idle,
+            (Some(_), p) => Status::Paused(p),
+        };
+        let (tx, rx) = mpsc::channel();
+        let now = clock();
+        let u = Rc::new_cyclic(|me| UpdateCtl {
+            me: me.clone(),
+            backend,
+            record_path,
+            status: RefCell::new(status),
+            auto: Cell::new(auto),
+            clock,
+            started: Cell::new(now),
+            asked: Cell::new(None),
+            first: slint::Timer::default(),
+            ticker: slint::Timer::default(),
+            listeners: RefCell::new(Vec::new()),
+            tx,
+            rx,
+            worker: RefCell::new(None),
+        });
+        LIVE.with(|l| {
+            let mut l = l.borrow_mut();
+            l.retain(|w| w.strong_count() > 0);
+            l.push(Rc::downgrade(&u));
+        });
+        u
+    }
+
+    /// Launch, by the wall clock: the first look for a due check comes `FIRST_CHECK_DELAY` after it, then one every
+    /// `TICK`.
+    pub fn start(&self) {
+        self.started.set((self.clock)());
+        let w = self.me.clone();
+        self.first.start(slint::TimerMode::SingleShot, FIRST_CHECK_DELAY, move || with(&w, UpdateCtl::tick));
+        let w = self.me.clone();
+        self.ticker.start(slint::TimerMode::Repeated, TICK, move || with(&w, UpdateCtl::tick));
+    }
+
+    /// The `check_updates` setting changed: checks run on their own only while it is on.
+    pub fn set_auto(&self, on: bool) {
+        self.auto.set(on);
+    }
+
+    /// Check for Updates: checks now, setting or not. Nothing while a check or download is out, nor while updates are
+    /// off or paused.
+    pub fn check_now(&self) {
+        match self.status() {
+            Status::Off | Status::Paused(_) | Status::Checking | Status::Downloading(_) => {}
+            Status::Idle | Status::UpToDate { .. } | Status::Ready(_) | Status::Failed(_) => self.check(),
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        self.status.borrow().clone()
+    }
+
+    /// Runs `f` with each new status.
+    pub fn on_change(&self, f: impl Fn(&Status) + 'static) {
+        self.listeners.borrow_mut().push(Rc::new(f));
+    }
+
+    /// The About card's button: what `action` says the status offers.
+    pub fn act(&self) {
+        match action(&self.status()) {
+            Some(Action::Check) => self.check_now(),
+            Some(Action::MoveToApplications) => self.move_to_applications(),
+            Some(Action::Restart) => self.restart_to_update(),
+            None => {}
+        }
+    }
+
+    /// Move to Applications, offered while Nōtrino runs from the disk image or translocated: will copy the app into
+    /// Applications, clear its quarantine, start the copy and quit, so that updates can apply. Does nothing yet.
+    pub fn move_to_applications(&self) {}
+
+    /// Restart to Update, offered once an update is ready: will hand it to the updater, which applies it once Nōtrino
+    /// quits and starts the new version, and then quit as Quit does. Does nothing yet.
+    pub fn restart_to_update(&self) {}
+
+    /// A look for a due check (`update::due`, from the record's last check or this run's last ask, whichever is later):
+    /// only while the setting is on, and only when a check could start and no update waits for a restart.
+    fn tick(&self) {
+        if !self.auto.get() || !matches!(self.status(), Status::Idle | Status::UpToDate { .. } | Status::Failed(_)) {
+            return;
+        }
+        let now = (self.clock)();
+        let since_launch = now.duration_since(self.started.get()).unwrap_or(Duration::ZERO);
+        let last = record::load(&self.record_path).last_check.max(self.asked.get());
+        if due(last, now, since_launch) {
+            self.check();
+        }
+    }
+
+    /// Asks the feed, on the worker.
+    fn check(&self) {
+        self.asked.set(Some((self.clock)()));
+        self.set(Status::Checking);
+        self.on_worker(|b| Done::Checked(guarded(|| b.check())));
+    }
+
+    /// Runs `job` with the backend on a worker thread; what it gives lands here through the event loop (`land_all`).
+    fn on_worker(&self, job: impl FnOnce(&dyn Backend) -> Done + Send + 'static) {
+        let Some(b) = self.backend.clone() else { return };
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new().name("notrino-update".into()).spawn(move || {
+            let _ = tx.send(job(&*b));
+            let _ = slint::invoke_from_event_loop(land_all);
+        });
+        match spawned {
+            Ok(h) => *self.worker.borrow_mut() = Some(h),
+            Err(e) => {
+                log::warn!("couldn't start the update worker: {e}");
+                self.set(Status::Failed(e.to_string()));
+            }
+        }
+    }
+
+    /// Takes what the worker gave.
+    fn land(&self) {
+        while let Ok(d) = self.rx.try_recv() {
+            self.worker.borrow_mut().take();
+            self.landed(d);
+        }
+    }
+
+    /// A check that answered is recorded (`last_check`); a newer version is downloaded, and once it is, it is ready.
+    /// A failure says why.
+    fn landed(&self, d: Done) {
+        match d {
+            Done::Checked(Ok(found)) => {
+                let now = (self.clock)();
+                let rec = record::Record { last_check: Some(now), ..record::load(&self.record_path) };
+                if let Err(e) = record::save(&self.record_path, &rec) {
+                    log::warn!("couldn't write the update record {}: {e}", self.record_path.display());
+                }
+                match found {
+                    None => self.set(Status::UpToDate { at: now }),
+                    Some(v) => {
+                        self.set(Status::Downloading(v.clone()));
+                        self.on_worker(move |b| {
+                            let r = guarded(|| b.download());
+                            Done::Downloaded(v, r)
+                        });
+                    }
+                }
+            }
+            Done::Downloaded(v, Ok(())) => self.set(Status::Ready(v)),
+            Done::Checked(Err(why)) | Done::Downloaded(_, Err(why)) => {
+                log::warn!("update failed: {why}");
+                self.set(Status::Failed(why));
+            }
+        }
+    }
+
+    /// Shows `s`, telling each listener, when it is new.
+    fn set(&self, s: Status) {
+        if *self.status.borrow() == s {
+            return;
+        }
+        self.status.replace(s.clone());
+        let listeners = self.listeners.borrow().clone();
+        for f in listeners {
+            f(&s);
+        }
+    }
+
+    /// The setting as this updater has it.
+    #[cfg(test)]
+    pub(crate) fn auto(&self) -> bool {
+        self.auto.get()
+    }
+
+    /// Waits for the job out on the worker, and the ones what it gave starts, landing each as the event loop would.
+    #[cfg(test)]
+    pub(crate) fn settle(&self) {
+        loop {
+            let Some(h) = self.worker.borrow_mut().take() else { break };
+            h.join().expect("the update worker ends");
+            self.land();
+        }
+    }
+}
+
+/// Lands what the worker gave in each `UpdateCtl` on this thread (the event loop's).
+fn land_all() {
+    let live: Vec<_> = LIVE.with(|l| l.borrow().clone());
+    for u in live.iter().filter_map(Weak::upgrade) {
+        u.land();
+    }
+}
+
+/// `f`'s result; a panic in it is an error.
+fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(STOPPED.into()))
+}
+
+/// Runs `f` on the ctl behind `w`, if it is still alive.
+fn with(w: &Weak<UpdateCtl>, f: impl FnOnce(&UpdateCtl)) {
+    if let Some(u) = w.upgrade() {
+        f(&u);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fakes {
+    use super::super::Backend;
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, ThreadId};
+
+    /// A `Backend` with scripted answers: each `check` gives the next of `checks` (none left: nothing newer), each
+    /// `download` the next of `downloads` (none left: done). It logs each call with the thread it ran on.
+    pub(crate) struct FakeBackend {
+        checks: Mutex<VecDeque<Result<Option<String>, String>>>,
+        downloads: Mutex<VecDeque<Result<(), String>>>,
+        log: Mutex<Vec<(&'static str, ThreadId)>>,
+    }
+
+    impl FakeBackend {
+        pub(crate) fn new(checks: Vec<Result<Option<String>, String>>) -> Arc<FakeBackend> {
+            FakeBackend::scripted(checks, Vec::new())
+        }
+
+        pub(crate) fn scripted(checks: Vec<Result<Option<String>, String>>, downloads: Vec<Result<(), String>>) -> Arc<FakeBackend> {
+            Arc::new(FakeBackend { checks: Mutex::new(checks.into()), downloads: Mutex::new(downloads.into()), log: Mutex::new(Vec::new()) })
+        }
+
+        /// The calls so far, by name. Each ran on a worker: never on this thread, the UI thread.
+        pub(crate) fn calls(&self) -> Vec<&'static str> {
+            let ui = thread::current().id();
+            let log = self.log.lock().unwrap();
+            for (name, on) in log.iter() {
+                assert_ne!(*on, ui, "{name} ran on the UI thread");
+            }
+            log.iter().map(|(name, _)| *name).collect()
+        }
+
+        fn called(&self, name: &'static str) {
+            self.log.lock().unwrap().push((name, thread::current().id()));
+        }
+    }
+
+    impl Backend for FakeBackend {
+        fn check(&self) -> Result<Option<String>, String> {
+            self.called("check");
+            self.checks.lock().unwrap().pop_front().unwrap_or(Ok(None))
+        }
+
+        fn download(&self) -> Result<(), String> {
+            self.called("download");
+            self.downloads.lock().unwrap().pop_front().unwrap_or(Ok(()))
+        }
+
+        fn hand_off(&self, _: &[String]) -> Result<(), String> {
+            self.called("hand_off");
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fakes::FakeBackend;
+    use super::*;
+    use std::time::UNIX_EPOCH;
+    use tempfile::TempDir;
+
+    const MINUTE: Duration = Duration::from_secs(60);
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    /// The wall clock at launch.
+    fn launch() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_800_000_000)
+    }
+
+    struct Rig {
+        _d: TempDir,
+        /// The record's file.
+        path: PathBuf,
+        fake: Arc<FakeBackend>,
+        /// The wall clock the ctl reads.
+        clock: Rc<Cell<SystemTime>>,
+        u: Rc<UpdateCtl>,
+        /// Each status `on_change` reported, in order.
+        seen: Rc<RefCell<Vec<Status>>>,
+    }
+
+    /// A started `UpdateCtl` over `fake` (none: a development build) at `placement`, `auto` as the setting has it, with
+    /// its record in a temp dir and its wall clock at `launch()`.
+    fn rig_with(fake: Option<Arc<FakeBackend>>, placement: Placement, auto: bool) -> Rig {
+        crate::app::key_tests::backend();
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(record::FILE);
+        let clock = Rc::new(Cell::new(launch()));
+        let c = clock.clone();
+        let backend = fake.clone().map(|f| f as Arc<dyn Backend>);
+        let u = UpdateCtl::with_clock(backend, placement, path.clone(), auto, Rc::new(move || c.get()));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let s = seen.clone();
+        u.on_change(move |st| s.borrow_mut().push(st.clone()));
+        u.start();
+        Rig { _d: d, path, fake: fake.unwrap_or_else(|| FakeBackend::new(Vec::new())), clock, u, seen }
+    }
+
+    /// Updates on, where Nōtrino can replace itself, over a feed that answers `checks`.
+    fn rig(checks: Vec<Result<Option<String>, String>>) -> Rig {
+        rig_with(Some(FakeBackend::new(checks)), Placement::Writable, true)
+    }
+
+    impl Rig {
+        /// Lets `d` pass on the wall clock and on Slint's (its timers fire), then lands what the worker gives.
+        fn wait(&self, d: Duration) {
+            self.clock.set(self.clock.get() + d);
+            i_slint_backend_testing::mock_elapsed_time(d);
+            self.u.settle();
+        }
+
+        /// `n` hours, a tick at the end of each.
+        fn hours(&self, n: u32) {
+            for _ in 0..n {
+                self.wait(HOUR);
+            }
+        }
+
+        fn now(&self) -> SystemTime {
+            self.clock.get()
+        }
+
+        fn record(&self) -> record::Record {
+            record::load(&self.path)
+        }
+
+        fn seen(&self) -> Vec<Status> {
+            self.seen.borrow().clone()
+        }
+    }
+
+    /// Nothing is asked in the first minute after launch; at a minute, the first check.
+    #[test]
+    fn no_check_before_a_minute() {
+        let r = rig(vec![]);
+        r.wait(Duration::from_secs(59));
+        assert!(r.fake.calls().is_empty());
+        assert_eq!(r.u.status(), Status::Idle);
+        assert!(r.seen().is_empty());
+        r.wait(Duration::from_secs(1));
+        assert_eq!(r.fake.calls(), ["check"]);
+    }
+
+    /// An automatic check that finds a newer version downloads it, and then it is ready. The record keeps when the feed
+    /// answered. Nothing more is asked while it waits for a restart.
+    #[test]
+    fn auto_check_downloads_and_ends_ready() {
+        let r = rig(vec![Ok(Some("0.1.1".into()))]);
+        r.wait(MINUTE);
+        assert_eq!(r.seen(), [Status::Checking, Status::Downloading("0.1.1".into()), Status::Ready("0.1.1".into())]);
+        assert_eq!(r.fake.calls(), ["check", "download"]);
+        assert_eq!(r.record().last_check, Some(r.now()));
+        r.wait(HOUR - MINUTE);
+        r.hours(48);
+        assert_eq!(r.fake.calls(), ["check", "download"]);
+        assert_eq!(r.u.status(), Status::Ready("0.1.1".into()));
+    }
+
+    #[test]
+    fn up_to_date_when_nothing_newer() {
+        let r = rig(vec![Ok(None)]);
+        r.wait(MINUTE);
+        let at = r.now();
+        assert_eq!(r.seen(), [Status::Checking, Status::UpToDate { at }]);
+        assert_eq!(r.record().last_check, Some(at));
+        assert_eq!(r.fake.calls(), ["check"]);
+    }
+
+    /// A download that fails says why; the check before it answered, so it counts.
+    #[test]
+    fn a_failed_download_shows_why() {
+        let r = rig_with(Some(FakeBackend::scripted(vec![Ok(Some("0.1.1".into()))], vec![Err("disk full".into())])), Placement::Writable, true);
+        r.wait(MINUTE);
+        assert_eq!(r.seen(), [Status::Checking, Status::Downloading("0.1.1".into()), Status::Failed("disk full".into())]);
+        assert_eq!(r.record().last_check, Some(r.now()));
+    }
+
+    /// With the setting off, days pass without a check; Check for Updates still checks. Turned on, the next check is a
+    /// day after that one.
+    #[test]
+    fn auto_off_never_checks_but_check_now_does() {
+        let r = rig_with(Some(FakeBackend::new(vec![Ok(None), Ok(None)])), Placement::Writable, false);
+        r.wait(MINUTE);
+        r.wait(HOUR - MINUTE);
+        r.hours(48);
+        assert!(r.fake.calls().is_empty());
+        r.u.check_now();
+        assert_eq!(r.u.status(), Status::Checking);
+        r.u.settle();
+        assert_eq!(r.u.status(), Status::UpToDate { at: r.now() });
+        assert_eq!(r.fake.calls(), ["check"]);
+        r.u.set_auto(true);
+        r.hours(23);
+        assert_eq!(r.fake.calls(), ["check"], "a day after the last check");
+        r.hours(1);
+        assert_eq!(r.fake.calls(), ["check", "check"]);
+    }
+
+    /// Check for Updates while a check is out does nothing.
+    #[test]
+    fn check_now_while_checking_does_nothing() {
+        let r = rig(vec![Ok(None)]);
+        r.u.check_now();
+        r.u.check_now();
+        r.u.settle();
+        assert_eq!(r.fake.calls(), ["check"]);
+        assert_eq!(r.seen(), [Status::Checking, Status::UpToDate { at: r.now() }]);
+    }
+
+    /// A check that fails (offline) says why, and the next is a day after it, not at the next tick.
+    #[test]
+    fn a_failed_check_waits_for_the_next_due_time() {
+        let r = rig(vec![Err("offline".into())]);
+        r.wait(MINUTE);
+        assert_eq!(r.seen(), [Status::Checking, Status::Failed("offline".into())]);
+        assert_eq!(r.record().last_check, None, "only an answer counts as a check");
+        r.wait(HOUR - MINUTE);
+        r.hours(23);
+        assert_eq!(r.fake.calls(), ["check"], "no second call within the day");
+        assert_eq!(r.u.status(), Status::Failed("offline".into()));
+        r.hours(1);
+        assert_eq!(r.fake.calls(), ["check", "check"]);
+        assert_eq!(r.u.status(), Status::UpToDate { at: r.now() });
+    }
+
+    /// Launch is wall-clock time: a Mac asleep for hours after this launch's check doesn't take it for an earlier
+    /// launch's on wake (Slint's timers, like `Instant`, stand still in sleep).
+    #[test]
+    fn sleep_counts_toward_the_time_since_launch() {
+        let r = rig(vec![Ok(None), Ok(None)]);
+        r.wait(MINUTE);
+        assert_eq!(r.fake.calls(), ["check"]);
+        r.clock.set(r.now() + 5 * HOUR);
+        r.wait(HOUR - MINUTE);
+        assert_eq!(r.fake.calls(), ["check"], "this launch's check stands");
+    }
+
+    /// A development build: updates are off, and nothing is asked or recorded, Check for Updates neither.
+    #[test]
+    fn off_without_a_backend() {
+        let r = rig_with(None, Placement::Writable, true);
+        assert_eq!(r.u.status(), Status::Off);
+        r.wait(MINUTE);
+        r.hours(48);
+        r.u.check_now();
+        r.u.settle();
+        assert_eq!(r.u.status(), Status::Off);
+        assert!(r.seen().is_empty());
+        assert!(!r.path.exists(), "nothing recorded");
+    }
+
+    /// Where Nōtrino can't replace itself, updates pause: the feed is never asked, Check for Updates neither.
+    #[test]
+    fn paused_when_not_writable() {
+        for p in [Placement::DiskImage, Placement::ReadOnly, Placement::Translocated { original: "/Users/x/Downloads/Nōtrino.app".into() }] {
+            let r = rig_with(Some(FakeBackend::new(vec![Ok(Some("0.1.1".into()))])), p.clone(), true);
+            assert_eq!(r.u.status(), Status::Paused(p.clone()));
+            r.wait(MINUTE);
+            r.hours(48);
+            r.u.check_now();
+            r.u.settle();
+            assert!(r.fake.calls().is_empty(), "{p:?}");
+            assert_eq!(r.u.status(), Status::Paused(p.clone()));
+            assert!(r.seen().is_empty(), "{p:?}");
+        }
+    }
+
+    /// The About card's line and button for each status.
+    #[test]
+    fn status_copy() {
+        use chrono::TimeZone;
+        let at = SystemTime::from(chrono::Local.with_ymd_and_hms(2026, 12, 12, 9, 5, 0).unwrap());
+        let downloads: PathBuf = "/Users/x/Downloads/Nōtrino.app".into();
+        let rows = [
+            (Status::Off, "Updates are off in development builds.", ""),
+            (Status::Paused(Placement::DiskImage), "Updates are paused: Nōtrino is running from the disk image.", "Move to Applications"),
+            (Status::Paused(Placement::Translocated { original: downloads }), "Updates are paused: Nōtrino is running from Downloads.", "Move to Applications"),
+            (Status::Paused(Placement::ReadOnly), "Updates are paused: Nōtrino can't change its own folder.", ""),
+            (Status::Idle, "", "Check for Updates"),
+            (Status::Checking, "Checking for updates…", ""),
+            (Status::UpToDate { at }, "Up to date · checked at 09:05", "Check for Updates"),
+            (Status::Downloading("0.1.1".into()), "Downloading Nōtrino 0.1.1…", ""),
+            (Status::Ready("0.1.1".into()), "Nōtrino 0.1.1 is ready.", "Restart to Update"),
+            (Status::Failed("offline".into()), "Couldn't update: offline", "Check for Updates"),
+        ];
+        for (s, line, action) in rows {
+            assert_eq!((status_line(&s).as_str(), status_action(&s)), (line, action), "{s:?}");
+        }
+    }
+
+    /// The card's button does what it says: Check for Updates checks.
+    #[test]
+    fn the_action_in_idle_checks() {
+        let r = rig(vec![Ok(None)]);
+        assert_eq!(action(&r.u.status()), Some(Action::Check));
+        r.u.act();
+        assert_eq!(r.u.status(), Status::Checking);
+        r.u.settle();
+        assert_eq!(r.fake.calls(), ["check"]);
+    }
+}

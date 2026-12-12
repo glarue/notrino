@@ -113,7 +113,7 @@ pub fn about_group() -> usize {
 }
 
 /// Lays out `rows` (each its group index and height, grouped in order): a section per run of one group, `HEADER_H`
-/// plus its rows, `SECTION_GAP` apart, the first at 0; then About's section (display-only: `HEADER_H` plus its card,
+/// plus its rows, `SECTION_GAP` apart, the first at 0; then About's section (no rows: `HEADER_H` plus its card,
 /// `about_h`), `SECTION_GAP` below the last.
 pub fn layout(rows: &[(usize, f32)], about_h: f32) -> Layout {
     let mut l = Layout { row_y: Vec::with_capacity(rows.len()), ..Default::default() };

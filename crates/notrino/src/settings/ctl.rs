@@ -6,8 +6,10 @@
 //! hooks the app sets (each does nothing until then, so tests never reach a dialog, Finder or a relaunch). Reset all asks
 //! first, in a sheet over the window; closing the window, Esc or any other edit is always the same as its no. The About
 //! section shows what `set_about` was given; its buttons show a place in the file manager, copy the facts and open the
-//! project's page through hooks the app sets too. An attached About window is the Settings window's twin: the same
-//! card, facts, colors and handlers.
+//! project's page through hooks the app sets too. Its updater shows what `set_update` was given: the button runs the
+//! update action hook (the app's: `UpdateCtl::act`), the switch is the `check_updates` setting, and Release notes open
+//! through the open-URL hook. An attached About window is the Settings window's twin: the same card, facts, colors and
+//! handlers.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -43,8 +45,10 @@ type RevealHook = Box<dyn Fn(&Path)>;
 /// Takes a text: Copy Info's block, or the project page's URL.
 type TextHook = Box<dyn Fn(&str)>;
 
-/// Sends window `$ui`'s About card buttons (`about-show`, `about-copy`, `about-open-link`) to `show_place`, `copy_info`
-/// and `open_link` on the `SettingsCtl` behind `$me` (a `Weak`): the Settings window's, and the About window's.
+/// Sends window `$ui`'s About card buttons (`about-show`, `about-copy`, `about-open-link`, `update-action-clicked`,
+/// `about-release-notes`) to `show_place`, `copy_info`, `open_link`, `update_action` and `open_release_notes`, and its
+/// switch (`update-auto-changed`) to the `check_updates` setting, on the `SettingsCtl` behind `$me` (a `Weak`): the
+/// Settings window's, and the About window's.
 macro_rules! connect_about_buttons {
     ($ui:expr, $me:expr) => {{
         let w = $me.clone();
@@ -53,8 +57,17 @@ macro_rules! connect_about_buttons {
         $ui.on_about_copy(move || with(&w, |sc| sc.copy_info()));
         let w = $me.clone();
         $ui.on_about_open_link(move || with(&w, |sc| sc.open_link()));
+        let w = $me.clone();
+        $ui.on_update_action_clicked(move || with(&w, |sc| sc.update_action()));
+        let w = $me.clone();
+        $ui.on_update_auto_changed(move |on| with(&w, |sc| sc.change(CHECK_UPDATES, if on { "true" } else { "false" })));
+        let w = $me.clone();
+        $ui.on_about_release_notes(move || with(&w, |sc| sc.open_release_notes()));
     }};
 }
+
+/// The setting the About card's switch is.
+const CHECK_UPDATES: &str = "check_updates";
 
 /// A question the window asks over itself (`ConfirmSheet`) before a change one click can't undo.
 #[derive(Clone, Debug, PartialEq)]
@@ -119,6 +132,8 @@ pub(crate) struct SettingsCtl {
     copied_timer: slint::Timer,
     /// The About window, once attached (`attach_about_window`): Settings' twin.
     about_window: RefCell<Option<slint::Weak<crate::AboutWindow>>>,
+    /// The About card's updater button: the app's runs what the status offers (`UpdateCtl::act`).
+    update_action_hook: RefCell<Box<dyn Fn()>>,
 }
 
 impl SettingsCtl {
@@ -153,6 +168,7 @@ impl SettingsCtl {
             open_url_hook: RefCell::new(Box::new(|_| {})),
             copied_timer: slint::Timer::default(),
             about_window: RefCell::new(None),
+            update_action_hook: RefCell::new(Box::new(|| {})),
         })
     }
 
@@ -161,9 +177,9 @@ impl SettingsCtl {
     /// control and its reason under it); a color map's `setting-dragged` goes to `drag` (saved only after the release);
     /// `toggle-expand` opens one color editor at a time; `esc` closes it;
     /// `setting-action` goes to `action`. Each ends a recording first. Reset all's `setting-changed` only asks
-    /// (`Sheet::ResetAll`), and `sheet-answered` goes to `answer`. The About card's buttons go to `show_place`,
-    /// `copy_info` and `open_link`. The window's winit events go to `winit_event` (a no-op off the winit backend, as in
-    /// tests).
+    /// (`Sheet::ResetAll`), and `sheet-answered` goes to `answer`. The About card's buttons and switch go where
+    /// `connect_about_buttons!` says. The window's winit events go to `winit_event` (a no-op off the winit backend, as
+    /// in tests).
     pub(crate) fn connect(self: &Rc<Self>) {
         let Some(ui) = self.ui.upgrade() else { return };
         let w = self.me.clone();
@@ -287,16 +303,20 @@ impl SettingsCtl {
         self.refresh();
     }
 
-    /// Keeps `w`, the About window, as the Settings window's twin. It shows Settings' facts, version and "Copied" now,
-    /// and the facts of every `set_about` and the "Copied" of every Copy Info after. It wears the Settings window's
-    /// colors (`wear`) now and at every recolor that changes them; its frame is the chrome hook's to dress. Its buttons
-    /// run Settings' own: `show_place`, `copy_info` and `open_link`.
+    /// Keeps `w`, the About window, as the Settings window's twin. It shows Settings' facts, version, "Copied" and
+    /// updater now, and the facts of every `set_about`, the "Copied" of every Copy Info, the updater of every
+    /// `set_update` and the setting of every refresh after. It wears the Settings window's colors (`wear`) now and at
+    /// every recolor that changes them; its frame is the chrome hook's to dress. Its buttons and switch run Settings'
+    /// own (`connect_about_buttons!`).
     pub(crate) fn attach_about_window(&self, w: &crate::AboutWindow) {
         self.about_window.replace(Some(w.as_weak()));
         if let Some(ui) = self.ui.upgrade() {
             w.set_about(ui.get_about());
             w.set_version(ui.get_version());
             w.set_about_flash(ui.get_about_flash());
+            w.set_update_line(ui.get_update_line());
+            w.set_update_action(ui.get_update_action());
+            w.set_update_auto(ui.get_update_auto());
         }
         let k = self.tokens.get().unwrap_or_else(|| window_tokens(&self.store.effective(), &self.store.builtin()));
         wear(&w.global(), &w.global(), |d| w.set_brand_dark(d), &k);
@@ -358,6 +378,34 @@ impl SettingsCtl {
         if let Some(u) = url {
             (self.open_url_hook.borrow())(&u);
         }
+    }
+
+    /// Release notes: the running version's GitHub release, to the open-URL hook.
+    fn open_release_notes(&self) {
+        (self.open_url_hook.borrow())(&crate::update::release_notes_url(env!("CARGO_PKG_VERSION")));
+    }
+
+    /// Shows the updater's status `line` (empty: none) and the button that fits it (`action`, its label; empty: none)
+    /// in the About section and the About window.
+    pub(crate) fn set_update(&self, line: &str, action: &str) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_update_line(line.into());
+            ui.set_update_action(action.into());
+        }
+        if let Some(a) = self.about_window() {
+            a.set_update_line(line.into());
+            a.set_update_action(action.into());
+        }
+    }
+
+    /// What the updater's button runs (the app's: `UpdateCtl::act`).
+    pub(crate) fn set_update_action_hook(&self, f: impl Fn() + 'static) {
+        *self.update_action_hook.borrow_mut() = Box::new(f);
+    }
+
+    /// The updater's button (from either window).
+    fn update_action(&self) {
+        (self.update_action_hook.borrow())();
     }
 
     /// Where a recording's start and end are announced (the app suspends and resumes the global shortcuts).
@@ -595,14 +643,20 @@ impl SettingsCtl {
         }
     }
 
-    /// Redraws the window from the store: the rows (in place, through the Ledger), the palette cards, the footer's
-    /// notice, the sheet (its words, all empty with none open) and the window's own colors (see `color_window`).
+    /// Redraws the window from the store: the rows (in place, through the Ledger), the About card's switch (in the
+    /// About window too), the palette cards, the footer's notice, the sheet (its words, all empty with none open) and
+    /// the window's own colors (see `color_window`).
     pub(crate) fn refresh(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
         self.ledger.set_reduce((self.reduce.borrow())());
         let (expanded, recording) = (self.expanded.borrow().clone(), self.recording());
         let eff = self.store.effective();
         self.ledger.show(rows_in(&self.store, &eff, expanded.as_deref(), recording.as_deref()));
+        let auto = self.store.settings().check_updates;
+        ui.set_update_auto(auto);
+        if let Some(a) = self.about_window() {
+            a.set_update_auto(auto);
+        }
         let slot = self.store.slot();
         if self.palettes_for.replace(Some(slot)) != Some(slot) {
             self.palettes.set_vec(palette_cards(slot));
@@ -781,6 +835,10 @@ pub(crate) mod tests {
     use crate::settings::{SettingsStore, Zone};
     use crate::theme::color::Rgba;
     use crate::theme::tokens::tokens;
+    use crate::update::ctl::fakes::FakeBackend;
+    use crate::update::ctl::{status_line, UpdateCtl};
+    use crate::update::place::Placement;
+    use crate::update::Status;
     use crate::window::Chrome;
     use crate::{PanelWindow, SettingRow, SettingsWindow};
     use i_slint_backend_testing::{AccessibleRole, ElementHandle};
@@ -789,6 +847,7 @@ pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
+    use std::sync::Arc;
     use std::time::Duration;
     use tempfile::TempDir;
 
@@ -2619,8 +2678,8 @@ pub(crate) mod tests {
     /// After Advanced, About is a section of its own: an index item ("Jump to About"), a header like every section's
     /// (pinned, "About" with its icon and description), then a card like the groups' that fits its content, 16 px
     /// padding with `ABOUT_SLACK` to spare at most. The jump lands its header at the top, or the view at the bottom. The
-    /// card's wordmark (168 px wide) and version are centered and decorative (the sidebar's foot says them, once). It is
-    /// display-only: no row and no setting.
+    /// card's wordmark (168 px wide) and version are centered and decorative (the sidebar's foot says them, once). It
+    /// has no rows: its one setting is the card's switch.
     #[test]
     fn about_is_its_own_section_after_advanced() {
         use crate::settings::ledger::{ABOUT_SLACK, HEADER_H, SECTION_GAP};
@@ -2892,6 +2951,160 @@ pub(crate) mod tests {
         let about = crate::AboutWindow::new().unwrap();
         r.sc.attach_about_window(&about);
         (r, about)
+    }
+
+    /// The rig with an About window and an `UpdateCtl` wired to both windows as the app wires it
+    /// (`app::connect_updates`): over a `FakeBackend` answering `checks`, where Nōtrino can replace itself, with the
+    /// setting as the store has it. Not started: nothing checks on its own.
+    fn rig_with_updates(checks: Vec<Result<Option<String>, String>>) -> (Rig, crate::AboutWindow, Rc<UpdateCtl>, Arc<FakeBackend>) {
+        let (r, about) = rig_with_about_window();
+        let fake = FakeBackend::new(checks);
+        let record = r._sd.path().join(crate::update::record::FILE);
+        let u = UpdateCtl::new(Some(fake.clone()), Placement::Writable, record, r.ctl.st.settings.get().check_updates);
+        crate::app::connect_updates(&u, &r.sc);
+        (r, about, u, fake)
+    }
+
+    /// The About window's card shows the updater's status line and the button that fits it: in Idle, Check for Updates
+    /// alone, which checks; while it checks, the line and no button; then when it checked, and the button again. The
+    /// Settings window's card shows the same.
+    #[test]
+    fn the_about_window_shows_the_update_status_and_its_action() {
+        let (r, about, u, fake) = rig_with_updates(vec![Ok(None)]);
+        about.show().unwrap();
+        assert_eq!((about.get_update_line().as_str(), about.get_update_action().as_str()), ("", "Check for Updates"));
+        let card = ElementHandle::find_by_element_id(&about, "AboutWindow::card").next().expect("its card");
+        let button = spoken(&about, "Check for Updates");
+        assert_eq!(button.len(), 1, "its button");
+        assert!(within(&button[0], &card));
+        assert_eq!(button[0].accessible_role(), Some(AccessibleRole::Button));
+        button[0].invoke_accessible_default_action();
+        assert_eq!(u.status(), Status::Checking);
+        assert_eq!(spoken(&about, "Checking for updates…").len(), 1, "the line");
+        assert!(spoken(&about, "Check for Updates").is_empty(), "no button while it checks");
+        u.settle();
+        assert_eq!(fake.calls(), ["check"]);
+        let line = status_line(&u.status());
+        assert!(line.starts_with("Up to date · checked at "), "{line}");
+        assert_eq!(spoken(&about, &line).len(), 1);
+        assert_eq!(spoken(&about, "Check for Updates").len(), 1);
+        assert_eq!((r.win.get_update_line(), r.win.get_update_action()), (about.get_update_line(), about.get_update_action()));
+        for p in card.query_descendants().find_all() {
+            assert!(within(&p, &card), "{:?} {:?} spills out of the card", p.id(), p.accessible_label());
+        }
+    }
+
+    /// The card's switch is the `check_updates` setting, in either window: it shows the stored value, and toggling it
+    /// stores the new one (saved after the usual delay) and tells the updater. Settings draws it once, in its About
+    /// card, with no row of its own.
+    #[test]
+    fn the_cards_switch_is_the_check_updates_setting() {
+        let (r, about, u, _) = rig_with_updates(vec![]);
+        about.show().unwrap();
+        let label = "Automatically check for updates";
+        let switch = |w: &crate::AboutWindow| spoken(w, label);
+        assert_eq!(switch(&about).len(), 1);
+        assert_eq!(switch(&about)[0].accessible_role(), Some(AccessibleRole::Switch));
+        assert_eq!(switch(&about)[0].accessible_checked(), Some(true));
+        switch(&about)[0].invoke_accessible_default_action();
+        assert!(!r.ctl.st.settings.get().check_updates);
+        assert!(!u.auto(), "the updater hears of it");
+        assert_eq!(switch(&about)[0].accessible_checked(), Some(false));
+        assert!(!r.win.get_update_auto(), "Settings' card too");
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(SAVE_DEBOUNCE_MS + 20));
+        assert!(std::fs::read_to_string(&r.path).unwrap().contains("check_updates = false"));
+        assert!(r.win.get_rows().iter().all(|row| row.id != "check_updates"), "no row");
+        r.sc.ledger.scroll_to(r.win.get_content_h());
+        assert_eq!(spoken(&r.win, label).len(), 1, "drawn once");
+        let in_settings = spoken_in_card(&r.win, label);
+        assert_eq!(in_settings.len(), 1, "in Settings' About card");
+        in_settings[0].invoke_accessible_default_action();
+        assert!(r.ctl.st.settings.get().check_updates && u.auto());
+        assert_eq!(switch(&about)[0].accessible_checked(), Some(true), "the About window's follows");
+    }
+
+    /// The updater sits between the head and the places, inside the card: its status line left of its button, then the
+    /// switch, its label and Release notes in a row under them, none overlapping. A long line wraps to two lines and is
+    /// read in full. The card keeps its height whatever the status shows.
+    #[test]
+    fn the_updater_fits_the_card_whatever_it_shows() {
+        let (r, about) = rig_with_about_window();
+        about.show().unwrap();
+        let card = ElementHandle::find_by_element_id(&about, "AboutWindow::card").next().expect("its card");
+        let h = card.size().height;
+        let left = |e: &ElementHandle| e.absolute_position().x;
+        let right = |e: &ElementHandle| e.absolute_position().x + e.size().width;
+        let paused = "Updates are paused: Nōtrino is running from the disk image.";
+        let failed = format!("Couldn't update: {}", "the feed answered with something long and unexpected ".repeat(4));
+        let shown = [("", "Check for Updates"), (paused, "Move to Applications"), (failed.as_str(), "Check for Updates"), ("Checking for updates…", "")];
+        for (line, action) in shown {
+            r.sc.set_update(line, action);
+            let card = ElementHandle::find_by_element_id(&about, "AboutWindow::card").next().unwrap();
+            assert!((card.size().height - h).abs() < 0.5, "{line:?}: the card keeps its height");
+            let version = part(&about, "about-version").unwrap();
+            let switch = &spoken(&about, "Automatically check for updates")[0];
+            let notes = &spoken(&about, "Release notes")[0];
+            let place = &spoken(&about, "Notes folder")[0];
+            let mut row = Vec::new();
+            if !line.is_empty() {
+                let l = spoken(&about, line);
+                assert_eq!(l.len(), 1, "{line:?} is read in full");
+                row.push(l[0].clone());
+            }
+            if !action.is_empty() {
+                let b = spoken(&about, action);
+                assert_eq!(b.len(), 1, "{action:?}");
+                row.push(b[0].clone());
+            }
+            for e in row.iter().chain([switch, notes]) {
+                assert!(within(e, &card), "{:?} inside the card", e.accessible_label());
+                assert!(top(e) >= bottom(&version) - 0.5 && bottom(e) <= top(place) + 0.5, "{:?} between the head and the places", e.accessible_label());
+            }
+            if let [l, b] = &row[..] {
+                assert!(right(l) <= left(b) + 0.5, "{line:?} left of its button");
+            }
+            for e in &row {
+                assert!(bottom(e) <= top(switch) + 0.5 && bottom(e) <= top(notes) + 0.5, "{:?} over the switch's row", e.accessible_label());
+            }
+            assert!(right(switch) <= left(notes), "the switch, then Release notes");
+        }
+    }
+
+    /// The Settings window's About card takes clicks (the list's own click area lies under it): its switch, its
+    /// updater's button and Copy Info each do what they say.
+    #[test]
+    fn the_settings_about_card_takes_clicks() {
+        let (r, _about, u, fake) = rig_with_updates(vec![Ok(None)]);
+        r.sc.ledger.scroll_to(r.win.get_content_h());
+        let copied = Rc::new(RefCell::new(Vec::new()));
+        let c2 = copied.clone();
+        r.sc.set_copy_hook(move |t| c2.borrow_mut().push(t.to_string()));
+        spoken_in_card(&r.win, "Automatically check for updates")[0].mock_single_click(PointerEventButton::Left);
+        assert!(!r.ctl.st.settings.get().check_updates, "the switch");
+        spoken_in_card(&r.win, "Check for Updates")[0].mock_single_click(PointerEventButton::Left);
+        assert_eq!(u.status(), Status::Checking, "the updater's button");
+        u.settle();
+        assert_eq!(fake.calls(), ["check"]);
+        spoken_in_card(&r.win, "Copy Info")[0].mock_single_click(PointerEventButton::Left);
+        assert_eq!(copied.borrow().len(), 1, "Copy Info");
+    }
+
+    /// Release notes, in either window's card, open the running version's GitHub release through the open-URL hook.
+    #[test]
+    fn release_notes_open_the_running_versions_release() {
+        let (r, about) = rig_with_about_window();
+        about.show().unwrap();
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let o2 = opened.clone();
+        r.sc.set_open_url_hook(move |u| o2.borrow_mut().push(u.to_string()));
+        let link = spoken(&about, "Release notes");
+        assert_eq!(link.len(), 1);
+        assert_eq!(link[0].accessible_role(), Some(AccessibleRole::Button));
+        link[0].invoke_accessible_default_action();
+        r.sc.ledger.scroll_to(r.win.get_content_h());
+        spoken_in_card(&r.win, "Release notes")[0].invoke_accessible_default_action();
+        let url = format!("https://github.com/glarue/notrino/releases/tag/v{}", env!("CARGO_PKG_VERSION"));
+        assert_eq!(*opened.borrow(), [url.clone(), url]);
     }
 
     /// The About window shows Settings' facts (the one fill, `about_facts`, shared) and version, at once and after every

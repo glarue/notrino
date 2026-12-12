@@ -2,6 +2,7 @@
 //! update may apply at launch. This is the part without UI or network: the feed is read through a [`Backend`].
 use std::time::{Duration, SystemTime};
 
+pub mod ctl;
 pub mod place;
 pub mod record;
 pub mod velo;
@@ -10,6 +11,8 @@ use place::Placement;
 
 /// Where releases are published: the latest GitHub release's assets.
 pub const FEED_URL: &str = "https://github.com/glarue/notrino/releases/latest/download";
+/// The GitHub releases, each at `tag/v<version>`.
+pub const RELEASES_URL: &str = "https://github.com/glarue/notrino/releases";
 /// How long after launch the first automatic check waits.
 pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(60);
 /// How long after the last check, by the wall clock, the next automatic one is due.
@@ -46,6 +49,11 @@ pub trait Backend: Send + Sync + 'static {
     fn download(&self) -> Result<(), String>;
     /// Hands the downloaded update to the updater, which applies it once Nōtrino exits and then starts it with `args`.
     fn hand_off(&self, args: &[String]) -> Result<(), String>;
+}
+
+/// The release notes of `version`: its GitHub release.
+pub fn release_notes_url(version: &str) -> String {
+    format!("{RELEASES_URL}/tag/v{version}")
 }
 
 /// Whether an automatic check is due: never in the first [`FIRST_CHECK_DELAY`] after launch, then once per launch,
@@ -89,6 +97,8 @@ mod tests {
     fn the_feed_and_the_schedule() {
         assert_eq!(FEED_URL, "https://github.com/glarue/notrino/releases/latest/download");
         assert_eq!((FIRST_CHECK_DELAY, CHECK_INTERVAL, TICK), (MINUTE, DAY, HOUR));
+        assert!(FEED_URL.starts_with(RELEASES_URL));
+        assert_eq!(release_notes_url("0.1.1"), "https://github.com/glarue/notrino/releases/tag/v0.1.1");
     }
 
     /// Nothing is checked in the first minute, even when the last check is days old.

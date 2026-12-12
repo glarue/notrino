@@ -9,7 +9,8 @@ pub enum Group {
     Appearance,
     Motion,
     Advanced,
-    /// Display-only, with no settings: the Ledger ends with its section (`ledger::layout`).
+    /// The Ledger ends with its section (`ledger::layout`), a card with no rows: its one setting, `check_updates`, is
+    /// the card's switch.
     About,
 }
 
@@ -345,6 +346,8 @@ pub fn registry() -> &'static [SettingDef] {
                 Spot::Chip(Chip::Files),
                 Zone::None,
             ),
+            // The About card's switch: no row, and nothing in the preview.
+            d("check_updates", About, "Automatically check for updates", "", Kind::Bool, Spot::Card, Zone::None),
         ]
     })
 }
@@ -353,9 +356,10 @@ pub fn def(id: &str) -> Option<&'static SettingDef> {
     registry().iter().find(|d| d.id == id)
 }
 
-/// The registry without the rows that do not exist on this platform.
+/// The registry as the Settings window's rows: without those that do not exist on this platform, and without About's
+/// (its card draws its switch).
 pub fn visible() -> impl Iterator<Item = &'static SettingDef> {
-    registry().iter().filter(|d| !d.mac_only || cfg!(target_os = "macos"))
+    registry().iter().filter(|d| (!d.mac_only || cfg!(target_os = "macos")) && d.group != Group::About)
 }
 
 #[cfg(test)]
@@ -365,15 +369,26 @@ mod tests {
     #[test]
     fn ids_are_unique_and_in_table_order() {
         let ids: Vec<_> = registry().iter().map(|d| d.id).collect();
-        assert_eq!(ids.len(), 34);
+        assert_eq!(ids.len(), 35);
         assert_eq!(
-            (ids[0], ids[2], ids[3], ids[7], ids[8], ids[9], ids[31], ids[32], ids[33]),
-            ("hotkey", "launch_at_login", "root", "menu_bar_icon", "spell_check", "note_opens_at", "reveal_settings", "reveal_log", "reset_all")
+            (ids[0], ids[2], ids[3], ids[7], ids[8], ids[9], ids[31], ids[32], ids[33], ids[34]),
+            (
+                "hotkey",
+                "launch_at_login",
+                "root",
+                "menu_bar_icon",
+                "spell_check",
+                "note_opens_at",
+                "reveal_settings",
+                "reveal_log",
+                "reset_all",
+                "check_updates"
+            )
         );
         let mut u = ids.clone();
         u.sort();
         u.dedup();
-        assert_eq!(u.len(), 34);
+        assert_eq!(u.len(), 35);
     }
     #[test]
     fn long_notes_open_at_follows_spelling() {
@@ -417,16 +432,28 @@ mod tests {
             assert!(!m.title.is_empty() && m.description.ends_with('.'));
             let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("ui/icons/settings-{}.svg", m.icon));
             assert!(p.exists(), "{}", p.display());
-            assert_eq!(registry().iter().any(|d| d.group == g), g != Group::About, "{}: only About has no settings", m.title);
+            assert!(registry().iter().any(|d| d.group == g), "{} has settings", m.title);
         }
         assert_eq!(groups().last().map(|m| m.group), Some(Group::About), "About comes last");
+    }
+    /// About's only setting is `check_updates`, on or off, stored and reset like any other. Its card draws the switch,
+    /// so it is no row (`visible` leaves About out) and points at nothing in the preview.
+    #[test]
+    fn abouts_only_setting_is_check_updates() {
+        let about: Vec<_> = registry().iter().filter(|d| d.group == Group::About).collect();
+        assert_eq!(about.iter().map(|d| d.id).collect::<Vec<_>>(), ["check_updates"]);
+        let d = about[0];
+        assert!(matches!(d.kind, Kind::Bool));
+        assert_eq!((d.label, d.help, d.zone), ("Automatically check for updates", "", Zone::None));
+        assert!(!d.session && !d.os && !d.mac_only && !d.relaunch);
+        assert!(visible().all(|d| d.group != Group::About), "the card draws it, not a row");
     }
     #[test]
     fn only_action_folder_os_and_browse_rows_have_no_zone_and_every_choice_has_two_or_three_options() {
         for d in registry() {
-            // The browse window's rows: the preview is the panel's.
-            let browse = d.id == "row_pictures";
-            assert_eq!(d.zone == Zone::None, matches!(d.kind, Kind::Action(_) | Kind::Folder) || d.os || browse, "{}", d.id);
+            // The browse window's rows: the preview is the panel's. About's switch is its card's.
+            let elsewhere = d.id == "row_pictures" || d.group == Group::About;
+            assert_eq!(d.zone == Zone::None, matches!(d.kind, Kind::Action(_) | Kind::Folder) || d.os || elsewhere, "{}", d.id);
             if let Kind::Choice(c) = d.kind {
                 assert!((2..=3).contains(&c.len()), "{}", d.id);
             }
