@@ -1986,8 +1986,10 @@ impl Ctl {
     fn fresh_show(&self) {
         self.visible.set(true);
         self.compose.borrow_mut().reset_for_show(&self.st);
-        // An update ready since the last show says so, once, for its time (over a retained draft's line, which stays).
-        let hint = (self.ready_hint.borrow().clone())();
+        // An update ready since the last show says so, once, for its time; never over another line (a blocked one stays
+        // up until it clears): it waits, untaken, for a show with none.
+        let clear = self.compose.borrow().line().is_none();
+        let hint = if clear { (self.ready_hint.borrow().clone())() } else { None };
         if let Some(line) = hint {
             self.compose.borrow_mut().notify(Notice::Ready(line), Instant::now());
         }
@@ -4066,15 +4068,18 @@ impl TrayOffer {
     }
 
     /// Offers `offer` just above Quit in place of what is offered now; none takes that away. The same offer again
-    /// changes nothing.
+    /// changes nothing. An item the menu won't remove stays, routed as before, and the next offer tries again: the menu
+    /// and its routes never part.
     pub(crate) fn offer(&mut self, offer: Option<(String, Input)>) {
         if self.shown.as_ref().map(|(_, title, i)| (title.clone(), *i)) == offer {
             return;
         }
         let Ok(mut routes) = self.routes.lock() else { return };
-        if let Some((id, title, _)) = self.shown.take() {
+        if let Some((id, title, input)) = self.shown.take() {
             if let Err(e) = self.menu.remove(&id) {
                 log::warn!("couldn't take {title:?} out of the menu-bar menu: {e}");
+                self.shown = Some((id, title, input));
+                return;
             }
             routes.retain(|(r, _)| *r != id);
         }
@@ -11153,11 +11158,13 @@ pub(crate) mod key_tests {
         assert_eq!(r.win.get_ledger_scroll(), 0.0, "Settings stays at the top");
     }
 
-    /// A menu-bar menu in a test (`TrayMenu`): its items' ids and titles, in order.
+    /// A menu-bar menu in a test (`TrayMenu`): its items' ids and titles, in order. While `refuse` is set, a removal
+    /// fails.
     #[derive(Clone, Default)]
     struct FakeMenu {
         items: Rc<RefCell<Vec<(MenuId, String)>>>,
         added: Rc<Cell<u32>>,
+        refuse: Rc<Cell<bool>>,
     }
 
     impl TrayMenu for FakeMenu {
@@ -11169,6 +11176,9 @@ pub(crate) mod key_tests {
         }
 
         fn remove(&mut self, id: &MenuId) -> Result<(), String> {
+            if self.refuse.get() {
+                return Err("refused".into());
+            }
             let mut items = self.items.borrow_mut();
             let at = items.iter().position(|(x, _)| x == id).ok_or("no such item")?;
             items.remove(at);
@@ -11191,7 +11201,8 @@ pub(crate) mod key_tests {
     }
 
     /// While an update is ready, the menu-bar menu offers Restart to Update (x.y.z) just above Quit, raising
-    /// `Input::RestartToUpdate`; once it isn't, the item goes. The menu and its routes agree, item for item.
+    /// `Input::RestartToUpdate`; once it isn't, the item goes. The menu and its routes agree, item for item, even when
+    /// the menu refuses a removal: the item keeps its route, and the next change takes it away.
     #[test]
     fn the_tray_offers_restart_only_when_ready() {
         let menu = FakeMenu::default();
@@ -11215,11 +11226,17 @@ pub(crate) mod key_tests {
             v
         };
         let d = tempfile::tempdir().unwrap();
-        let fake = FakeBackend::new(vec![Ok(Some("0.1.1".into())), Ok(Some("0.1.2".into()))]);
+        let fake = FakeBackend::new(vec![Ok(Some("0.1.1".into())), Ok(Some("0.1.2".into())), Ok(Some("0.1.2".into()))]);
         let (u, _) = ready_updater(&fake, d.path());
         connect_tray(&u, &offer);
         assert_eq!(routed(), with("Restart to Update (0.1.1)"));
         assert_eq!(routed()[6].0, "Quit Nōtrino", "just above Quit");
+        menu.refuse.set(true);
+        u.check_now();
+        assert_eq!(routed(), with("Restart to Update (0.1.1)"), "refused: still there, still routed");
+        menu.refuse.set(false);
+        u.settle();
+        assert_eq!(routed(), with("Restart to Update (0.1.2)"));
         u.check_now();
         assert_eq!(routed(), fixed, "checking: not ready");
         u.settle();
@@ -11228,6 +11245,28 @@ pub(crate) mod key_tests {
         assert!(u.restart().is_err());
         assert_eq!(u.status(), Status::Failed("x".into()));
         assert_eq!(routed(), fixed);
+    }
+
+    /// The ready line never covers another: a blocked line up at a show keeps it waiting, not taken, for a later show
+    /// with no line.
+    #[test]
+    fn the_ready_hint_waits_while_a_blocked_line_is_up() {
+        let (_d, ui, ctl) = wired();
+        let d = tempfile::tempdir().unwrap();
+        let (u, _) = ready_updater(&FakeBackend::new(vec![Ok(Some("0.1.1".into()))]), d.path());
+        connect_ready_hint(&u, &ctl);
+        let toast = || (ui.get_toast().to_string(), ui.get_toast_error(), ui.get_toast_action().to_string());
+        let blocked = "Note couldn't be saved · text kept here";
+        ctl.compose.borrow_mut().notify(Notice::Blocked(blocked.into()), Instant::now());
+        ctl.fresh_show();
+        assert_eq!(toast(), (blocked.to_owned(), true, String::new()));
+        ctl.hidden(|| {});
+        ctl.fresh_show();
+        assert_eq!(toast(), (blocked.to_owned(), true, String::new()), "still up");
+        ctl.compose.borrow_mut().clear_blocked();
+        ctl.hidden(|| {});
+        ctl.fresh_show();
+        assert_eq!(toast(), ("Nōtrino 0.1.1 is ready".to_owned(), false, "Restart".to_owned()));
     }
 
     /// The first panel open after an update is ready shows its line, `Nōtrino 0.1.1 is ready`, with Restart, for

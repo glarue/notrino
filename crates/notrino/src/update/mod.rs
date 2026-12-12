@@ -74,9 +74,11 @@ pub fn due(last_check: Option<SystemTime>, now: SystemTime, since_launch: Durati
 }
 
 /// Whether a downloaded update may apply as Nōtrino starts: only when no other Nōtrino is running (a second launch or
-/// the OCR helper must never replace the app under it) and no update has failed to apply (so a bad one never loops).
+/// the OCR helper must never replace the app under it), no update has failed to apply, and none handed off or applied
+/// at launch is still to be settled (`record::launch_outcome`: an apply that failed is found out first, so a bad one
+/// never loops, whether or not the updater marks the old version's relaunch as its own).
 pub fn apply_at_launch(another_running: bool, rec: &record::Record) -> bool {
-    !another_running && rec.failed.is_none()
+    !another_running && rec.failed.is_none() && rec.updating_to.is_none()
 }
 
 #[cfg(test)]
@@ -148,9 +150,11 @@ mod tests {
             failed: Some(Failed { version: "0.1.1".into(), day: "2026-12-12".into() }),
             ..Record::default()
         };
+        let unsettled = Record { updating_to: Some("0.1.1".into()), ..Record::default() };
         assert!(apply_at_launch(false, &Record::default()));
         assert!(!apply_at_launch(true, &Record::default()), "another Nōtrino is running");
         assert!(!apply_at_launch(false, &failed), "an update failed to apply");
         assert!(!apply_at_launch(true, &failed));
+        assert!(!apply_at_launch(false, &unsettled), "an apply that hasn't been settled yet: it may have failed");
     }
 }

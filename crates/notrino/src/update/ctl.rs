@@ -892,6 +892,28 @@ mod tests {
         assert_eq!(r.fake.calls(), ["check", "download", "hand_off"]);
     }
 
+    /// Restart can't write the record (its folder is a file): it hands nothing off and quits nothing, since a failed
+    /// update would then go unnoticed; the status says why.
+    #[test]
+    fn restart_without_a_record_hands_nothing_off() {
+        crate::app::key_tests::backend();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("folder"), "").unwrap();
+        let fake = FakeBackend::new(vec![Ok(Some("0.1.1".into()))]);
+        let u = UpdateCtl::with_clock(Some(fake.clone()), Placement::Writable, d.path().join("folder").join(record::FILE), true, Rc::new(launch), CURRENT);
+        let quits = Rc::new(Cell::new(0));
+        let q = quits.clone();
+        u.set_quit_hook(move || q.set(q.get() + 1));
+        u.check_now();
+        u.settle();
+        assert_eq!(u.status(), ready("0.1.1"));
+        let why = u.restart().unwrap_err();
+        assert!(why.starts_with("the update record can't be written ("), "{why}");
+        assert_eq!(u.status(), Status::Failed(why));
+        assert_eq!(fake.calls(), ["check", "download"], "no hand-off");
+        assert_eq!(quits.get(), 0, "nothing quits");
+    }
+
     /// A launch after a restart settles it (`record::launch_outcome`, with today's local date): the old version running
     /// means the update didn't apply, which the card shows from the start and the record keeps with today's date. The
     /// new version running is quiet, and so is a development build, which leaves the record alone.

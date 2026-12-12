@@ -106,6 +106,23 @@ pub fn launch_outcome(r: &Record, current: &str, today: &str) -> (Record, Option
     (after, outcome)
 }
 
+/// The record to write just before Velopack's startup hook applies a downloaded update, as Restart writes it before its
+/// hand-off: `updating_to` names the version `pending`, so the next launch settles that apply (`launch_outcome`: one
+/// that failed is recorded, and `update::apply_at_launch` doesn't try it again). Only when the hook `will_apply` and
+/// `pending` is newer than `current` (as `x.y.z` numbers; a version that isn't is newer when it differs, as Velopack
+/// found it newer); `None` when there is nothing to write.
+pub fn record_launch_apply(r: &Record, will_apply: bool, pending: Option<&str>, current: &str) -> Option<Record> {
+    let pending = pending.filter(|_| will_apply)?;
+    let newer = match (x_y_z(pending), x_y_z(current)) {
+        (Some(p), Some(c)) => p > c,
+        _ => pending != current,
+    };
+    if !newer || r.updating_to.as_deref() == Some(pending) {
+        return None;
+    }
+    Some(Record { updating_to: Some(pending.to_owned()), ..r.clone() })
+}
+
 /// `v` as `[x, y, z]` when it is three dot-separated runs of digits.
 fn x_y_z(v: &str) -> Option<[u64; 3]> {
     // Digits only: `parse` alone would take a leading `+`.
@@ -208,6 +225,28 @@ mod tests {
         let r = Record { updating_to: Some("0.1.1".into()), ..Record::default() };
         assert_eq!(launch_outcome(&r, "0.1.2-dev", TODAY).1, Some(Outcome::Failed("0.1.1".into())));
         assert_eq!(launch_outcome(&r, "0.1.+2", TODAY).1, Some(Outcome::Failed("0.1.1".into())), "digits only");
+    }
+
+    /// Before Velopack's startup hook applies a downloaded update, the record names it (`updating_to`), as a Restart
+    /// does: only when the hook will apply, and the package is newer than the running version (as numbers).
+    #[test]
+    fn a_launch_apply_is_recorded_before_it_runs() {
+        let r = Record { last_check: Some(checked()), failed: None, updating_to: None };
+        let to = |v: &str| Some(Record { updating_to: Some(v.into()), ..r.clone() });
+        assert_eq!(record_launch_apply(&r, true, Some("0.1.1"), "0.1.0"), to("0.1.1"));
+        assert_eq!(record_launch_apply(&r, true, Some("0.1.10"), "0.1.9"), to("0.1.10"));
+        assert_eq!(record_launch_apply(&r, true, Some("0.2.0-beta.1"), "0.1.9"), to("0.2.0-beta.1"), "Velopack found it newer");
+        let never = [
+            (false, Some("0.1.1"), "the hook won't apply: told not to, or restarted"),
+            (true, Some("0.1.0"), "the same version"),
+            (true, Some("0.0.9"), "an older one"),
+            (true, None, "nothing downloaded"),
+        ];
+        for (will_apply, pending, why) in never {
+            assert_eq!(record_launch_apply(&r, will_apply, pending, "0.1.0"), None, "{why}");
+        }
+        let named = to("0.1.1").unwrap();
+        assert_eq!(record_launch_apply(&named, true, Some("0.1.1"), "0.1.0"), None, "it says so already");
     }
 
     /// What `save` writes, `load` reads back, with times as unix seconds and no temp file left.

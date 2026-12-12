@@ -83,7 +83,7 @@ Wording and keys follow the app and the other checklists. Where a key isn't sett
 ## Updates (an installed release, with a newer one published)
 - [ ] Once About says `Nōtrino <x.y.z> is ready.`, open the panel: the footer says `Nōtrino <x.y.z> is ready` with Restart for about 8 s. Close it and open it again: the line doesn't show.
 - [ ] Type a line in the panel without saving, then choose Restart to Update (<x.y.z>) from the menu-bar menu (just above Quit): Nōtrino quits and opens again as <x.y.z> (About says so), and ↺ restores the line.
-- [ ] Quit Nōtrino, add `"updating_to": "9.9.9"` to `update.json` beside `settings.toml`, and open it: About says `Couldn't update: the update to 9.9.9 didn't apply`, with Check for Updates.
+- [ ] Quit Nōtrino, add `"updating_to": "9.9.9"` to `update.json` beside `settings.toml`, and open it: within the first minute (or with Automatically check for updates off, as the check a minute after launch replaces the line), About says `Couldn't update: the update to 9.9.9 didn't apply`, with Check for Updates.
 
 ## Sync (on the folder's own sync tool)
 - [ ] On the second computer, edit a note's last line: after the tool syncs, the first computer shows the change in browse and in the panel without a relaunch. Then edit a note's last line on the first computer: the second shows it the same way.
