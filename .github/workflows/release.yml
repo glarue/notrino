@@ -2,8 +2,10 @@ name: Release
 # A v<x.y.z> tag (scripts/release-prep.sh makes it) builds, signs and notarizes that version, publishes it as the
 # latest GitHub release (the DMG and Velopack's feed and packages) and points the Homebrew cask at it.
 # Secrets live in the `release` environment; each step gets only the ones it uses, through env:.
-# Re-runnable: a draft left by an earlier run is packed again and finished; a published release is never packed or
-# changed again, and only the cask is brought up to it.
+# The app is built before any secret, token or keychain is in play, so dependency build scripts never see them.
+# Re-runnable: a draft left by an earlier run is deleted and the release made afresh; a published release is never
+# packed or changed again, and only the cask is brought up to it.
+# Actions are pinned to commits; the comment names the version.
 on:
   push:
     tags: ['v*.*.*']
@@ -22,11 +24,16 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      # pack.sh signs and notarizes with this keychain only (NOTRINO_KEYCHAIN); every later step reads its path here.
+      - name: Name the temporary keychain
+        run: echo "NOTRINO_KEYCHAIN=$RUNNER_TEMP/notrino-release.keychain-db" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Nothing pushes to this repo with git (gh uses GH_TOKEN), so the build doesn't get a token in .git/config.
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: Check the tag against the crate's version and the CHANGELOG
         run: |
@@ -40,56 +47,66 @@ jobs:
           bash scripts/release/notes.sh "$version"
           echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
 
-      # none, draft or published (gh finds a draft by its tag too). A failed lookup counts as none: creating the
-      # release then fails if there is one, and never touches it.
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: 10.0.x
+      - name: Install vpk
+        run: |
+          dotnet tool install -g vpk --version 1.2.161
+          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      # After the .NET steps, so pack.sh's own build sees the same PATH and environment and is a no-op.
+      - name: Build the app before any secret is in play
+        run: cargo build -p notrino --release --locked
+
+      # none or published. A draft of this tag is an earlier run's unfinished release: it is deleted (the tag stays)
+      # so that nothing, vpk's download of the last release included, sees it. Any API failure fails the job.
       - name: Look for an earlier run's release of this tag
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if draft="$(gh release view "v$RELEASE_VERSION" --json isDraft --jq .isDraft)"; then
-            if [[ "$draft" == true ]]; then state=draft; else state=published; fi
-          else
-            state=none
-          fi
-          echo "v$RELEASE_VERSION: $state"
+          tag="v$RELEASE_VERSION"
+          # One "<id> <draft>" line per release of the tag, drafts included.
+          releases="$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"$tag\") | \"\(.id) \(.draft)\"")"
+          state=none
+          while read -r id draft; do
+            if [[ -z "$id" ]]; then continue; fi
+            if [[ "$draft" == true ]]; then
+              echo "Deleting draft release $id of $tag, left by an earlier run"
+              gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+            else
+              state=published
+            fi
+          done <<<"$releases"
+          echo "$tag: $state"
           echo "state=$state" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-dotnet@v4
-        if: steps.release.outputs.state != 'published'
-        with:
-          dotnet-version: 10.0.x
-      - name: Install vpk
-        if: steps.release.outputs.state != 'published'
-        run: |
-          dotnet tool install -g vpk --version 1.2.161
-          echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-
-      - name: Import the Developer ID certificate into a temporary keychain
+      - name: Import the Developer ID certificate into the temporary keychain
         if: steps.release.outputs.state != 'published'
         env:
           DEVELOPER_ID_P12_BASE64: ${{ secrets.DEVELOPER_ID_P12_BASE64 }}
           DEVELOPER_ID_P12_PASSWORD: ${{ secrets.DEVELOPER_ID_P12_PASSWORD }}
         run: |
-          keychain="$RUNNER_TEMP/notrino-release.keychain-db"
           p12="$RUNNER_TEMP/developer-id.p12"
           # A throwaway password, needed only in this step.
           keychain_password="$(openssl rand -base64 32)"
           echo "::add-mask::$keychain_password"
           umask 077
           printf '%s' "$DEVELOPER_ID_P12_BASE64" | base64 --decode > "$p12"
-          security create-keychain -p "$keychain_password" "$keychain"
+          security create-keychain -p "$keychain_password" "$NOTRINO_KEYCHAIN"
           # Unlocked for 6 h, longer than the job runs.
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$keychain_password" "$keychain"
-          security import "$p12" -k "$keychain" -f pkcs12 -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
+          security set-keychain-settings -lut 21600 "$NOTRINO_KEYCHAIN"
+          security unlock-keychain -p "$keychain_password" "$NOTRINO_KEYCHAIN"
+          security import "$p12" -k "$NOTRINO_KEYCHAIN" -f pkcs12 -P "$DEVELOPER_ID_P12_PASSWORD" -T /usr/bin/codesign
           rm -f "$p12"
           # codesign uses the key without a prompt.
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" \
-            > /dev/null
-          # pack.sh names this keychain (NOTRINO_KEYCHAIN); it also goes first in the search list, which codesign
-          # consults for the certificate chain. The user's keychains follow as they were (one quoted path per line).
-          keychains=("$keychain")
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" \
+            "$NOTRINO_KEYCHAIN" > /dev/null
+          # It also goes first in the search list, which codesign consults for the certificate chain. The user's
+          # keychains follow as they were (one quoted path per line).
+          keychains=("$NOTRINO_KEYCHAIN")
           while IFS= read -r line; do
             line="${line#*\"}"
             line="${line%\"*}"
@@ -108,21 +125,18 @@ jobs:
           umask 077
           printf '%s' "$ASC_KEY_P8_BASE64" | base64 --decode > "$p8"
           xcrun notarytool store-credentials notrino-notary --key "$p8" --key-id "$ASC_KEY_ID" \
-            --issuer "$ASC_ISSUER_ID" --keychain "$RUNNER_TEMP/notrino-release.keychain-db"
+            --issuer "$ASC_ISSUER_ID" --keychain "$NOTRINO_KEYCHAIN"
           rm -f "$p8"
 
-      - name: Build, sign, notarize and pack
+      - name: Sign, notarize and pack
         if: steps.release.outputs.state != 'published'
         env:
-          # codesign, notarytool and vpk read the identity and the notary profile from this keychain only.
-          NOTRINO_KEYCHAIN: ${{ runner.temp }}/notrino-release.keychain-db
           # Authenticates vpk's download of the last release (for the delta package).
           GITHUB_TOKEN: ${{ github.token }}
         run: bash scripts/release/pack.sh "$RELEASE_VERSION"
 
       # Assets go up to a draft first, so the feed (releases/latest) never points at a release whose assets are still
-      # uploading. An earlier run's draft gets this run's assets in place of its own. A published release is left as
-      # it is; its DMG comes down for the cask's checksum.
+      # uploading. A published release is left as it is; its DMG comes down for the cask's checksum.
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -140,21 +154,19 @@ jobs:
           for file in "$dist"/*; do
             if [[ "${file##*/}" != notes.md ]]; then assets+=("$file"); fi
           done
-          if [[ "$STATE" == draft ]]; then
-            gh release upload "$tag" --clobber "${assets[@]}"
-          else
-            gh release create "$tag" --draft --title "Nōtrino $RELEASE_VERSION" --notes-file "$dist/notes.md" \
-              "${assets[@]}"
-          fi
+          gh release create "$tag" --draft --title "Nōtrino $RELEASE_VERSION" --notes-file "$dist/notes.md" \
+            "${assets[@]}"
           gh release edit "$tag" --draft=false --latest
 
+      # No credential helper, so the token in the URL is never stored (macOS git would keep it in a keychain).
       - name: Point the Homebrew cask at this release
         env:
           TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
         run: |
           tap="$RUNNER_TEMP/homebrew-tap"
           sha256="$(shasum -a 256 "target/release/dist/Notrino-$RELEASE_VERSION.dmg" | cut -d ' ' -f 1)"
-          git clone --depth 1 "https://x-access-token:$TAP_TOKEN@github.com/glarue/homebrew-tap.git" "$tap"
+          git -c credential.helper= clone --depth 1 \
+            "https://x-access-token:$TAP_TOKEN@github.com/glarue/homebrew-tap.git" "$tap"
           mkdir -p "$tap/Casks"
           bash scripts/release/cask.sh "$RELEASE_VERSION" "$sha256" > "$tap/Casks/notrino.rb"
           git -C "$tap" add Casks/notrino.rb
@@ -164,11 +176,13 @@ jobs:
           fi
           git -C "$tap" -c user.name="github-actions[bot]" \
             -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "notrino $RELEASE_VERSION"
-          git -C "$tap" push origin HEAD
+          git -C "$tap" -c credential.helper= push origin HEAD
 
-      - name: Delete the keychain, the keys and the tap clone
+      # Files first, so a failing keychain deletion can't leave them behind.
+      - name: Delete the keys, the tap clone and the keychain
         if: always()
         run: |
-          keychain="$RUNNER_TEMP/notrino-release.keychain-db"
-          if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
           rm -rf "$RUNNER_TEMP/developer-id.p12" "$RUNNER_TEMP/notary-key.p8" "$RUNNER_TEMP/homebrew-tap"
+          if [[ -n "${NOTRINO_KEYCHAIN:-}" && -f "$NOTRINO_KEYCHAIN" ]]; then
+            security delete-keychain "$NOTRINO_KEYCHAIN"
+          fi
