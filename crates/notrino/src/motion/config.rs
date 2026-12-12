@@ -504,7 +504,7 @@ impl Default for IndicatorCfg {
             snap_px: true,
             exit_ms: 60.0,
             preset: DEFAULT_PRESET.into(),
-            preset_keys: true,
+            preset_keys: false,
             // From here down the defaults are today's indicator (what `custom` runs, and what a dump writes for a key
             // never set); a named preset sets them all.
             arm_line: "cut".into(),
@@ -1725,7 +1725,7 @@ flip_speed           = 2.0       # "flip-live" runs its flip's settles this many
     #[test]
     fn the_default_runs_shutter_over_todays_keys() {
         let d = IndicatorCfg::default();
-        assert_eq!((d.preset.as_str(), d.preset_keys), ("shutter", true));
+        assert_eq!((d.preset.as_str(), d.preset_keys), ("shutter", false));
         assert_eq!(
             (d.arm_line(), d.pattern(), d.chevron_cap(), d.arm_curve(), d.wink_curve(), d.open_chevron()),
             (ArmLine::Cut, Pattern::Solid, ChevronCap::Square, ArmCurve::Ramp, WinkCurve::Linear, OpenChevron::Stroke)
@@ -2077,7 +2077,7 @@ hold_floor           = 0.94      # fill fraction shown while a rhythm hold is pe
 snap_px              = true      # snap geometry to whole device pixels
 exit_ms              = 60.0      # stepped disappearance after commit / full retract (1 -> 0.5 -> 0), ms; 20–200
 preset               = "shutter" # the indicator at launch: "today" | "tight-split" | "tight-leash" | "shutter" | "shutter-vertex" | "custom" (the keys below as written)
-preset_keys          = true      # Cmd-Shift-P / Cmd-Shift-O step through the presets in the running app
+preset_keys          = false     # Cmd-Shift-P / Cmd-Shift-O step through the presets in the running app
 arm_line             = "cut"     # the line when the pull arms: "cut" (open fades, close is removed) | "fade" (both fade at their own weight) | "part" (the ends run, no fade)
 chevron_cap          = "square"  # the chevron's stroke ends: "square" | "butt"
 stroke_grows         = false     # a folded chevron's stroke steps from `thickness` to `chevron_thickness_px` as it arms

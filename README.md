@@ -14,7 +14,19 @@ them too.
 
 Attaching a screenshot asks for macOS's Screen Recording permission the first time. Allow it in System Settings › Privacy & Security, then relaunch Nōtrino if it says so.
 
-Release downloads and in-app updates are coming.
+## Install
+
+Download `Notrino-<version>.dmg` from the [latest release](https://github.com/glarue/notrino/releases/latest), open it and drag Nōtrino to Applications. Or with Homebrew:
+
+```
+brew install --cask glarue/tap/notrino
+```
+
+Requires an Apple Silicon Mac running macOS 13 or later.
+
+The first time you attach a screenshot, macOS asks for Screen Recording permission; it asks once more if you move from a self-built copy to the released app.
+
+Updates arrive in the app: Nōtrino › About › Check for Updates, or leave "Automatically check for updates" on.
 
 ## Requirements
 

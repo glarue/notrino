@@ -53,6 +53,13 @@ fn rig(notes: usize) -> Rig {
     r
 }
 
+/// The defaults with the preset keys on; they ship off.
+fn keyed() -> MotionConfig {
+    let mut cfg = MotionConfig::default();
+    cfg.indicator.preset_keys = true;
+    cfg
+}
+
 impl Rig {
     /// Advances the clock in 8 ms frames, ticking each one.
     fn run(&self, ms: f64) {
@@ -1231,11 +1238,12 @@ fn an_outside_removal_of_the_selected_note_keeps_the_list_open() {
 /// The motion defaults with the indicator under preset `name` ("shutter" | "dash" | "custom"), or a former preset's
 /// `custom` config (`former_preset`: "today", "tight-split", "tight-leash", "shutter-vertex").
 fn preset(r: &Rig, name: &str) {
-    let mut cfg = MotionConfig::default();
+    let mut cfg = keyed();
     match name {
         "shutter" | "dash" | PRESET_CUSTOM => cfg.indicator.preset = name.into(),
         _ => cfg.indicator = crate::motion::config::former_preset(name),
     }
+    cfg.indicator.preset_keys = true;
     r.h.set_config(&cfg);
 }
 
@@ -1417,6 +1425,7 @@ fn tip_alpha(r: &Rig) -> f32 {
 fn cmd_shift_p_cycles_the_presets_and_o_goes_back() {
     use i_slint_backend_testing::ElementHandle;
     let r = rig(5);
+    r.h.set_config(&keyed());
     assert_eq!(r.h.preset(), "shutter", "the default");
     assert_eq!(tip_alpha(&r), 0.0);
     assert_eq!(ElementHandle::find_by_element_id(&r.ui, "PanelWindow::preset-tip").count(), 0, "no tip");
@@ -1447,6 +1456,7 @@ fn cmd_shift_p_cycles_the_presets_and_o_goes_back() {
 #[test]
 fn the_label_shows_then_fades_and_the_clock_stops() {
     let r = rig(5);
+    r.h.set_config(&keyed());
     r.chord(P, "p");
     assert!(r.h.s.borrow().wake, "the press wakes the clock");
     r.run(1192.0);
@@ -1484,7 +1494,7 @@ fn the_label_shows_then_fades_and_the_clock_stops() {
 fn the_file_names_the_launch_preset_and_a_reload_drops_the_pick() {
     let r = rig(5);
     let file = |name: &str| {
-        let mut cfg = MotionConfig::default();
+        let mut cfg = keyed();
         cfg.indicator.preset = name.into();
         cfg
     };
@@ -1515,7 +1525,7 @@ fn the_file_names_the_launch_preset_and_a_reload_drops_the_pick() {
     assert_eq!(r.ui.get_preset_label(), "Indicator: Shutter  1/2");
 
     // A former or unknown name runs the default, and the cycle starts there.
-    let shutter = IndicatorCfg::default().resolved();
+    let shutter = IndicatorCfg { preset_keys: true, ..IndicatorCfg::default() }.resolved();
     for name in ["today", "bogus"] {
         r.h.set_config(&file(name));
         assert_eq!(r.h.preset(), name);
@@ -1530,6 +1540,7 @@ fn the_file_names_the_launch_preset_and_a_reload_drops_the_pick() {
 fn the_preset_keys_type_nothing_and_leave_italic_alone() {
     use crate::app::key_tests::typed;
     let r = rig(5);
+    r.h.set_config(&keyed());
     let log = Rc::new(RefCell::new(Vec::<String>::new()));
     let l = log.clone();
     r.ui.on_wrap(move |m, _| l.borrow_mut().push(format!("wrap{m}")));
@@ -1669,7 +1680,7 @@ fn tune_save_under_a_named_preset_writes_the_files_values_and_never_the_pick() {
     let path = d.path().join("motion.toml");
     r.h.enable_tune(path.clone());
     for (k, c) in [(1200.0, 70.0), (900.0, 55.0)] {
-        let mut file = MotionConfig::default();
+        let mut file = keyed();
         file.indicator.preset = "shutter".into();
         (file.indicator.follow_stiffness, file.indicator.follow_damping) = (k, c);
         r.h.set_config(&file);
