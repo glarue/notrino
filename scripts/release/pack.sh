@@ -8,6 +8,7 @@
 #   NOTRINO_SIGN_IDENTITY   the codesigning identity (default: the first 'Developer ID Application:' identity)
 #   NOTRINO_NOTARY_PROFILE  the notarytool keychain profile (default: notrino-notary)
 #   VPK                     the vpk command (default: vpk)
+#   GITHUB_TOKEN            when set, authenticates vpk's download of the last release (CI sets it)
 set -euo pipefail
 
 usage() {
@@ -61,7 +62,12 @@ cargo build -p notrino --release
 notrino_bundle "$ROOT/target/release/notrino" "$APP" ""
 
 # 4. The last release's packages, so vpk can make a delta. Before the first release there are none.
-if ! "$VPK" download github --repoUrl https://github.com/glarue/notrino -o "$VELOPACK"; then
+# A shared runner's unauthenticated GitHub API calls hit the rate limit, so CI's token goes along when there is one.
+download=(download github --repoUrl https://github.com/glarue/notrino -o "$VELOPACK")
+if [[ -n "${GITHUB_TOKEN:-}" ]]; then
+  download+=(--token "$GITHUB_TOKEN")
+fi
+if ! "$VPK" "${download[@]}"; then
   echo "warning: no earlier release downloaded; packing without a delta" >&2
 fi
 
@@ -80,9 +86,17 @@ PACKED_APP="$(find "$PORTABLE" -maxdepth 1 -name '*.app' -type d)"
 [[ -n "$PACKED_APP" && -d "$PACKED_APP" ]] || die "Notrino-osx-Portable.zip doesn't hold exactly one .app"
 notrino_dmg "$PACKED_APP" "$DMG"
 
-# 7. Sign, notarize and staple the DMG. An Invalid notarization leaves no ticket, so the staple fails.
+# 7. Sign, notarize and staple the DMG. A submission that fails, times out or isn't Accepted stops here, naming the
+# command that prints Apple's log of it.
 codesign --sign "$IDENTITY" --timestamp "$DMG"
-xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait
+status=0
+submitted="$(xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait --timeout 1h 2>&1 |
+  tee /dev/stderr)" || status=$?
+if [[ "$status" -ne 0 || "$submitted" != *"status: Accepted"* ]]; then
+  submission="$(awk '$1 == "id:" { print $2; exit }' <<<"$submitted")"
+  echo "Apple's log: xcrun notarytool log ${submission:-<submission id>} --keychain-profile $NOTARY_PROFILE" >&2
+  die "the DMG's notarization failed, timed out or wasn't accepted"
+fi
 xcrun stapler staple "$DMG"
 
 # Verify both, failing on any miss.

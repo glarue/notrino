@@ -2,6 +2,8 @@ name: CI
 on:
   push:
   pull_request:
+  # release.yml runs these tests before it packs a release.
+  workflow_call:
 jobs:
   test:
     strategy:
