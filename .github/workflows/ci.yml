@@ -1,6 +1,8 @@
 name: CI
 on:
+  # Branches only: a pushed tag runs these tests once, through release.yml.
   push:
+    branches: ['**']
   pull_request:
   # release.yml runs these tests before it packs a release.
   workflow_call:
@@ -19,5 +21,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: bash scripts/tests/public-hygiene.sh
+      # The release scripts: none signs, uploads or runs the app (bundle-test makes a DMG in a temp dir).
+      - run: bash scripts/tests/notes-test.sh
+      - run: bash scripts/tests/release-prep-test.sh
+      - run: bash scripts/tests/cask-test.sh
+      - run: bash scripts/tests/bundle-test.sh
       - run: cargo test -p notrino-core
       - run: cargo test -p notrino
