@@ -18,3 +18,6 @@ Every line in the mark comes from the 1970 bubble-chamber photograph of the firs
 - The macron is the electron curl straight above the collision point, traced by hand, snapped to the strokes and smoothed with its small hooks kept.
 
 The wordmark's lettering is Helvetica Neue Light as a stand-in; outline the final face before production use.
+
+`notrino-wordmark.png` and `notrino-wordmark-dark.png` are the two wordmarks rendered at 1440×520 (resvg, with the text in
+Helvetica Neue) for the repository page, where the SVGs' text would fall back to another font.

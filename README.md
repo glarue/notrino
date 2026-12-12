@@ -1,4 +1,9 @@
-# Nōtrino
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/notrino-wordmark-dark.png">
+    <img alt="Nōtrino" src="docs/brand/notrino-wordmark.png" width="360">
+  </picture>
+</h1>
 
 [![CI](https://github.com/glarue/notrino/actions/workflows/ci.yml/badge.svg)](https://github.com/glarue/notrino/actions/workflows/ci.yml)
 
