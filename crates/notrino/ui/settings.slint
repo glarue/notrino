@@ -420,10 +420,12 @@ export component SettingsWindow inherits Window {
     in property <AboutFacts> about;
     in property <string> about-flash;
     out property <length> about-card-h: about-card.content-h;
-    // The card's updater: its status line and button (`update::ctl`), and the `check_updates` setting its switch shows.
+    // The card's updater: its status line and button (`update::ctl`), the `check_updates` setting its switch shows,
+    // and whether Release notes shows (not in a development build).
     in property <string> update-line;
     in property <string> update-action;
     in property <bool> update-auto;
+    in property <bool> show-release-notes: true;
     // A place's button (its index in `about.places`), Copy Info, the project's page, the updater's button and switch,
     // and the release notes.
     callback about-show(int);
@@ -633,6 +635,7 @@ export component SettingsWindow inherits Window {
                         update-line: root.update-line;
                         update-action: root.update-action;
                         update-auto: root.update-auto;
+                        show-release-notes: root.show-release-notes;
                         show(i) => {
                             root.about-show(i);
                         }

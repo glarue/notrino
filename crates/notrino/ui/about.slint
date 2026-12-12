@@ -23,11 +23,11 @@ export struct AboutFacts {
 
 // The About card: Settings' About section, and the About window's. At its head, a centered column: the wordmark and
 // the version, the build and the system. Then, left-aligned, the updater: its status line beside the button that fits
-// it, over the switch for automatic checks and the Release notes link. Then one row per place (its label over its
-// path, and its button) and the project's page, each `row-h` apart. At its foot, Copy Info and Slint's AboutSlint. The
-// head, the updater and the foot are measured by their layouts (the updater's rows have fixed heights, so the card
-// keeps its height whatever the status); the rows sit at a fixed stride between them (a layout counts repeated rows
-// only once a layout pass has made them, too late for `content-h`'s first read).
+// it, over the switch for automatic checks and the Release notes link (none in a development build). Then one row per
+// place (its label over its path, and its button) and the project's page, each `row-h` apart. At its foot, Copy Info
+// and Slint's AboutSlint. The head, the updater and the foot are measured by their layouts (the updater's rows have
+// fixed heights, so the card keeps its height whatever the status); the rows sit at a fixed stride between them (a
+// layout counts repeated rows only once a layout pass has made them, too late for `content-h`'s first read).
 export component AboutCard inherits Rectangle {
     in property <AboutFacts> facts;
     // The app's version (`CARGO_PKG_VERSION`): "Version {version}" under the wordmark.
@@ -40,10 +40,12 @@ export component AboutCard inherits Rectangle {
     // sidebar says them, so VoiceOver reads them once.
     in property <bool> speak-brand: false;
     // The updater's status line (`update::ctl::status_line`; empty: none) and the button that fits it
-    // (`status_action`; empty: none), and the `check_updates` setting, which the card's switch shows.
+    // (`status_action`; empty: none), and the `check_updates` setting, which the card's switch shows. Release notes
+    // shows unless updates are off (a development build has no release of its own).
     in property <string> update-line;
     in property <string> update-action;
     in property <bool> update-auto;
+    in property <bool> show-release-notes: true;
     // As tall as the content lays out: the head, the updater, the rows, the foot.
     out property <length> content-h: about-head.preferred-height + about-update.preferred-height + root.list-h + about-foot.preferred-height;
     // A place's button (its index in `facts.places`), Copy Info, and the project's page.
@@ -164,7 +166,8 @@ export component AboutCard inherits Rectangle {
     }
 
     // The updater: its status line (wrapped to two lines at most, the rest elided; read in full) and the button that
-    // fits it, then the switch for automatic checks and, at the right, the running version's release notes.
+    // fits it, then the switch for automatic checks and, at the right, the running version's release notes (while
+    // `show-release-notes`).
     about-update := VerticalLayout {
         x: 16px;
         y: about-head.height;
@@ -222,7 +225,7 @@ export component AboutCard inherits Rectangle {
                 horizontal-stretch: 1;
             }
 
-            LinkButton {
+            if root.show-release-notes: LinkButton {
                 text: "Release notes";
                 clicked => {
                     root.release-notes();
@@ -363,13 +366,14 @@ export component AboutWindow inherits Window {
     // ⌘Q.
     callback quit();
     // The card's facts (`settings::about::about_facts`), its "Copied" (shown while it isn't empty), the app's version
-    // (`CARGO_PKG_VERSION`) and the updater's line, button and setting, as the Settings window has them.
+    // (`CARGO_PKG_VERSION`) and the updater's line, button, setting and Release notes, as the Settings window has them.
     in property <AboutFacts> about;
     in property <string> about-flash;
     in property <string> version;
     in property <string> update-line;
     in property <string> update-action;
     in property <bool> update-auto;
+    in property <bool> show-release-notes: true;
     // The window wears dark tokens (`SettingsCtl`, as for Settings): the wordmark takes its light-ink variant.
     in property <bool> brand-dark: true;
     // A place's button (its index in `about.places`), Copy Info, the project's page, the updater's button and switch,
@@ -414,6 +418,7 @@ export component AboutWindow inherits Window {
             update-line: root.update-line;
             update-action: root.update-action;
             update-auto: root.update-auto;
+            show-release-notes: root.show-release-notes;
             show(i) => {
                 root.about-show(i);
             }

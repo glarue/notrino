@@ -64,15 +64,21 @@ fn app_name() -> String {
     format!("{}.app", crate::DISPLAY_NAME)
 }
 
+/// The name the app a move replaces takes beside it while the copy takes its place, and keeps in the Trash after:
+/// `Nōtrino (previous).app`, which the user can find there.
+fn previous_name() -> String {
+    format!("{} (previous).app", crate::DISPLAY_NAME)
+}
+
 /// Moves the app running at `running`, its bundle at `bundle`, into Applications and starts it there:
 /// 1. The source is the original of a translocated app (where the user put it), or `bundle` on the disk image.
 /// 2. It goes to `/Applications/Nōtrino.app`, or to `~/Applications` (made when missing) when `/Applications` can't be
 ///    written. An app already there is replaced only after `confirm_replace` says so. When that app is the source itself
 ///    (a quarantined app in Applications, run translocated), there is nothing to ask: it is replaced by its own copy.
 /// 3. The copy is made beside it under a hidden name first, and its quarantine cleared; then it is swapped in
-///    (`swap_in`), with an app at the destination at every step: the old app is set aside under a hidden name, the copy
-///    takes its name, and only then does the old app go to the Trash. What an earlier move left behind is cleared
-///    first: its copy removed, an old app set aside to the Trash.
+///    (`swap_in`), with an app at the destination at every step: the old app is set aside as `Nōtrino (previous).app`
+///    (`previous_name`), the copy takes its name, and only then does the old app go to the Trash, where that name finds
+///    it. What an earlier move left behind is cleared first: its copy removed, an old app set aside to the Trash.
 /// 4. The copy is started. Then a translocated app's original goes to the Trash. A trash failure is logged, not fatal,
 ///    and nothing on the disk image is ever trashed.
 ///
@@ -92,7 +98,7 @@ pub fn move_to_applications(running: &Placement, bundle: &Path, ops: &dyn MoveOp
         return Ok(Moved::Cancelled);
     }
     let staged = folder.join(format!(".{}.moving", app_name()));
-    let aside = folder.join(format!(".{}.old", app_name()));
+    let aside = folder.join(previous_name());
     if ops.exists(&staged) {
         failed(ops.remove(&staged), WHY_STALE, || format!("couldn't remove {}", staged.display()))?;
     }
@@ -469,8 +475,8 @@ mod tests {
 
     /// The copy's name beside the app while it is made.
     const STAGED: &str = "/Applications/.Nōtrino.app.moving";
-    /// The old app's name while the copy takes its place.
-    const ASIDE: &str = "/Applications/.Nōtrino.app.old";
+    /// The old app's name while the copy takes its place, and in the Trash after.
+    const ASIDE: &str = "/Applications/Nōtrino (previous).app";
 
     /// An old app in Applications, with a binary beside its `Info.plist`; its files and bytes, as `tree` lists them.
     fn old_app(ops: &FakeOps) -> Vec<(String, String)> {
@@ -580,6 +586,7 @@ mod tests {
         assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("downloaded"));
         assert_eq!(ops.names("/Applications"), ["Nōtrino.app"], "nothing left beside it");
         assert_eq!(ops.trashed(), ["downloaded", "old"]);
+        assert_eq!(ops.names("/Trash"), ["0 Nōtrino (previous).app", "1 Nōtrino.app"], "the replaced app, by a name to find");
     }
 
     /// A copy that fails, or a quarantine that can't be cleared: the partial copy is removed, the old app (its bytes
@@ -684,18 +691,20 @@ mod tests {
     }
 
     /// What a move that never finished left beside the app is cleared before a new copy is made: its copy removed, an
-    /// old app it set aside sent to the Trash.
+    /// old app it set aside (`Nōtrino (previous).app`) sent to the Trash.
     #[test]
     fn a_stale_copy_is_cleared_first() {
         let ops = FakeOps::new();
         ops.put(STAGED, "half");
         ops.put(ASIDE, "older");
+        assert_eq!(ops.names("/Applications"), [".Nōtrino.app.moving", "Nōtrino (previous).app"]);
         let moved = move_to_applications(&Placement::DiskImage, Path::new(ON_DMG), &ops);
         assert_eq!(moved, Ok(Moved::Done(IN_APPLICATIONS.into())));
         assert_eq!(ops.log()[..3], lines(&[&format!("remove {STAGED}"), &format!("trash {ASIDE}"), &format!("copy {ON_DMG} → {STAGED}")]));
         assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("disk image"));
         assert_eq!(ops.names("/Applications"), ["Nōtrino.app"]);
         assert_eq!(ops.trashed(), ["older"]);
+        assert_eq!(ops.names("/Trash"), ["0 Nōtrino (previous).app"]);
     }
 
     /// What an earlier move left that can't be cleared stops the move before anything is copied, saying why.
@@ -733,6 +742,7 @@ mod tests {
         );
         assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("quarantined"));
         assert_eq!(ops.trashed(), ["quarantined"], "only the old one");
+        assert_eq!(ops.names("/Trash"), ["0 Nōtrino (previous).app"]);
     }
 
     /// The real ops that stay in a temp dir: `ditto` makes the copy's folders and keeps its quarantine, which `xattr`

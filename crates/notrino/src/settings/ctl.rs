@@ -317,6 +317,7 @@ impl SettingsCtl {
             w.set_update_line(ui.get_update_line());
             w.set_update_action(ui.get_update_action());
             w.set_update_auto(ui.get_update_auto());
+            w.set_show_release_notes(ui.get_show_release_notes());
         }
         let k = self.tokens.get().unwrap_or_else(|| window_tokens(&self.store.effective(), &self.store.builtin()));
         wear(&w.global(), &w.global(), |d| w.set_brand_dark(d), &k);
@@ -386,15 +387,17 @@ impl SettingsCtl {
     }
 
     /// Shows the updater's status `line` (empty: none) and the button that fits it (`action`, its label; empty: none)
-    /// in the About section and the About window.
-    pub(crate) fn set_update(&self, line: &str, action: &str) {
+    /// in the About section and the About window, with Release notes while `notes` (not in a development build).
+    pub(crate) fn set_update(&self, line: &str, action: &str, notes: bool) {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_update_line(line.into());
             ui.set_update_action(action.into());
+            ui.set_show_release_notes(notes);
         }
         if let Some(a) = self.about_window() {
             a.set_update_line(line.into());
             a.set_update_action(action.into());
+            a.set_show_release_notes(notes);
         }
     }
 
@@ -3062,7 +3065,7 @@ pub(crate) mod tests {
         let failed = format!("Couldn't update: {}", "the feed answered with something long and unexpected ".repeat(4));
         let shown = [("", "Check for Updates"), (paused, "Move to Applications"), (failed.as_str(), "Check for Updates"), ("Checking for updates…", "")];
         for (line, action) in shown {
-            r.sc.set_update(line, action);
+            r.sc.set_update(line, action, true);
             let card = ElementHandle::find_by_element_id(&about, "AboutWindow::card").next().unwrap();
             assert!((card.size().height - h).abs() < 0.5, "{line:?}: the card keeps its height");
             let version = part(&about, "about-version").unwrap();
@@ -3129,6 +3132,32 @@ pub(crate) mod tests {
         spoken_in_card(&r.win, "Release notes")[0].invoke_accessible_default_action();
         let url = format!("https://github.com/glarue/notrino/releases/tag/v{}", env!("CARGO_PKG_VERSION"));
         assert_eq!(*opened.borrow(), [url.clone(), url]);
+    }
+
+    /// A development build (updates Off) has no release of its own: neither card shows Release notes. A build with
+    /// an updater shows it in both.
+    #[test]
+    fn release_notes_only_with_an_updater() {
+        let (r, about) = rig_with_about_window();
+        let record = r._sd.path().join(crate::update::record::FILE);
+        let u = UpdateCtl::new(None, Placement::Writable, record, true);
+        crate::app::connect_updates(&u, &r.sc);
+        about.show().unwrap();
+        assert_eq!(u.status(), Status::Off);
+        assert_eq!(about.get_update_line().as_str(), "Updates are off in development builds.");
+        assert!(spoken(&about, "Release notes").is_empty(), "the About window's card");
+        r.sc.ledger.scroll_to(r.win.get_content_h());
+        assert!(spoken_in_card(&r.win, "Release notes").is_empty(), "Settings' card");
+        let late = crate::AboutWindow::new().unwrap();
+        r.sc.attach_about_window(&late);
+        late.show().unwrap();
+        assert!(spoken(&late, "Release notes").is_empty(), "an About window attached after");
+
+        let (r, about, _u, _) = rig_with_updates(vec![]);
+        about.show().unwrap();
+        assert_eq!(spoken(&about, "Release notes").len(), 1);
+        r.sc.ledger.scroll_to(r.win.get_content_h());
+        assert_eq!(spoken_in_card(&r.win, "Release notes").len(), 1);
     }
 
     /// The About window shows Settings' facts (the one fill, `about_facts`, shared) and version, at once and after every

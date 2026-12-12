@@ -75,11 +75,12 @@ pub fn due(last_check: Option<SystemTime>, now: SystemTime, since_launch: Durati
 }
 
 /// Whether a downloaded update may apply as Nōtrino starts: only when no other Nōtrino is running (a second launch or
-/// the OCR helper must never replace the app under it), no update has failed to apply, and none handed off or applied
-/// at launch is still to be settled (`record::launch_outcome`: an apply that failed is found out first, so a bad one
-/// never loops, whether or not the updater marks the old version's relaunch as its own).
-pub fn apply_at_launch(another_running: bool, rec: &record::Record) -> bool {
-    !another_running && rec.failed.is_none() && rec.updating_to.is_none()
+/// the OCR helper must never replace the app under it), it runs where it can replace itself (`placement`: a copy
+/// opened from the disk image or translocated would fail at every launch), no update has failed to apply, and none
+/// handed off or applied at launch is still to be settled (`record::launch_outcome`: an apply that failed is found out
+/// first, so a bad one never loops, whether or not the updater marks the old version's relaunch as its own).
+pub fn apply_at_launch(another_running: bool, placement: &Placement, rec: &record::Record) -> bool {
+    !another_running && *placement == Placement::Writable && rec.failed.is_none() && rec.updating_to.is_none()
 }
 
 #[cfg(test)]
@@ -152,10 +153,25 @@ mod tests {
             ..Record::default()
         };
         let unsettled = Record { updating_to: Some("0.1.1".into()), ..Record::default() };
-        assert!(apply_at_launch(false, &Record::default()));
-        assert!(!apply_at_launch(true, &Record::default()), "another Nōtrino is running");
-        assert!(!apply_at_launch(false, &failed), "an update failed to apply");
-        assert!(!apply_at_launch(true, &failed));
-        assert!(!apply_at_launch(false, &unsettled), "an apply that hasn't been settled yet: it may have failed");
+        let here = &Placement::Writable;
+        assert!(apply_at_launch(false, here, &Record::default()));
+        assert!(!apply_at_launch(true, here, &Record::default()), "another Nōtrino is running");
+        assert!(!apply_at_launch(false, here, &failed), "an update failed to apply");
+        assert!(!apply_at_launch(true, here, &failed));
+        assert!(!apply_at_launch(false, here, &unsettled), "an apply that hasn't been settled yet: it may have failed");
+    }
+
+    /// Only where Nōtrino can replace itself: a copy opened from the disk image, a translocated one or one in a folder
+    /// it can't write leaves the downloaded update for the installed app.
+    #[test]
+    fn apply_at_launch_only_where_it_can_replace_itself() {
+        let elsewhere = [
+            Placement::DiskImage,
+            Placement::Translocated { original: "/Users/someone/Downloads/Nōtrino.app".into() },
+            Placement::ReadOnly,
+        ];
+        for p in elsewhere {
+            assert!(!apply_at_launch(false, &p, &Record::default()), "{p:?}");
+        }
     }
 }

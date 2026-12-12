@@ -1,5 +1,6 @@
 //! The Velopack [`Backend`]: reads the feed, downloads the update and hands it to Velopack's updater. Also what
 //! Velopack's startup hook is about to apply at launch (`note_launch_apply`).
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -81,18 +82,33 @@ pub fn pending_at_launch() -> Option<String> {
 
 /// Just before Velopack's startup hook runs with `auto_apply`: when it will apply a downloaded update, the record at
 /// `path` (`rec` as loaded) names the version first (`record::record_launch_apply`), as Restart's hand-off does, so an
-/// apply that fails is settled at the next launch and not tried again. Doesn't touch Velopack's variables.
-pub fn note_launch_apply(path: &Path, rec: &record::Record, auto_apply: bool) {
+/// apply that fails is settled at the next launch and not tried again. Whether the hook may go on and apply (`recorded`):
+/// not when that record can't be written. Doesn't touch Velopack's variables.
+pub fn note_launch_apply(path: &Path, rec: &record::Record, auto_apply: bool) -> bool {
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     // As Velopack reads them (`env::var(..).is_ok()`).
     let restarted = std::env::var(RESTARTED_ENV).is_ok();
     let debug = std::env::var(DEBUG_ENV).is_ok();
     let will_apply = hook_applies(auto_apply, &args, restarted, debug);
     let pending = if will_apply { pending_at_launch() } else { None };
-    let Some(after) = record::record_launch_apply(rec, will_apply, pending.as_deref(), env!("CARGO_PKG_VERSION")) else { return };
-    match record::save(path, &after) {
-        Ok(()) => log::info!("applying the update to {} at launch", after.updating_to.as_deref().unwrap_or_default()),
-        Err(e) => log::warn!("couldn't write the update record {}: {e}", path.display()),
+    let after = record::record_launch_apply(rec, will_apply, pending.as_deref(), env!("CARGO_PKG_VERSION"));
+    recorded(path, after.as_ref(), record::save)
+}
+
+/// Whether a launch apply may go ahead once the record `after` (`record::record_launch_apply`'s; none: nothing to
+/// write) is written to `path` with `save`: always with nothing to write, else only when it was written. An apply the
+/// record doesn't name could fail at every launch unnoticed.
+fn recorded(path: &Path, after: Option<&record::Record>, save: impl FnOnce(&Path, &record::Record) -> io::Result<()>) -> bool {
+    let Some(after) = after else { return true };
+    match save(path, after) {
+        Ok(()) => {
+            log::info!("applying the update to {} at launch", after.updating_to.as_deref().unwrap_or_default());
+            true
+        }
+        Err(e) => {
+            log::warn!("couldn't write the update record {} ({e}); the downloaded update isn't applied at launch", path.display());
+            false
+        }
     }
 }
 
@@ -108,6 +124,32 @@ pub fn velopack_backend() -> Option<Arc<dyn Backend>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A launch apply goes ahead only once the record names it: with nothing to write it may (nothing applies, or the
+    /// record says so already); with a record written it does; with one that can't be written it doesn't, so an apply
+    /// nobody recorded can't fail at every launch.
+    #[test]
+    fn a_launch_apply_goes_ahead_only_once_recorded() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(record::FILE);
+        let after = record::Record { updating_to: Some("0.1.1".into()), ..record::Record::default() };
+        let calls = std::cell::Cell::new(0);
+        let saved = |_: &Path, _: &record::Record| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        assert!(recorded(&path, None, saved), "nothing to write");
+        assert_eq!(calls.get(), 0, "nothing written");
+        assert!(recorded(&path, Some(&after), saved), "written");
+        assert_eq!(calls.get(), 1);
+        assert!(!recorded(&path, Some(&after), |_, _| Err(std::io::Error::other("disk full"))), "the save failed");
+        // The real save, where a file sits in place of the record's folder.
+        let blocked = d.path().join("file");
+        std::fs::write(&blocked, "").unwrap();
+        assert!(!recorded(&blocked.join(record::FILE), Some(&after), record::save), "the folder can't be made");
+        assert!(recorded(&path, Some(&after), record::save));
+        assert_eq!(record::load(&path), after);
+    }
 
     #[test]
     fn velopack_backend_is_off_under_test() {

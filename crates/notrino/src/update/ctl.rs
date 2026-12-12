@@ -1,12 +1,13 @@
 //! `UpdateCtl`: the updater on the UI thread. While the `check_updates` setting is on, it checks the feed about a
 //! minute after launch and then whenever a day has passed since the last check (`update::due`, by the wall clock),
-//! looking every `TICK`; "Check for Updates…" checks at any time. A check that finds a newer version downloads it, and
-//! the update is then ready for a restart (`restart`): it is handed to the updater, and Nōtrino quits as Quit does. The
-//! next launch settles that restart (`record::launch_outcome`): an update that didn't apply shows as Failed, and isn't
-//! fetched again by an automatic check that day. The backend's checks and downloads run on a worker thread, and what
-//! they give lands back here through the event loop (`slint::invoke_from_event_loop`). Each change of status goes to
-//! whoever listens (`on_change`), worded for the About card by `status_line` (`UpdateCtl::line`, which also says why a
-//! move to Applications failed) and `status_action`, for the panel's footer once by `take_ready_hint`.
+//! looking every `TICK`, an update ready or not; "Check for Updates…" checks at any time. A check that finds a newer
+//! version downloads it, and the update is then ready for a restart (`restart`): it is handed to the updater, and
+//! Nōtrino quits as Quit does. The next launch settles that restart (`record::launch_outcome`): an update that didn't
+//! apply shows as Failed, and isn't fetched again by an automatic check that day. The backend's checks and downloads
+//! run on a worker thread, and what they give lands back here through the event loop (`slint::invoke_from_event_loop`).
+//! Each change of status goes to whoever listens (`on_change`), worded for the About card by `status_line`
+//! (`UpdateCtl::line`, which also says why a move to Applications failed) and `status_action`, for the panel's footer
+//! once by `take_ready_hint`.
 
 use std::cell::{Cell, RefCell};
 use std::panic::{self, AssertUnwindSafe};
@@ -409,9 +410,10 @@ impl UpdateCtl {
     }
 
     /// A look for a due check (`update::due`, from the record's last check or this run's last ask, whichever is later):
-    /// only while the setting is on, and only when a check could start and no update waits for a restart.
+    /// only while the setting is on, and only when a check could start. An update ready for a restart is checked past
+    /// too: it stays ready unless a newer one downloads in its place (`landed`).
     fn tick(&self) {
-        if !self.auto.get() || !matches!(self.status(), Status::Idle | Status::UpToDate { .. } | Status::Failed(_)) {
+        if !self.auto.get() || !matches!(self.status(), Status::Idle | Status::UpToDate { .. } | Status::Failed(_) | Status::Ready(_)) {
             return;
         }
         let now = (self.clock)();
@@ -462,8 +464,9 @@ impl UpdateCtl {
 
     /// A check that answered is recorded (`last_check`); a newer version is downloaded, and once it is, it is ready
     /// and an earlier failure is forgotten. A failure says why. An automatic check doesn't fetch the version whose update
-    /// failed to apply today: that stays Failed until the next day's check. An update ready when the check started stays
-    /// ready through it, failed or not, unless a newer one downloads in its place.
+    /// failed to apply today: that stays Failed (or the update ready before stays ready) until the next day's check. An
+    /// update ready when the check started stays ready through it, failed or not, unless a newer one downloads in its
+    /// place.
     fn landed(&self, d: Done) {
         let ready = self.ready_before.borrow().clone();
         match d {
@@ -475,7 +478,7 @@ impl UpdateCtl {
                     Some(v) if ready.as_deref() != Some(v.as_str()) => {
                         if !by_hand && self.failed_today(&rec, &v) {
                             log::info!("the update to {v} failed to apply today; it is fetched again tomorrow");
-                            return self.set(Status::Failed(didnt_apply(&v)));
+                            return self.set(ready.map_or_else(|| Status::Failed(didnt_apply(&v)), Status::Ready));
                         }
                         self.set(Status::Downloading(v.clone()));
                         self.on_worker(move |b| {
@@ -801,7 +804,7 @@ mod tests {
     }
 
     /// An automatic check that finds a newer version downloads it, and then it is ready. The record keeps when the feed
-    /// answered. Nothing more is asked while it waits for a restart.
+    /// answered. Nothing more is asked until a day has passed.
     #[test]
     fn auto_check_downloads_and_ends_ready() {
         let r = rig(vec![Ok(Some("0.1.1".into()))]);
@@ -810,9 +813,44 @@ mod tests {
         assert_eq!(r.fake.calls(), ["check", "download"]);
         assert_eq!(r.record().last_check, Some(r.now()));
         r.wait(HOUR - MINUTE);
-        r.hours(48);
+        r.hours(23);
         assert_eq!(r.fake.calls(), ["check", "download"]);
         assert_eq!(r.u.status(), Status::Ready("0.1.1".into()));
+    }
+
+    /// Automatic checks go on while an update is ready: a day later, one that finds a newer version downloads it, and
+    /// it is ready in place of the first; one that finds nothing newer leaves it ready.
+    #[test]
+    fn auto_checks_go_on_while_ready() {
+        let r = rig(vec![Ok(Some("0.1.1".into())), Ok(Some("0.1.2".into()))]);
+        r.wait(MINUTE);
+        assert_eq!(r.u.status(), ready("0.1.1"));
+        r.wait(HOUR - MINUTE);
+        r.hours(23);
+        r.seen.borrow_mut().clear();
+        r.hours(1);
+        assert_eq!(r.fake.calls(), ["check", "download", "check", "download"]);
+        assert_eq!(r.seen(), [Status::Checking, Status::Downloading("0.1.2".into()), ready("0.1.2")]);
+        r.seen.borrow_mut().clear();
+        r.hours(24);
+        assert_eq!(r.fake.calls(), ["check", "download", "check", "download", "check"]);
+        assert_eq!(r.seen(), [Status::Checking, ready("0.1.2")], "nothing newer");
+    }
+
+    /// An automatic check while an update is ready keeps it when the newer version it finds failed to apply today.
+    #[test]
+    fn an_auto_check_while_ready_skips_a_version_that_failed_today() {
+        let r = rig(vec![Ok(Some("0.1.1".into())), Ok(Some("0.1.2".into()))]);
+        r.wait(MINUTE);
+        assert_eq!(r.u.status(), ready("0.1.1"));
+        r.wait(HOUR - MINUTE);
+        r.hours(23);
+        let day = local_day(r.now() + HOUR);
+        let failed = record::Failed { version: "0.1.2".into(), day };
+        record::save(&r.path, &record::Record { failed: Some(failed), ..r.record() }).unwrap();
+        r.hours(1);
+        assert_eq!(r.fake.calls(), ["check", "download", "check"], "not fetched again today");
+        assert_eq!(r.u.status(), ready("0.1.1"));
     }
 
     #[test]

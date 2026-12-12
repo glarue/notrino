@@ -4170,14 +4170,15 @@ pub(crate) fn connect_ready_hint(u: &Rc<UpdateCtl>, ctl: &Rc<Ctl>) {
 }
 
 /// Shows `u`'s status in `sc`'s About card (and the About window's), now and at every change: its line
-/// (`UpdateCtl::line`, which says why a move to Applications failed) and its button, which runs what the status offers
-/// (`UpdateCtl::act`). A change of the `check_updates` setting reaches `u` (`UPDATES`).
+/// (`UpdateCtl::line`, which says why a move to Applications failed), its button, which runs what the status offers
+/// (`UpdateCtl::act`), and Release notes unless updates are off (a development build). A change of the
+/// `check_updates` setting reaches `u` (`UPDATES`).
 pub(crate) fn connect_updates(u: &Rc<UpdateCtl>, sc: &Rc<SettingsCtl>) {
     let show = {
         let (sc, w) = (Rc::downgrade(sc), Rc::downgrade(u));
         move |s: &crate::update::Status| {
             if let (Some(sc), Some(u)) = (sc.upgrade(), w.upgrade()) {
-                sc.set_update(&u.line(), status_action(s));
+                sc.set_update(&u.line(), status_action(s), *s != crate::update::Status::Off);
             }
         }
     };
