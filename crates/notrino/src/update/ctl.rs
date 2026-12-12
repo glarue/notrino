@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
+use super::mover::{self, Moved, MoveOps};
 use super::place::Placement;
 use super::{due, record, Backend, Status, FIRST_CHECK_DELAY, TICK};
 
@@ -126,10 +127,15 @@ pub struct UpdateCtl {
     ready_before: RefCell<Option<String>>,
     /// The version whose line the panel was given (`take_ready_hint`): once per version.
     hinted: RefCell<Option<String>>,
-    /// What Restart runs once the update is handed off: the app's Quit (`set_quit_hook`).
+    /// What Restart runs once the update is handed off, and Move to Applications once the moved copy started: the app's
+    /// Quit (`set_quit_hook`).
     quit: RefCell<Rc<dyn Fn()>>,
     /// Restart handed the update off; the quit is on its way.
     handed_off: Cell<bool>,
+    /// What Move to Applications moves: the running bundle, through these ops (`set_mover`). None outside a bundle.
+    mover: RefCell<Option<(PathBuf, Rc<dyn MoveOps>)>>,
+    /// Move to Applications started the moved copy; the quit is on its way.
+    moved: Cell<bool>,
     /// The `check_updates` setting.
     auto: Cell<bool>,
     clock: Clock,
@@ -178,6 +184,8 @@ impl UpdateCtl {
             hinted: RefCell::new(None),
             quit: RefCell::new(Rc::new(|| log::error!("the update was handed off, but nothing quits"))),
             handed_off: Cell::new(false),
+            mover: RefCell::new(None),
+            moved: Cell::new(false),
             auto: Cell::new(auto),
             clock,
             started: Cell::new(now),
@@ -212,9 +220,15 @@ impl UpdateCtl {
         self.auto.set(on);
     }
 
-    /// What Restart runs once the update is handed off: the app's Quit, through its queue.
+    /// What Restart runs once the update is handed off, and Move to Applications once the moved copy started: the app's
+    /// Quit, through its queue.
     pub fn set_quit_hook(&self, f: impl Fn() + 'static) {
         *self.quit.borrow_mut() = Rc::new(f);
+    }
+
+    /// What Move to Applications moves: the running bundle `bundle`, through `ops`.
+    pub fn set_mover(&self, bundle: PathBuf, ops: Rc<dyn MoveOps>) {
+        *self.mover.borrow_mut() = Some((bundle, ops));
     }
 
     /// Check for Updates: checks now, setting or not. Nothing while a check or download is out, nor while updates are
@@ -247,9 +261,36 @@ impl UpdateCtl {
         }
     }
 
-    /// Move to Applications, offered while Nōtrino runs from the disk image or translocated: will copy the app into
-    /// Applications, clear its quarantine, start the copy and quit, so that updates can apply. Does nothing yet.
-    pub fn move_to_applications(&self) {}
+    /// Move to Applications, offered while updates pause on the disk image or translocated (the About card, the
+    /// menu-bar menu): copies the app into Applications, clears its quarantine and starts the copy there
+    /// (`mover::move_to_applications`, from the bundle `set_mover` gave), then quits as Quit does (`set_quit_hook`), so
+    /// that updates can apply. On the UI thread: the replace question is a native alert.
+    ///
+    /// A move the user cancels, or one that fails, quits nothing, and updates stay paused (a failure is logged). A press
+    /// after a done move does nothing (its quit is on the way), nor does one anywhere else or without a bundle.
+    pub fn move_to_applications(&self) {
+        if self.moved.get() {
+            return;
+        }
+        let Status::Paused(running @ (Placement::DiskImage | Placement::Translocated { .. })) = self.status() else {
+            log::info!("Move to Applications with nothing to move: {:?}", self.status());
+            return;
+        };
+        let Some((bundle, ops)) = self.mover.borrow().clone() else {
+            log::warn!("Move to Applications without a bundle to move");
+            return;
+        };
+        match guarded(|| mover::move_to_applications(&running, &bundle, &*ops)) {
+            Ok(Moved::Done(dest)) => {
+                log::info!("moved to {}; quitting", dest.display());
+                self.moved.set(true);
+                let quit = self.quit.borrow().clone();
+                quit();
+            }
+            Ok(Moved::Cancelled) => log::info!("Move to Applications cancelled: the app already there stays"),
+            Err(why) => log::warn!("couldn't move {} to Applications: {why}", crate::DISPLAY_NAME),
+        }
+    }
 
     /// Restart to Update, offered once an update is ready (the About card, the menu-bar menu, the panel's line):
     /// 1. writes the version to the record (`updating_to`, which the next launch settles: `settle_launch`);
@@ -855,6 +896,64 @@ mod tests {
         r.u.act();
         assert_eq!(r.fake.calls(), ["check", "download", "hand_off"]);
         assert_eq!(r.quits(), 1);
+    }
+
+    /// While updates pause on the disk image or translocated, the card's button moves the app to Applications
+    /// (`mover::move_to_applications`, from the running bundle) and, once the moved copy started, quits, once: a second
+    /// press moves nothing again. A move the user cancels, or one that fails, quits nothing and leaves updates paused.
+    /// Elsewhere, or with nothing to move it, the move does nothing.
+    #[test]
+    fn the_action_when_paused_moves_to_applications() {
+        use super::super::mover::fakes::{FakeOps, DOWNLOADS, IN_APPLICATIONS, ON_DMG, TRANSLOCATED};
+        let rig_at = |p: Placement, bundle: &str| {
+            let r = rig_with(Some(FakeBackend::new(vec![Ok(Some("0.1.1".into()))])), p, true);
+            let ops = Rc::new(FakeOps::new());
+            r.u.set_mover(bundle.into(), ops.clone());
+            (r, ops)
+        };
+        let copies = |ops: &FakeOps| ops.log().iter().filter(|l| l.starts_with("copy ")).count();
+
+        let (r, ops) = rig_at(Placement::DiskImage, ON_DMG);
+        assert_eq!(action(&r.u.status()), Some(Action::MoveToApplications));
+        r.u.act();
+        assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("disk image"));
+        assert_eq!(ops.log().last(), Some(&format!("relaunch {IN_APPLICATIONS}")));
+        assert_eq!(r.quits(), 1);
+        r.u.act();
+        assert_eq!((copies(&ops), r.quits()), (1, 1), "a second press");
+        assert!(r.fake.calls().is_empty(), "the feed is never asked");
+
+        let (r, ops) = rig_at(Placement::Translocated { original: DOWNLOADS.into() }, TRANSLOCATED);
+        r.u.act();
+        assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("downloaded"));
+        assert_eq!(r.quits(), 1);
+
+        let (r, ops) = rig_at(Placement::DiskImage, ON_DMG);
+        ops.put(IN_APPLICATIONS, "old");
+        r.u.act();
+        assert_eq!(ops.log(), [format!("confirm_replace {IN_APPLICATIONS}")], "cancelled");
+        assert_eq!(r.quits(), 0);
+        assert_eq!(r.u.status(), Status::Paused(Placement::DiskImage));
+
+        let (r, ops) = rig_at(Placement::DiskImage, ON_DMG);
+        ops.fail.set(Some("copy"));
+        r.u.act();
+        assert_eq!(copies(&ops), 1);
+        assert_eq!(r.quits(), 0, "failed");
+        assert_eq!(r.u.status(), Status::Paused(Placement::DiskImage));
+        assert!(r.seen().is_empty());
+        r.u.act();
+        assert_eq!(copies(&ops), 2, "a failed move can be tried again");
+
+        for p in [Placement::ReadOnly, Placement::Writable] {
+            let (r, ops) = rig_at(p.clone(), ON_DMG);
+            r.u.move_to_applications();
+            assert!(ops.log().is_empty(), "{p:?}");
+            assert_eq!(r.quits(), 0, "{p:?}");
+        }
+        let r = rig_with(Some(FakeBackend::new(vec![])), Placement::DiskImage, true);
+        r.u.act();
+        assert_eq!(r.quits(), 0, "nothing to move it with");
     }
 
     /// Restart writes the version it hands off to into the record before the hand-off (`updating_to`, which the next

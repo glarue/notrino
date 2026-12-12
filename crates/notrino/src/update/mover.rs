@@ -1,0 +1,602 @@
+//! Move to Applications: the way out when updates pause because Nōtrino runs from a place it can't replace itself in,
+//! the disk image or Gatekeeper's read-only copy of a quarantined download. The app is copied into Applications (or
+//! `~/Applications` when this user can't write `/Applications`), its quarantine cleared, and the copy started, so this
+//! one can quit. The file work and the question go through a [`MoveOps`], so a test runs it in a temp dir.
+use std::io;
+use std::path::{Path, PathBuf};
+
+use super::place::Placement;
+
+/// The Applications folder every user's apps go in.
+pub const APPLICATIONS: &str = "/Applications";
+
+/// What the move does to files and asks the user. The real one is [`MacOps`].
+pub trait MoveOps {
+    /// Whether this user can write `/Applications`.
+    fn applications_writable(&self) -> bool;
+    /// `~/Applications`, which the copy makes when it is missing.
+    fn home_applications(&self) -> PathBuf;
+    /// Whether anything is at `p`.
+    fn exists(&self, p: &Path) -> bool;
+    /// Whether `a` and `b` are the same item on disk (false when either is missing).
+    fn same_item(&self, a: &Path, b: &Path) -> bool;
+    /// The native alert `Replace Nōtrino in Applications?` with Replace and Cancel, Cancel the default: true for Replace.
+    fn confirm_replace(&self, dest: &Path) -> bool;
+    /// Copies the bundle `from` to `to` (nothing there yet), making `to`'s folder when it is missing. Real: `ditto`.
+    fn copy(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Removes the `com.apple.quarantine` attribute from `p` and everything in it.
+    fn clear_quarantine(&self, p: &Path) -> io::Result<()>;
+    /// Moves `p` to the Trash. Real: `NSFileManager trashItemAtURL`.
+    fn trash(&self, p: &Path) -> io::Result<()>;
+    /// Renames `from` to `to`, in the same folder.
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    /// Deletes `p`, a copy of the move's own that won't be used.
+    fn remove(&self, p: &Path) -> io::Result<()>;
+    /// Starts the app at `app` as a new instance: `open -n <app> --args --relaunched` (`instance::RELAUNCHED_ARG`), so
+    /// it waits for this one to quit.
+    fn relaunch(&self, app: &Path) -> io::Result<()>;
+}
+
+/// How a move ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// The app is at this path and started from there: this one quits next.
+    Done(PathBuf),
+    /// The user kept the copy already in Applications: nothing changed.
+    Cancelled,
+}
+
+/// The bundle's name in Applications.
+fn app_name() -> String {
+    format!("{}.app", crate::DISPLAY_NAME)
+}
+
+/// Moves the app running at `running`, its bundle at `bundle`, into Applications and starts it there:
+/// 1. The source is the original of a translocated app (where the user put it), or `bundle` on the disk image.
+/// 2. It goes to `/Applications/Nōtrino.app`, or to `~/Applications` (made when missing) when `/Applications` can't be
+///    written. An app already there is replaced only after `confirm_replace` says so. When that app is the source itself
+///    (a quarantined app in Applications, run translocated), there is nothing to ask: it is replaced by its own copy.
+/// 3. The copy is made beside it under a hidden name first (one left by an earlier move is removed), and its quarantine
+///    cleared. Only then does the old app go to the Trash and the copy take its name, so a copy that fails leaves the
+///    old app as it was; whatever fails, the staged copy is removed.
+/// 4. The copy is started. Then a translocated app's original goes to the Trash. A trash failure is logged, not fatal,
+///    and nothing on the disk image is ever trashed.
+///
+/// `Cancelled` when the user keeps the app already there. An error says what failed, and nothing was started.
+pub fn move_to_applications(running: &Placement, bundle: &Path, ops: &dyn MoveOps) -> Result<Moved, String> {
+    let (source, original) = match running {
+        Placement::Translocated { original } => (original.as_path(), Some(original.as_path())),
+        Placement::DiskImage => (bundle, None),
+        Placement::Writable | Placement::ReadOnly => return Err(format!("{} doesn't run from the disk image or translocated", crate::DISPLAY_NAME)),
+    };
+    let folder = if ops.applications_writable() { PathBuf::from(APPLICATIONS) } else { ops.home_applications() };
+    let dest = folder.join(app_name());
+    let replacing = ops.exists(&dest);
+    if replacing && !ops.same_item(source, &dest) && !ops.confirm_replace(&dest) {
+        return Ok(Moved::Cancelled);
+    }
+    let staged = folder.join(format!(".{}.moving", app_name()));
+    if ops.exists(&staged) {
+        ops.remove(&staged).map_err(|e| format!("couldn't remove {}: {e}", staged.display()))?;
+    }
+    if let Err(why) = swap_in(ops, source, &staged, &dest, replacing) {
+        if ops.exists(&staged) {
+            if let Err(e) = ops.remove(&staged) {
+                log::warn!("couldn't remove {}: {e}", staged.display());
+            }
+        }
+        return Err(why);
+    }
+    ops.relaunch(&dest).map_err(|e| format!("couldn't start {}: {e}", dest.display()))?;
+    // A translocated app replaced in place: its original is now the app just moved in.
+    if let Some(original) = original.filter(|o| !ops.same_item(o, &dest)) {
+        if let Err(e) = ops.trash(original) {
+            log::warn!("{} moved to {}, but {} couldn't go to the Trash: {e}", crate::DISPLAY_NAME, dest.display(), original.display());
+        }
+    }
+    Ok(Moved::Done(dest))
+}
+
+/// Copies `source` to `staged` and clears its quarantine; only then trashes the app at `dest` (when `replacing`) and
+/// renames the copy to `dest`. Stops at the first failure, saying what failed.
+fn swap_in(ops: &dyn MoveOps, source: &Path, staged: &Path, dest: &Path, replacing: bool) -> Result<(), String> {
+    ops.copy(source, staged).map_err(|e| format!("couldn't copy {} to {}: {e}", source.display(), staged.display()))?;
+    ops.clear_quarantine(staged).map_err(|e| format!("couldn't clear the quarantine of {}: {e}", staged.display()))?;
+    if replacing {
+        ops.trash(dest).map_err(|e| format!("couldn't move {} to the Trash: {e}", dest.display()))?;
+    }
+    ops.rename(staged, dest).map_err(|e| format!("couldn't rename {} to {}: {e}", staged.display(), dest.display()))
+}
+
+/// The real ops: `ditto`, `xattr`, the Finder's Trash, `open`, and an `NSAlert` for the question.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MacOps;
+
+#[cfg(target_os = "macos")]
+impl MoveOps for MacOps {
+    /// `access(W_OK)` on `/Applications`.
+    fn applications_writable(&self) -> bool {
+        super::place::mac::may_write(Path::new(APPLICATIONS))
+    }
+
+    fn home_applications(&self) -> PathBuf {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")).join("Applications")
+    }
+
+    /// Anything, a broken link too.
+    fn exists(&self, p: &Path) -> bool {
+        p.symlink_metadata().is_ok()
+    }
+
+    /// The same device and inode, whatever the paths' spelling (`Nōtrino` composed or not, any case).
+    fn same_item(&self, a: &Path, b: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        matches!((a.metadata(), b.metadata()), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+
+    fn confirm_replace(&self, dest: &Path) -> bool {
+        log::info!("asking before replacing {}", dest.display());
+        mac::confirm_replace()
+    }
+
+    /// `ditto`, which makes `to`'s folders.
+    fn copy(&self, from: &Path, to: &Path) -> io::Result<()> {
+        mac::run(std::process::Command::new("/usr/bin/ditto").arg(from).arg(to))
+    }
+
+    /// `xattr -d -r -s`: each item, and each link itself rather than what it points at (a broken link would fail).
+    fn clear_quarantine(&self, p: &Path) -> io::Result<()> {
+        mac::run(std::process::Command::new("/usr/bin/xattr").args(["-d", "-r", "-s", "com.apple.quarantine"]).arg(p))
+    }
+
+    fn trash(&self, p: &Path) -> io::Result<()> {
+        crate::platform::trash(p)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)
+    }
+
+    fn remove(&self, p: &Path) -> io::Result<()> {
+        crate::platform::delete_item(p)
+    }
+
+    /// `open -n <app> --args --relaunched` (`platform::relaunch_command`), which returns once the app is started.
+    fn relaunch(&self, app: &Path) -> io::Result<()> {
+        let paths = crate::platform::AppPaths { bundle: Some(app.to_path_buf()), exe: PathBuf::new() };
+        let (program, args) = crate::platform::relaunch_command(&paths);
+        mac::run(std::process::Command::new(program).args(args))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSAlert, NSAlertSecondButtonReturn};
+    use objc2_foundation::NSString;
+    use std::io;
+    use std::process::Command;
+
+    /// The question before an app already in Applications is replaced.
+    const REPLACE_TITLE: &str = "Replace Nōtrino in Applications?";
+
+    /// Runs `cmd` to its end: an error, with what it said on stderr, unless it succeeded.
+    pub(super) fn run(cmd: &mut Command) -> io::Result<()> {
+        let out = cmd.output()?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let said = String::from_utf8_lossy(&out.stderr);
+        Err(io::Error::other(format!("{} {}: {}", cmd.get_program().to_string_lossy(), out.status, said.trim())))
+    }
+
+    /// Asks `Replace Nōtrino in Applications?` in an app-modal alert, in front: Cancel is the default (Return), with
+    /// Replace beside it marked destructive. True for Replace. Main thread only; elsewhere it answers Cancel.
+    pub(super) fn confirm_replace() -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            log::warn!("the replace question was asked off the main thread; taken as Cancel");
+            return false;
+        };
+        crate::platform::activate_app();
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(REPLACE_TITLE));
+        // Added most prominent first: the first is the default.
+        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+        alert.addButtonWithTitle(&NSString::from_str("Replace")).setHasDestructiveAction(true);
+        alert.runModal() == NSAlertSecondButtonReturn
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fakes {
+    use super::MoveOps;
+    use std::cell::{Cell, RefCell};
+    use std::fs;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+
+    /// Where the fakes keep a quarantined download.
+    pub(crate) const DOWNLOADS: &str = "/Users/someone/Downloads/Nōtrino.app";
+    /// Gatekeeper's read-only copy of it, as the app sees its own bundle: never copied from.
+    pub(crate) const TRANSLOCATED: &str = "/private/var/folders/xy/T/AppTranslocation/0A1B/d/Nōtrino.app";
+    /// The app on the mounted DMG.
+    pub(crate) const ON_DMG: &str = "/Volumes/Nōtrino/Nōtrino.app";
+    pub(crate) const IN_APPLICATIONS: &str = "/Applications/Nōtrino.app";
+    pub(crate) const HOME_APPLICATIONS: &str = "/Users/someone/Applications";
+
+    /// A `MoveOps` over a temp dir: each absolute path it is given is that path under the dir (`at`), where it copies,
+    /// renames, removes and trashes for real (the Trash is the dir's `Trash` folder). An app is a folder whose
+    /// `Contents/Info.plist` says which one it is (`put`, `app`). The download and the DMG's app are there from the
+    /// start, and `/Applications` too, empty; `~/Applications` isn't. It logs each change, and each question to the user,
+    /// in order; the op named `fail` fails (a copy leaves a partial one behind first).
+    pub(crate) struct FakeOps {
+        pub(crate) dir: TempDir,
+        pub(crate) applications_writable: Cell<bool>,
+        /// What `confirm_replace` answers.
+        pub(crate) replace: Cell<bool>,
+        pub(crate) fail: Cell<Option<&'static str>>,
+        log: RefCell<Vec<String>>,
+    }
+
+    impl FakeOps {
+        pub(crate) fn new() -> FakeOps {
+            let ops = FakeOps {
+                dir: tempfile::tempdir().unwrap(),
+                applications_writable: Cell::new(true),
+                replace: Cell::new(false),
+                fail: Cell::new(None),
+                log: RefCell::new(Vec::new()),
+            };
+            ops.put(DOWNLOADS, "downloaded");
+            ops.put(ON_DMG, "disk image");
+            fs::create_dir_all(ops.at(super::APPLICATIONS)).unwrap();
+            ops
+        }
+
+        /// `p` under the temp dir.
+        pub(crate) fn at(&self, p: impl AsRef<Path>) -> PathBuf {
+            let p = p.as_ref();
+            self.dir.path().join(p.strip_prefix("/").unwrap_or(p))
+        }
+
+        /// An app at `p` that says `which`.
+        pub(crate) fn put(&self, p: &str, which: &str) {
+            let contents = self.at(p).join("Contents");
+            fs::create_dir_all(&contents).unwrap();
+            fs::write(contents.join("Info.plist"), which).unwrap();
+        }
+
+        /// Which app is at `p`, if one is.
+        pub(crate) fn app(&self, p: &str) -> Option<String> {
+            fs::read_to_string(self.at(p).join("Contents/Info.plist")).ok()
+        }
+
+        /// The names in the folder `p`, sorted; hidden ones too.
+        pub(crate) fn names(&self, p: &str) -> Vec<String> {
+            let names = fs::read_dir(self.at(p)).map(|d| d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect());
+            let mut v: Vec<String> = names.unwrap_or_default();
+            v.sort();
+            v
+        }
+
+        /// Which apps are in the Trash, by what they say, sorted.
+        pub(crate) fn trashed(&self) -> Vec<String> {
+            let mut v: Vec<String> = self.names("/Trash").iter().filter_map(|n| self.app(&format!("/Trash/{n}"))).collect();
+            v.sort();
+            v
+        }
+
+        pub(crate) fn log(&self) -> Vec<String> {
+            self.log.borrow().clone()
+        }
+
+        /// Logs `what` with its paths; an error when `what` is the op that fails.
+        fn call(&self, what: &'static str, paths: &[&Path]) -> io::Result<()> {
+            let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+            self.log.borrow_mut().push(format!("{what} {}", paths.join(" → ")));
+            if self.fail.get() == Some(what) {
+                return Err(io::Error::other(format!("{what} failed")));
+            }
+            Ok(())
+        }
+    }
+
+    /// Copies the folder `from` into `to`, as `ditto` does.
+    fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+        fs::create_dir_all(to)?;
+        for e in fs::read_dir(from)? {
+            let e = e?;
+            if e.file_type()?.is_dir() {
+                copy_tree(&e.path(), &to.join(e.file_name()))?;
+            } else {
+                fs::copy(e.path(), to.join(e.file_name()))?;
+            }
+        }
+        Ok(())
+    }
+
+    impl MoveOps for FakeOps {
+        fn applications_writable(&self) -> bool {
+            self.applications_writable.get()
+        }
+
+        fn home_applications(&self) -> PathBuf {
+            HOME_APPLICATIONS.into()
+        }
+
+        fn exists(&self, p: &Path) -> bool {
+            self.at(p).exists()
+        }
+
+        fn same_item(&self, a: &Path, b: &Path) -> bool {
+            matches!((fs::canonicalize(self.at(a)), fs::canonicalize(self.at(b))), (Ok(a), Ok(b)) if a == b)
+        }
+
+        fn confirm_replace(&self, dest: &Path) -> bool {
+            self.call("confirm_replace", &[dest]).unwrap();
+            self.replace.get()
+        }
+
+        fn copy(&self, from: &Path, to: &Path) -> io::Result<()> {
+            if self.fail.get() == Some("copy") {
+                fs::create_dir_all(self.at(to).join("Contents")).unwrap();
+            }
+            self.call("copy", &[from, to])?;
+            copy_tree(&self.at(from), &self.at(to))
+        }
+
+        fn clear_quarantine(&self, p: &Path) -> io::Result<()> {
+            self.call("clear_quarantine", &[p])?;
+            fs::metadata(self.at(p)).map(drop)
+        }
+
+        fn trash(&self, p: &Path) -> io::Result<()> {
+            self.call("trash", &[p])?;
+            let trash = self.at("/Trash");
+            fs::create_dir_all(&trash)?;
+            let n = fs::read_dir(&trash)?.count();
+            fs::rename(self.at(p), trash.join(format!("{n} {}", p.file_name().unwrap().to_string_lossy())))
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.call("rename", &[from, to])?;
+            fs::rename(self.at(from), self.at(to))
+        }
+
+        fn remove(&self, p: &Path) -> io::Result<()> {
+            self.call("remove", &[p])?;
+            fs::remove_dir_all(self.at(p))
+        }
+
+        fn relaunch(&self, app: &Path) -> io::Result<()> {
+            self.call("relaunch", &[app])?;
+            fs::metadata(self.at(app)).map(drop)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fakes::{FakeOps, DOWNLOADS, HOME_APPLICATIONS, IN_APPLICATIONS, ON_DMG, TRANSLOCATED};
+    use super::*;
+
+    /// The copy's name beside the app while it is made.
+    const STAGED: &str = "/Applications/.Nōtrino.app.moving";
+
+    fn translocated() -> Placement {
+        Placement::Translocated { original: DOWNLOADS.into() }
+    }
+
+    fn lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A translocated app is copied from where the user put it (not from Gatekeeper's copy) into Applications under a
+    /// name of its own, its quarantine cleared, then swapped in and started; then the download goes to the Trash.
+    #[test]
+    fn moves_a_translocated_app_and_trashes_the_original() {
+        let ops = FakeOps::new();
+        let moved = move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops);
+        assert_eq!(moved, Ok(Moved::Done(IN_APPLICATIONS.into())));
+        assert_eq!(
+            ops.log(),
+            lines(&[
+                &format!("copy {DOWNLOADS} → {STAGED}"),
+                &format!("clear_quarantine {STAGED}"),
+                &format!("rename {STAGED} → {IN_APPLICATIONS}"),
+                &format!("relaunch {IN_APPLICATIONS}"),
+                &format!("trash {DOWNLOADS}"),
+            ])
+        );
+        assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("downloaded"));
+        assert_eq!(ops.names("/Applications"), ["Nōtrino.app"], "nothing else left beside it");
+        assert_eq!(ops.app(DOWNLOADS), None);
+        assert_eq!(ops.trashed(), ["downloaded"]);
+    }
+
+    /// From the disk image, the running bundle is copied, and nothing is trashed: the DMG's app stays.
+    #[test]
+    fn moves_from_the_disk_image_without_trashing() {
+        let ops = FakeOps::new();
+        let moved = move_to_applications(&Placement::DiskImage, Path::new(ON_DMG), &ops);
+        assert_eq!(moved, Ok(Moved::Done(IN_APPLICATIONS.into())));
+        assert_eq!(
+            ops.log(),
+            lines(&[
+                &format!("copy {ON_DMG} → {STAGED}"),
+                &format!("clear_quarantine {STAGED}"),
+                &format!("rename {STAGED} → {IN_APPLICATIONS}"),
+                &format!("relaunch {IN_APPLICATIONS}"),
+            ])
+        );
+        assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("disk image"));
+        assert_eq!(ops.app(ON_DMG).as_deref(), Some("disk image"), "the DMG's app stays");
+        assert!(ops.trashed().is_empty());
+    }
+
+    /// Where this user can't write `/Applications`, the app goes to `~/Applications`, made by the copy.
+    #[test]
+    fn uses_home_applications_when_applications_is_locked() {
+        let ops = FakeOps::new();
+        ops.applications_writable.set(false);
+        let dest = format!("{HOME_APPLICATIONS}/Nōtrino.app");
+        let moved = move_to_applications(&Placement::DiskImage, Path::new(ON_DMG), &ops);
+        assert_eq!(moved, Ok(Moved::Done(dest.clone().into())));
+        assert_eq!(ops.app(&dest).as_deref(), Some("disk image"));
+        assert_eq!(ops.names(HOME_APPLICATIONS), ["Nōtrino.app"]);
+        assert!(ops.names("/Applications").is_empty(), "nothing in /Applications");
+        assert_eq!(ops.log().last().map(String::as_str), Some(format!("relaunch {dest}").as_str()));
+    }
+
+    /// An app already in Applications is replaced only once the user says so: Cancel changes nothing. Replace stages
+    /// the copy first, and only then trashes the old app and swaps the copy in.
+    #[test]
+    fn asks_before_replacing_and_honors_cancel() {
+        let ops = FakeOps::new();
+        ops.put(IN_APPLICATIONS, "old");
+        let moved = move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops);
+        assert_eq!(moved, Ok(Moved::Cancelled));
+        assert_eq!(ops.log(), lines(&[&format!("confirm_replace {IN_APPLICATIONS}")]));
+        assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("old"));
+        assert_eq!(ops.app(DOWNLOADS).as_deref(), Some("downloaded"));
+        assert_eq!(ops.names("/Applications"), ["Nōtrino.app"], "nothing copied");
+
+        let ops = FakeOps::new();
+        ops.put(IN_APPLICATIONS, "old");
+        ops.replace.set(true);
+        let moved = move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops);
+        assert_eq!(moved, Ok(Moved::Done(IN_APPLICATIONS.into())));
+        assert_eq!(
+            ops.log(),
+            lines(&[
+                &format!("confirm_replace {IN_APPLICATIONS}"),
+                &format!("copy {DOWNLOADS} → {STAGED}"),
+                &format!("clear_quarantine {STAGED}"),
+                &format!("trash {IN_APPLICATIONS}"),
+                &format!("rename {STAGED} → {IN_APPLICATIONS}"),
+                &format!("relaunch {IN_APPLICATIONS}"),
+                &format!("trash {DOWNLOADS}"),
+            ])
+        );
+        assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("downloaded"));
+        assert_eq!(ops.trashed(), ["downloaded", "old"]);
+    }
+
+    /// A copy that fails, or a quarantine that can't be cleared, or an old app that can't be trashed: the partial copy
+    /// is removed, the old app and the original are where they were, and nothing is started or trashed.
+    #[test]
+    fn a_failed_copy_changes_nothing() {
+        for fail in ["copy", "clear_quarantine", "trash"] {
+            let ops = FakeOps::new();
+            ops.put(IN_APPLICATIONS, "old");
+            ops.replace.set(true);
+            ops.fail.set(Some(fail));
+            let moved = move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops);
+            assert!(moved.is_err(), "{fail}: {moved:?}");
+            assert_eq!(ops.log().last().map(String::as_str), Some(format!("remove {STAGED}").as_str()), "{fail}");
+            assert!(!ops.log().iter().any(|l| l.starts_with("relaunch") || l == &format!("trash {DOWNLOADS}")), "{fail}");
+            assert_eq!(ops.names("/Applications"), ["Nōtrino.app"], "{fail}: nothing left beside it");
+            assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("old"), "{fail}");
+            assert_eq!(ops.app(DOWNLOADS).as_deref(), Some("downloaded"), "{fail}");
+            assert!(ops.trashed().is_empty(), "{fail}");
+        }
+    }
+
+    /// The moved app that won't start keeps the original: this one stays running, so nothing of it is trashed.
+    #[test]
+    fn a_failed_relaunch_trashes_nothing() {
+        let ops = FakeOps::new();
+        ops.fail.set(Some("relaunch"));
+        assert!(move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops).is_err());
+        assert_eq!(ops.log().last().map(String::as_str), Some(format!("relaunch {IN_APPLICATIONS}").as_str()));
+        assert_eq!(ops.app(DOWNLOADS).as_deref(), Some("downloaded"));
+        assert!(ops.trashed().is_empty());
+    }
+
+    /// A copy left beside the app by a move that never finished is removed before a new one is made.
+    #[test]
+    fn a_stale_copy_is_cleared_first() {
+        let ops = FakeOps::new();
+        ops.put(STAGED, "half");
+        let moved = move_to_applications(&Placement::DiskImage, Path::new(ON_DMG), &ops);
+        assert_eq!(moved, Ok(Moved::Done(IN_APPLICATIONS.into())));
+        assert_eq!(ops.log()[..2], lines(&[&format!("remove {STAGED}"), &format!("copy {ON_DMG} → {STAGED}")]));
+        assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("disk image"));
+    }
+
+    /// A quarantined app in Applications, run translocated, is replaced by its own copy without the question (it is
+    /// the app being moved), and the original, now the app moved in, is never trashed after.
+    #[test]
+    fn a_translocated_app_in_applications_replaces_itself() {
+        let ops = FakeOps::new();
+        ops.put(IN_APPLICATIONS, "quarantined");
+        let running = Placement::Translocated { original: IN_APPLICATIONS.into() };
+        let moved = move_to_applications(&running, Path::new(TRANSLOCATED), &ops);
+        assert_eq!(moved, Ok(Moved::Done(IN_APPLICATIONS.into())));
+        assert_eq!(
+            ops.log(),
+            lines(&[
+                &format!("copy {IN_APPLICATIONS} → {STAGED}"),
+                &format!("clear_quarantine {STAGED}"),
+                &format!("trash {IN_APPLICATIONS}"),
+                &format!("rename {STAGED} → {IN_APPLICATIONS}"),
+                &format!("relaunch {IN_APPLICATIONS}"),
+            ])
+        );
+        assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("quarantined"));
+        assert_eq!(ops.trashed(), ["quarantined"], "only the old one");
+    }
+
+    /// The real ops that stay in a temp dir: `ditto` makes the copy's folders and keeps its quarantine, which `xattr`
+    /// then clears from everything in it (a link that points nowhere too); the copy is renamed and removed; and an item
+    /// is the same however its name is spelled (`ō` composed or not). The Trash, Applications, the question and the
+    /// relaunch are never touched here.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_ops_copy_and_clear_the_quarantine_in_a_temp_dir() {
+        use std::process::Command;
+        const Q: &str = "com.apple.quarantine";
+        let quarantined = |p: &Path| Command::new("/usr/bin/xattr").args(["-s", "-p", Q]).arg(p).output().unwrap().status.success();
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("Nōtrino.app");
+        let binary = app.join("Contents/MacOS/notrino");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, "bin").unwrap();
+        std::os::unix::fs::symlink("/nonexistent", app.join("Contents/broken")).unwrap();
+        for p in [&app, &binary] {
+            assert!(Command::new("/usr/bin/xattr").args(["-w", Q, "0081;00000000;Test;"]).arg(p).status().unwrap().success());
+        }
+        let staged = d.path().join("Apps").join(".Nōtrino.app.moving");
+        MacOps.copy(&app, &staged).unwrap();
+        let staged_binary = staged.join("Contents/MacOS/notrino");
+        assert_eq!(std::fs::read_to_string(&staged_binary).unwrap(), "bin");
+        assert!(quarantined(&staged_binary), "ditto keeps the quarantine");
+        MacOps.clear_quarantine(&staged).unwrap();
+        assert!(!quarantined(&staged) && !quarantined(&staged_binary));
+        assert!(quarantined(&binary), "the original keeps its own");
+
+        let dest = d.path().join("Apps").join("Nōtrino.app");
+        assert!(!MacOps.exists(&dest));
+        MacOps.rename(&staged, &dest).unwrap();
+        assert!(MacOps.exists(&dest) && !MacOps.exists(&staged));
+        let decomposed = d.path().join("Apps").join("No\u{304}trino.app");
+        assert!(MacOps.same_item(&dest, &decomposed));
+        assert!(!MacOps.same_item(&dest, &app));
+        assert!(!MacOps.same_item(&dest, &staged), "a missing item is no item");
+        MacOps.remove(&dest).unwrap();
+        assert!(!MacOps.exists(&dest));
+        assert!(MacOps.copy(&staged, &dest).is_err(), "nothing to copy");
+    }
+
+    /// Only the disk image and a translocated app have something to move.
+    #[test]
+    fn nothing_to_move_from_elsewhere() {
+        for running in [Placement::Writable, Placement::ReadOnly] {
+            let ops = FakeOps::new();
+            assert!(move_to_applications(&running, Path::new(ON_DMG), &ops).is_err(), "{running:?}");
+            assert!(ops.log().is_empty(), "{running:?}");
+        }
+    }
+}

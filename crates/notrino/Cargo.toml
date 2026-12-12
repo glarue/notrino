@@ -41,7 +41,7 @@ velopack = "=1.2.161"
 slint = { version = "1.18.1", default-features = false, features = ["renderer-femtovg-wgpu"] }
 tempfile = "3"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSEvent", "NSPanel", "NSWindow", "NSResponder", "NSView", "NSScreen", "NSApplication", "NSRunningApplication", "NSWorkspace", "NSColor", "NSHapticFeedback", "block2", "NSSpellChecker", "NSMenu", "NSPasteboard", "NSPasteboardItem", "NSVisualEffectView", "NSImage", "NSBezierPath", "NSGraphics"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSEvent", "NSPanel", "NSWindow", "NSResponder", "NSView", "NSScreen", "NSApplication", "NSAlert", "NSButton", "NSControl", "NSRunningApplication", "NSWorkspace", "NSColor", "NSHapticFeedback", "block2", "NSSpellChecker", "NSMenu", "NSPasteboard", "NSPasteboardItem", "NSVisualEffectView", "NSImage", "NSBezierPath", "NSGraphics"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventManager", "NSBundle", "NSNotification", "NSOperation", "NSArray", "NSData", "NSDictionary", "NSError", "NSObject", "NSProcessInfo", "NSString", "NSURL", "NSValue", "NSFileManager", "NSFileVersion", "NSDate", "FoundationErrors"] }
 block2 = "0.6"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFUUID", "CFString", "CFDictionary", "CFNumber", "CFURL", "CFData", "CFArray"] }

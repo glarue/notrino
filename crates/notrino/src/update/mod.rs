@@ -3,6 +3,7 @@
 use std::time::{Duration, SystemTime};
 
 pub mod ctl;
+pub mod mover;
 pub mod place;
 pub mod record;
 pub mod velo;

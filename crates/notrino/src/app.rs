@@ -280,6 +280,10 @@ impl Host for AppHost {
         let _ = self.update.restart(); // a failure shows as Failed in About
     }
 
+    fn move_to_applications(&mut self) {
+        self.update.move_to_applications();
+    }
+
     /// As `show_settings`: a raise brings it back to the front as it was; a fresh show starts on Today
     /// (`BrowseCtl::opened`), in the panel's colors, the first one of a run where the state file had it. Then the app is
     /// active.
@@ -4009,10 +4013,12 @@ fn tray_items() -> [(String, Input); 6] {
 }
 
 /// The menu-bar menu's item for what the updater offers, if anything, which sits just above Quit: Restart to Update
-/// (x.y.z) while an update is ready.
+/// (x.y.z) while an update is ready, Move to Applications… while updates pause on the disk image or translocated.
 fn tray_offer(s: &crate::update::Status) -> Option<(String, Input)> {
+    use crate::update::{place::Placement, Status};
     match s {
-        crate::update::Status::Ready(v) => Some((format!("Restart to Update ({v})"), Input::RestartToUpdate)),
+        Status::Ready(v) => Some((format!("Restart to Update ({v})"), Input::RestartToUpdate)),
+        Status::Paused(Placement::DiskImage | Placement::Translocated { .. }) => Some(("Move to Applications…".into(), Input::MoveToApplications)),
         _ => None,
     }
 }
@@ -4187,12 +4193,18 @@ pub(crate) fn connect_updates(u: &Rc<UpdateCtl>, sc: &Rc<SettingsCtl>) {
 
 /// This run's updater: Velopack's (none in a development build), for the bundle where it runs (outside a bundle,
 /// where it is), its record beside `settings.toml`, checking on its own as the setting says. Its Restart quits through
-/// Quit once the update is handed off (`pump`: the drafts and everything else stored, as on any quit).
+/// Quit once the update is handed off, and its Move to Applications (macOS, from a bundle) once the moved copy started
+/// (`pump`: the drafts and everything else stored, as on any quit).
 fn updater(st: &AppState) -> Rc<UpdateCtl> {
     use crate::update::place::{classify, MacProbe, Placement};
-    let placement = crate::platform::app_paths().bundle.as_deref().map_or(Placement::Writable, |b| classify(b, &MacProbe));
+    let bundle = crate::platform::app_paths().bundle.clone();
+    let placement = bundle.as_deref().map_or(Placement::Writable, |b| classify(b, &MacProbe));
     let u = UpdateCtl::new(crate::update::velo::velopack_backend(), placement, crate::update::record::path(), st.settings.get().check_updates);
     u.set_quit_hook(|| dispatch_later(Input::Quit));
+    #[cfg(target_os = "macos")]
+    if let Some(b) = bundle {
+        u.set_mover(b, Rc::new(crate::update::mover::MacOps));
+    }
     u
 }
 
@@ -11144,6 +11156,9 @@ pub(crate) mod key_tests {
             fn restart_to_update(&mut self) {
                 self.0.push("restart_to_update");
             }
+            fn move_to_applications(&mut self) {
+                self.0.push("move_to_applications");
+            }
         }
         let r = crate::settings::ctl::tests::rig();
         r.win.window().set_size(slint::LogicalSize::new(860.0, 600.0));
@@ -11200,11 +11215,8 @@ pub(crate) mod key_tests {
         (u, quits)
     }
 
-    /// While an update is ready, the menu-bar menu offers Restart to Update (x.y.z) just above Quit, raising
-    /// `Input::RestartToUpdate`; once it isn't, the item goes. The menu and its routes agree, item for item, even when
-    /// the menu refuses a removal: the item keeps its route, and the next change takes it away.
-    #[test]
-    fn the_tray_offers_restart_only_when_ready() {
+    /// A test's menu-bar menu holding `tray_items`, their routes, and the offer over them.
+    fn tray_rig() -> (FakeMenu, TrayRoutes, Rc<RefCell<TrayOffer>>) {
         let menu = FakeMenu::default();
         let routes: TrayRoutes = Arc::default();
         for (n, (title, i)) in tray_items().into_iter().enumerate() {
@@ -11213,18 +11225,33 @@ pub(crate) mod key_tests {
             routes.lock().unwrap().push((id, i));
         }
         let offer = Rc::new(RefCell::new(TrayOffer::new(Box::new(menu.clone()), routes.clone())));
-        let routed = || {
-            let (items, routes) = (menu.items.borrow(), routes.lock().unwrap());
-            let ids = |v: Vec<&MenuId>| v.into_iter().cloned().collect::<Vec<_>>();
-            assert_eq!(ids(items.iter().map(|(id, _)| id).collect()), ids(routes.iter().map(|(id, _)| id).collect()), "a route per item");
-            items.iter().zip(routes.iter()).map(|((_, t), &(_, i))| (t.clone(), i)).collect::<Vec<_>>()
-        };
+        (menu, routes, offer)
+    }
+
+    /// `menu`'s items, each with the input its route raises: the menu and its routes agree, item for item.
+    fn routed(menu: &FakeMenu, routes: &TrayRoutes) -> Vec<(String, Input)> {
+        let (items, routes) = (menu.items.borrow(), routes.lock().unwrap());
+        let ids = |v: Vec<&MenuId>| v.into_iter().cloned().collect::<Vec<_>>();
+        assert_eq!(ids(items.iter().map(|(id, _)| id).collect()), ids(routes.iter().map(|(id, _)| id).collect()), "a route per item");
+        items.iter().zip(routes.iter()).map(|((_, t), &(_, i))| (t.clone(), i)).collect()
+    }
+
+    /// `tray_items` with `title`, raising `i`, just above Quit.
+    fn tray_with(title: &str, i: Input) -> Vec<(String, Input)> {
+        let mut v = tray_items().to_vec();
+        v.insert(5, (title.to_owned(), i));
+        v
+    }
+
+    /// While an update is ready, the menu-bar menu offers Restart to Update (x.y.z) just above Quit, raising
+    /// `Input::RestartToUpdate`; once it isn't, the item goes. The menu and its routes agree, item for item, even when
+    /// the menu refuses a removal: the item keeps its route, and the next change takes it away.
+    #[test]
+    fn the_tray_offers_restart_only_when_ready() {
+        let (menu, routes, offer) = tray_rig();
+        let routed = || routed(&menu, &routes);
         let fixed = tray_items().to_vec();
-        let with = |title: &str| {
-            let mut v = fixed.clone();
-            v.insert(5, (title.to_owned(), Input::RestartToUpdate));
-            v
-        };
+        let with = |title: &str| tray_with(title, Input::RestartToUpdate);
         let d = tempfile::tempdir().unwrap();
         let fake = FakeBackend::new(vec![Ok(Some("0.1.1".into())), Ok(Some("0.1.2".into())), Ok(Some("0.1.2".into()))]);
         let (u, _) = ready_updater(&fake, d.path());
@@ -11245,6 +11272,45 @@ pub(crate) mod key_tests {
         assert!(u.restart().is_err());
         assert_eq!(u.status(), Status::Failed("x".into()));
         assert_eq!(routed(), fixed);
+    }
+
+    /// While updates pause on the disk image or translocated, the menu-bar menu offers Move to Applications… just above
+    /// Quit, raising `Input::MoveToApplications`; paused in a folder it can't write, or not paused, it offers nothing.
+    /// The About card's Move to Applications moves the app (from the original, for a translocated one), and the done
+    /// move quits.
+    #[test]
+    fn only_translocated_and_disk_image_offer_a_move() {
+        use crate::update::mover::fakes::{FakeOps, DOWNLOADS, IN_APPLICATIONS, ON_DMG, TRANSLOCATED};
+        let translocated = UpdatePlacement::Translocated { original: DOWNLOADS.into() };
+        let cases = [
+            (UpdatePlacement::DiskImage, ON_DMG, Some("disk image")),
+            (translocated, TRANSLOCATED, Some("downloaded")),
+            (UpdatePlacement::ReadOnly, ON_DMG, None),
+            (UpdatePlacement::Writable, ON_DMG, None),
+        ];
+        for (placement, bundle, moved) in cases {
+            backend();
+            let (menu, routes, offer) = tray_rig();
+            let d = tempfile::tempdir().unwrap();
+            let u = UpdateCtl::new(Some(FakeBackend::new(Vec::new())), placement.clone(), d.path().join(crate::update::record::FILE), false);
+            let ops = Rc::new(FakeOps::new());
+            u.set_mover(bundle.into(), ops.clone());
+            let quits = Rc::new(Cell::new(0));
+            let q = quits.clone();
+            u.set_quit_hook(move || q.set(q.get() + 1));
+            connect_tray(&u, &offer);
+            let menu_now = routed(&menu, &routes);
+            match moved {
+                Some(_) => {
+                    assert_eq!(menu_now, tray_with("Move to Applications…", Input::MoveToApplications), "{placement:?}");
+                    assert_eq!(menu_now[6].0, "Quit Nōtrino", "just above Quit");
+                }
+                None => assert_eq!(menu_now, tray_items().to_vec(), "{placement:?}"),
+            }
+            u.act();
+            assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), moved, "{placement:?}");
+            assert_eq!(quits.get(), u32::from(moved.is_some()), "{placement:?}");
+        }
     }
 
     /// The ready line never covers another: a blocked line up at a show keeps it waiting, not taken, for a later show

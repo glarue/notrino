@@ -56,6 +56,9 @@ pub trait Host {
     /// Hands the ready update to the updater, which applies it once Nōtrino quits and starts the new version; then Quit
     /// follows, through the queue (`UpdateCtl::restart`). A hand-off that fails quits nothing.
     fn restart_to_update(&mut self);
+    /// Copies Nōtrino into Applications and starts it there; then Quit follows, through the queue
+    /// (`UpdateCtl::move_to_applications`). A move that is cancelled or fails quits nothing.
+    fn move_to_applications(&mut self);
 }
 
 /// The window a picture was opened from.
@@ -100,6 +103,9 @@ pub enum Input {
     CheckForUpdates,
     /// The tray's "Restart to Update (x.y.z)", offered while an update is ready: the update handed off, then Quit.
     RestartToUpdate,
+    /// The tray's "Move to Applications…", offered while updates pause on the disk image or translocated: the app copied
+    /// into Applications and started there, then Quit.
+    MoveToApplications,
     /// ⌘⇧B in the panel, its footer button or ⋯ row, the tray's "Browse notes", or a `notrino://` link.
     OpenBrowse,
     /// ⌘W or the close button in the browse window.
@@ -298,6 +304,8 @@ impl Shell {
             }
             // Quit, which the hand-off raises, closes the windows.
             Input::RestartToUpdate => host.restart_to_update(),
+            // As Restart: Quit, which a done move raises, closes the windows.
+            Input::MoveToApplications => host.move_to_applications(),
             Input::AboutClosed => {
                 if !self.about_open {
                     return;
@@ -556,6 +564,9 @@ mod tests {
         }
         fn restart_to_update(&mut self) {
             self.calls.push("restart_to_update");
+        }
+        fn move_to_applications(&mut self) {
+            self.calls.push("move_to_applications");
         }
     }
 
@@ -1066,6 +1077,16 @@ mod tests {
         s.handle(Input::RestartToUpdate, &mut h);
         assert_eq!(h.calls, ["restart_to_update"]);
         assert!(s.visible, "Quit hides the panel, after the hand-off");
+    }
+
+    /// The tray's Move to Applications… goes to the host (`UpdateCtl::move_to_applications`), which quits through Quit
+    /// once the moved copy started; the windows are Quit's to close.
+    #[test]
+    fn move_to_applications_goes_to_the_host() {
+        let (mut s, mut h) = shown(WindowBehavior::Normal);
+        s.handle(Input::MoveToApplications, &mut h);
+        assert_eq!(h.calls, ["move_to_applications"]);
+        assert!(s.visible, "Quit hides the panel, after the move");
     }
 
     #[test]
