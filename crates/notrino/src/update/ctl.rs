@@ -1041,7 +1041,7 @@ mod tests {
         assert_eq!(r.u.status(), Status::Paused(Placement::DiskImage));
 
         let (r, ops) = rig_at(Placement::DiskImage, ON_DMG);
-        ops.fail.set(Some("copy"));
+        ops.fail_on("copy");
         r.u.act();
         assert_eq!(copies(&ops), 1);
         assert_eq!(r.quits(), 0, "failed");
@@ -1070,7 +1070,7 @@ mod tests {
         let failing = || {
             let r = rig_with(Some(FakeBackend::new(vec![])), Placement::DiskImage, true);
             let ops = Rc::new(FakeOps::new());
-            ops.fail.set(Some("copy"));
+            ops.fail_on("copy");
             r.u.set_mover(ON_DMG.into(), ops.clone());
             assert_eq!(r.u.line(), paused);
             r.u.act();
@@ -1079,7 +1079,7 @@ mod tests {
             assert_eq!(r.u.status(), Status::Paused(Placement::DiskImage));
             assert_eq!(r.seen(), [Status::Paused(Placement::DiskImage)], "told, for the line");
             assert_eq!(r.quits(), 0);
-            ops.fail.set(None);
+            ops.succeed();
             (r, ops)
         };
 

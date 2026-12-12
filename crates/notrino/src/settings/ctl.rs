@@ -3003,7 +3003,7 @@ pub(crate) mod tests {
         let record = r._sd.path().join(crate::update::record::FILE);
         let u = UpdateCtl::new(Some(FakeBackend::new(Vec::new())), Placement::DiskImage, record, false);
         let ops = Rc::new(FakeOps::new());
-        ops.fail.set(Some("copy"));
+        ops.fail_on("copy");
         u.set_mover(ON_DMG.into(), ops.clone());
         crate::app::connect_updates(&u, &r.sc);
         about.show().unwrap();

@@ -49,12 +49,12 @@ pub enum Moved {
 // Why a move failed, as the About card says it (`ctl::move_failed_line`: "Couldn't move Nōtrino: <why>").
 /// Nothing to move: not on the disk image, not translocated.
 pub const WHY_NOT_MOVABLE: &str = "it isn't on the disk image or translocated";
-/// A copy left by an earlier move couldn't be removed.
+/// A copy or an old app left by an earlier move couldn't be cleared.
 pub const WHY_STALE: &str = "an earlier copy is in the way";
 pub const WHY_COPY: &str = "copying it failed";
 pub const WHY_QUARANTINE: &str = "its quarantine couldn't be cleared";
-/// The app already in Applications couldn't go to the Trash.
-pub const WHY_TRASH: &str = "the one in Applications couldn't go to the Trash";
+/// The app already in Applications couldn't be moved aside for the copy.
+pub const WHY_REPLACE: &str = "the one in Applications couldn't be replaced";
 pub const WHY_RENAME: &str = "the copy couldn't take its place";
 /// The moved copy didn't start.
 pub const WHY_START: &str = "the copy didn't open";
@@ -69,9 +69,10 @@ fn app_name() -> String {
 /// 2. It goes to `/Applications/Nōtrino.app`, or to `~/Applications` (made when missing) when `/Applications` can't be
 ///    written. An app already there is replaced only after `confirm_replace` says so. When that app is the source itself
 ///    (a quarantined app in Applications, run translocated), there is nothing to ask: it is replaced by its own copy.
-/// 3. The copy is made beside it under a hidden name first (one left by an earlier move is removed), and its quarantine
-///    cleared. Only then does the old app go to the Trash and the copy take its name, so a copy that fails leaves the
-///    old app as it was; whatever fails, the staged copy is removed.
+/// 3. The copy is made beside it under a hidden name first, and its quarantine cleared; then it is swapped in
+///    (`swap_in`), with an app at the destination at every step: the old app is set aside under a hidden name, the copy
+///    takes its name, and only then does the old app go to the Trash. What an earlier move left behind is cleared
+///    first: its copy removed, an old app set aside to the Trash.
 /// 4. The copy is started. Then a translocated app's original goes to the Trash. A trash failure is logged, not fatal,
 ///    and nothing on the disk image is ever trashed.
 ///
@@ -86,21 +87,19 @@ pub fn move_to_applications(running: &Placement, bundle: &Path, ops: &dyn MoveOp
     let folder = if ops.applications_writable() { PathBuf::from(APPLICATIONS) } else { ops.home_applications() };
     let dest = folder.join(app_name());
     let replacing = ops.exists(&dest);
+    // The source itself there (a protected copy, run translocated) needs no question: its own copy loses nothing.
     if replacing && !ops.same_item(source, &dest) && !ops.confirm_replace(&dest) {
         return Ok(Moved::Cancelled);
     }
     let staged = folder.join(format!(".{}.moving", app_name()));
+    let aside = folder.join(format!(".{}.old", app_name()));
     if ops.exists(&staged) {
         failed(ops.remove(&staged), WHY_STALE, || format!("couldn't remove {}", staged.display()))?;
     }
-    if let Err(why) = swap_in(ops, source, &staged, &dest, replacing) {
-        if ops.exists(&staged) {
-            if let Err(e) = ops.remove(&staged) {
-                log::warn!("couldn't remove {}: {e}", staged.display());
-            }
-        }
-        return Err(why);
+    if ops.exists(&aside) {
+        failed(ops.trash(&aside), WHY_STALE, || format!("couldn't move {} to the Trash", aside.display()))?;
     }
+    swap_in(ops, source, &staged, &aside, &dest, replacing)?;
     failed(ops.relaunch(&dest), WHY_START, || format!("couldn't start {}", dest.display()))?;
     // A translocated app replaced in place: its original is now the app just moved in.
     if let Some(original) = original.filter(|o| !ops.same_item(o, &dest)) {
@@ -111,15 +110,47 @@ pub fn move_to_applications(running: &Placement, bundle: &Path, ops: &dyn MoveOp
     Ok(Moved::Done(dest))
 }
 
-/// Copies `source` to `staged` and clears its quarantine; only then trashes the app at `dest` (when `replacing`) and
-/// renames the copy to `dest`. Stops at the first failure, with its short reason.
-fn swap_in(ops: &dyn MoveOps, source: &Path, staged: &Path, dest: &Path, replacing: bool) -> Result<(), String> {
-    failed(ops.copy(source, staged), WHY_COPY, || format!("couldn't copy {} to {}", source.display(), staged.display()))?;
-    failed(ops.clear_quarantine(staged), WHY_QUARANTINE, || format!("couldn't clear the quarantine of {}", staged.display()))?;
-    if replacing {
-        failed(ops.trash(dest), WHY_TRASH, || format!("couldn't move {} to the Trash", dest.display()))?;
+/// Copies `source` to `staged` and clears its quarantine; then, when `replacing`, renames the app at `dest` to `aside`;
+/// then renames the copy to `dest`; then trashes `aside` (a failure there is logged: the move is done). So `dest`
+/// holds an app at every failure:
+/// - before the old app is set aside, nothing else changed, and the copy is removed;
+/// - once it is set aside, the copy is never removed: when the copy can't take its place the old app is renamed back,
+///   and the copy is left for the next move to clear.
+///
+/// Stops at the first failure, with its short reason.
+fn swap_in(ops: &dyn MoveOps, source: &Path, staged: &Path, aside: &Path, dest: &Path, replacing: bool) -> Result<(), String> {
+    let staging = failed(ops.copy(source, staged), WHY_COPY, || format!("couldn't copy {} to {}", source.display(), staged.display()))
+        .and_then(|()| failed(ops.clear_quarantine(staged), WHY_QUARANTINE, || format!("couldn't clear the quarantine of {}", staged.display())))
+        .and_then(|()| {
+            if !replacing {
+                return Ok(());
+            }
+            failed(ops.rename(dest, aside), WHY_REPLACE, || format!("couldn't rename {} to {}", dest.display(), aside.display()))
+        });
+    if let Err(why) = staging {
+        if ops.exists(staged) {
+            if let Err(e) = ops.remove(staged) {
+                log::warn!("couldn't remove {}: {e}", staged.display());
+            }
+        }
+        return Err(why);
     }
-    failed(ops.rename(staged, dest), WHY_RENAME, || format!("couldn't rename {} to {}", staged.display(), dest.display()))
+    if let Err(why) = failed(ops.rename(staged, dest), WHY_RENAME, || format!("couldn't rename {} to {}", staged.display(), dest.display())) {
+        if replacing {
+            if let Err(e) = ops.rename(aside, dest) {
+                log::error!("couldn't put {} back at {}: {e}", aside.display(), dest.display());
+            }
+        } else if let Err(e) = ops.remove(staged) {
+            log::warn!("couldn't remove {}: {e}", staged.display());
+        }
+        return Err(why);
+    }
+    if replacing {
+        if let Err(e) = ops.trash(aside) {
+            log::warn!("{} is in place, but the one it replaced couldn't go to the Trash from {}: {e}", dest.display(), aside.display());
+        }
+    }
+    Ok(())
 }
 
 /// `r`, or its failure as the short reason `why`, with `what` failed and the error logged.
@@ -252,13 +283,13 @@ pub(crate) mod fakes {
     /// renames, removes and trashes for real (the Trash is the dir's `Trash` folder). An app is a folder whose
     /// `Contents/Info.plist` says which one it is (`put`, `app`). The download and the DMG's app are there from the
     /// start, and `/Applications` too, empty; `~/Applications` isn't. It logs each change, and each question to the user,
-    /// in order; the op named `fail` fails (a copy leaves a partial one behind first).
+    /// in order; a change whose log line starts with what `fail_on` gave fails (a copy leaves a partial one behind).
     pub(crate) struct FakeOps {
         pub(crate) dir: TempDir,
         pub(crate) applications_writable: Cell<bool>,
         /// What `confirm_replace` answers.
         pub(crate) replace: Cell<bool>,
-        pub(crate) fail: Cell<Option<&'static str>>,
+        fail: RefCell<Option<String>>,
         log: RefCell<Vec<String>>,
     }
 
@@ -268,7 +299,7 @@ pub(crate) mod fakes {
                 dir: tempfile::tempdir().unwrap(),
                 applications_writable: Cell::new(true),
                 replace: Cell::new(false),
-                fail: Cell::new(None),
+                fail: RefCell::new(None),
                 log: RefCell::new(Vec::new()),
             };
             ops.put(DOWNLOADS, "downloaded");
@@ -314,11 +345,43 @@ pub(crate) mod fakes {
             self.log.borrow().clone()
         }
 
-        /// Logs `what` with its paths; an error when `what` is the op that fails.
+        /// From now on, each change whose log line starts with `call` ("copy", "rename /Applications/Nōtrino.app")
+        /// fails.
+        pub(crate) fn fail_on(&self, call: &str) {
+            self.fail.replace(Some(call.to_owned()));
+        }
+
+        /// From now on, nothing fails.
+        pub(crate) fn succeed(&self) {
+            self.fail.replace(None);
+        }
+
+        /// Each file under `p`, by its path there, with what it holds, sorted: to tell an app's bytes unchanged.
+        pub(crate) fn tree(&self, p: &str) -> Vec<(String, String)> {
+            fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+                for e in fs::read_dir(dir).unwrap() {
+                    let path = e.unwrap().path();
+                    if path.is_dir() {
+                        walk(root, &path, out);
+                    } else {
+                        let rel = path.strip_prefix(root).unwrap().display().to_string();
+                        out.push((rel, fs::read_to_string(&path).unwrap()));
+                    }
+                }
+            }
+            let mut v = Vec::new();
+            walk(&self.at(p), &self.at(p), &mut v);
+            v.sort();
+            v
+        }
+
+        /// Logs `what` with its paths; an error when its line starts with what `fail_on` gave.
         fn call(&self, what: &'static str, paths: &[&Path]) -> io::Result<()> {
             let paths: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
-            self.log.borrow_mut().push(format!("{what} {}", paths.join(" → ")));
-            if self.fail.get() == Some(what) {
+            let line = format!("{what} {}", paths.join(" → "));
+            let fails = self.fail.borrow().as_deref().is_some_and(|f| line.starts_with(f));
+            self.log.borrow_mut().push(line);
+            if fails {
                 return Err(io::Error::other(format!("{what} failed")));
             }
             Ok(())
@@ -362,10 +425,10 @@ pub(crate) mod fakes {
         }
 
         fn copy(&self, from: &Path, to: &Path) -> io::Result<()> {
-            if self.fail.get() == Some("copy") {
+            if let Err(e) = self.call("copy", &[from, to]) {
                 fs::create_dir_all(self.at(to).join("Contents")).unwrap();
+                return Err(e);
             }
-            self.call("copy", &[from, to])?;
             copy_tree(&self.at(from), &self.at(to))
         }
 
@@ -406,6 +469,17 @@ mod tests {
 
     /// The copy's name beside the app while it is made.
     const STAGED: &str = "/Applications/.Nōtrino.app.moving";
+    /// The old app's name while the copy takes its place.
+    const ASIDE: &str = "/Applications/.Nōtrino.app.old";
+
+    /// An old app in Applications, with a binary beside its `Info.plist`; its files and bytes, as `tree` lists them.
+    fn old_app(ops: &FakeOps) -> Vec<(String, String)> {
+        ops.put(IN_APPLICATIONS, "old");
+        let binary = ops.at(IN_APPLICATIONS).join("Contents/MacOS/notrino");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(binary, "old binary").unwrap();
+        ops.tree(IN_APPLICATIONS)
+    }
 
     fn translocated() -> Placement {
         Placement::Translocated { original: DOWNLOADS.into() }
@@ -496,76 +570,145 @@ mod tests {
                 &format!("confirm_replace {IN_APPLICATIONS}"),
                 &format!("copy {DOWNLOADS} → {STAGED}"),
                 &format!("clear_quarantine {STAGED}"),
-                &format!("trash {IN_APPLICATIONS}"),
+                &format!("rename {IN_APPLICATIONS} → {ASIDE}"),
                 &format!("rename {STAGED} → {IN_APPLICATIONS}"),
+                &format!("trash {ASIDE}"),
                 &format!("relaunch {IN_APPLICATIONS}"),
                 &format!("trash {DOWNLOADS}"),
             ])
         );
         assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("downloaded"));
+        assert_eq!(ops.names("/Applications"), ["Nōtrino.app"], "nothing left beside it");
         assert_eq!(ops.trashed(), ["downloaded", "old"]);
     }
 
-    /// A copy that fails, or a quarantine that can't be cleared, or an old app that can't be trashed: the partial copy
-    /// is removed, the old app and the original are where they were, and nothing is started or trashed.
+    /// A copy that fails, or a quarantine that can't be cleared: the partial copy is removed, the old app (its bytes
+    /// unchanged) and the original are where they were, and nothing is started or trashed.
     #[test]
     fn a_failed_copy_changes_nothing() {
-        for (fail, why) in [("copy", WHY_COPY), ("clear_quarantine", WHY_QUARANTINE), ("trash", WHY_TRASH)] {
+        for (fail, why) in [("copy", WHY_COPY), ("clear_quarantine", WHY_QUARANTINE)] {
             let ops = FakeOps::new();
-            ops.put(IN_APPLICATIONS, "old");
+            let old = old_app(&ops);
             ops.replace.set(true);
-            ops.fail.set(Some(fail));
+            ops.fail_on(fail);
             let moved = move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops);
             assert_eq!(moved, Err(why.to_owned()), "{fail}");
             assert_eq!(ops.log().last().map(String::as_str), Some(format!("remove {STAGED}").as_str()), "{fail}");
-            assert!(!ops.log().iter().any(|l| l.starts_with("relaunch") || l == &format!("trash {DOWNLOADS}")), "{fail}");
+            assert!(!ops.log().iter().any(|l| l.starts_with("rename") || l.starts_with("relaunch") || l.starts_with("trash")), "{fail}");
             assert_eq!(ops.names("/Applications"), ["Nōtrino.app"], "{fail}: nothing left beside it");
-            assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("old"), "{fail}");
+            assert_eq!(ops.tree(IN_APPLICATIONS), old, "{fail}");
             assert_eq!(ops.app(DOWNLOADS).as_deref(), Some("downloaded"), "{fail}");
             assert!(ops.trashed().is_empty(), "{fail}");
         }
+    }
+
+    /// The old app that can't be set aside stays where it was, bytes and all; the copy is removed, and nothing is
+    /// started or trashed.
+    #[test]
+    fn a_failed_set_aside_changes_nothing() {
+        let ops = FakeOps::new();
+        let old = old_app(&ops);
+        ops.replace.set(true);
+        ops.fail_on(&format!("rename {IN_APPLICATIONS}"));
+        let moved = move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops);
+        assert_eq!(moved, Err(WHY_REPLACE.to_owned()));
+        assert_eq!(ops.log()[ops.log().len() - 2..], lines(&[&format!("rename {IN_APPLICATIONS} → {ASIDE}"), &format!("remove {STAGED}")]));
+        assert_eq!(ops.tree(IN_APPLICATIONS), old);
+        assert_eq!(ops.names("/Applications"), ["Nōtrino.app"]);
+        assert_eq!(ops.app(DOWNLOADS).as_deref(), Some("downloaded"));
+        assert!(ops.trashed().is_empty());
+    }
+
+    /// The copy that can't take the old app's place: the old app is renamed back, bytes and all, so Applications holds
+    /// it again; the copy, made once the old app was set aside, is left for the next move to clear. Nothing is started
+    /// or trashed.
+    #[test]
+    fn a_failed_swap_puts_the_old_app_back() {
+        let ops = FakeOps::new();
+        let old = old_app(&ops);
+        ops.replace.set(true);
+        ops.fail_on(&format!("rename {STAGED}"));
+        let moved = move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops);
+        assert_eq!(moved, Err(WHY_RENAME.to_owned()));
+        assert_eq!(
+            ops.log()[ops.log().len() - 3..],
+            lines(&[
+                &format!("rename {IN_APPLICATIONS} → {ASIDE}"),
+                &format!("rename {STAGED} → {IN_APPLICATIONS}"),
+                &format!("rename {ASIDE} → {IN_APPLICATIONS}"),
+            ])
+        );
+        assert_eq!(ops.tree(IN_APPLICATIONS), old);
+        assert_eq!(ops.names("/Applications"), [".Nōtrino.app.moving", "Nōtrino.app"], "the copy stays");
+        assert_eq!(ops.app(DOWNLOADS).as_deref(), Some("downloaded"));
+        assert!(ops.trashed().is_empty());
+
+        ops.succeed();
+        let moved = move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops);
+        assert_eq!(moved, Ok(Moved::Done(IN_APPLICATIONS.into())), "the next move clears it");
+        assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("downloaded"));
+        assert_eq!(ops.names("/Applications"), ["Nōtrino.app"]);
+
+        let ops = FakeOps::new();
+        ops.fail_on(&format!("rename {STAGED}"));
+        assert_eq!(move_to_applications(&Placement::DiskImage, Path::new(ON_DMG), &ops), Err(WHY_RENAME.to_owned()));
+        assert_eq!(ops.log().last(), Some(&format!("remove {STAGED}")), "nothing set aside: the copy goes");
+        assert!(ops.names("/Applications").is_empty());
+    }
+
+    /// The old app that can't go to the Trash once the copy is in its place stays set aside (logged); the move is done
+    /// all the same.
+    #[test]
+    fn a_failed_trash_of_the_old_app_is_not_fatal() {
+        let ops = FakeOps::new();
+        old_app(&ops);
+        ops.replace.set(true);
+        ops.fail_on(&format!("trash {ASIDE}"));
+        let moved = move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops);
+        assert_eq!(moved, Ok(Moved::Done(IN_APPLICATIONS.into())));
+        assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("downloaded"));
+        assert_eq!(ops.app(ASIDE).as_deref(), Some("old"));
+        assert!(ops.log().contains(&format!("relaunch {IN_APPLICATIONS}")));
+        assert_eq!(ops.trashed(), ["downloaded"]);
     }
 
     /// The moved app that won't start keeps the original: this one stays running, so nothing of it is trashed.
     #[test]
     fn a_failed_relaunch_trashes_nothing() {
         let ops = FakeOps::new();
-        ops.fail.set(Some("relaunch"));
+        ops.fail_on("relaunch");
         assert_eq!(move_to_applications(&translocated(), Path::new(TRANSLOCATED), &ops), Err(WHY_START.to_owned()));
         assert_eq!(ops.log().last().map(String::as_str), Some(format!("relaunch {IN_APPLICATIONS}").as_str()));
         assert_eq!(ops.app(DOWNLOADS).as_deref(), Some("downloaded"));
         assert!(ops.trashed().is_empty());
     }
 
-    /// A copy left beside the app by a move that never finished is removed before a new one is made.
+    /// What a move that never finished left beside the app is cleared before a new copy is made: its copy removed, an
+    /// old app it set aside sent to the Trash.
     #[test]
     fn a_stale_copy_is_cleared_first() {
         let ops = FakeOps::new();
         ops.put(STAGED, "half");
+        ops.put(ASIDE, "older");
         let moved = move_to_applications(&Placement::DiskImage, Path::new(ON_DMG), &ops);
         assert_eq!(moved, Ok(Moved::Done(IN_APPLICATIONS.into())));
-        assert_eq!(ops.log()[..2], lines(&[&format!("remove {STAGED}"), &format!("copy {ON_DMG} → {STAGED}")]));
+        assert_eq!(ops.log()[..3], lines(&[&format!("remove {STAGED}"), &format!("trash {ASIDE}"), &format!("copy {ON_DMG} → {STAGED}")]));
         assert_eq!(ops.app(IN_APPLICATIONS).as_deref(), Some("disk image"));
+        assert_eq!(ops.names("/Applications"), ["Nōtrino.app"]);
+        assert_eq!(ops.trashed(), ["older"]);
     }
 
-    /// A stale copy that can't be removed stops the move before anything is copied; a copy that can't take the old
-    /// app's place is removed, with the old app in the Trash. Each says why in a few words.
+    /// What an earlier move left that can't be cleared stops the move before anything is copied, saying why.
     #[test]
-    fn a_failed_swap_says_why() {
-        let ops = FakeOps::new();
-        ops.put(STAGED, "half");
-        ops.fail.set(Some("remove"));
-        assert_eq!(move_to_applications(&Placement::DiskImage, Path::new(ON_DMG), &ops), Err(WHY_STALE.to_owned()));
-        assert_eq!(ops.log(), lines(&[&format!("remove {STAGED}")]));
-
-        let ops = FakeOps::new();
-        ops.put(IN_APPLICATIONS, "old");
-        ops.replace.set(true);
-        ops.fail.set(Some("rename"));
-        assert_eq!(move_to_applications(&Placement::DiskImage, Path::new(ON_DMG), &ops), Err(WHY_RENAME.to_owned()));
-        assert_eq!(ops.log().last(), Some(&format!("remove {STAGED}")));
-        assert!(ops.names("/Applications").is_empty());
-        assert_eq!(ops.trashed(), ["old"]);
+    fn a_stale_copy_in_the_way_says_why() {
+        for (stale, fail) in [(STAGED, format!("remove {STAGED}")), (ASIDE, format!("trash {ASIDE}"))] {
+            let ops = FakeOps::new();
+            ops.put(stale, "stale");
+            ops.fail_on(&fail);
+            assert_eq!(move_to_applications(&Placement::DiskImage, Path::new(ON_DMG), &ops), Err(WHY_STALE.to_owned()), "{stale}");
+            assert_eq!(ops.log(), lines(&[&fail]));
+            assert_eq!(ops.app(stale).as_deref(), Some("stale"));
+        }
     }
 
     /// A quarantined app in Applications, run translocated, is replaced by its own copy without the question (it is
@@ -582,8 +725,9 @@ mod tests {
             lines(&[
                 &format!("copy {IN_APPLICATIONS} → {STAGED}"),
                 &format!("clear_quarantine {STAGED}"),
-                &format!("trash {IN_APPLICATIONS}"),
+                &format!("rename {IN_APPLICATIONS} → {ASIDE}"),
                 &format!("rename {STAGED} → {IN_APPLICATIONS}"),
+                &format!("trash {ASIDE}"),
                 &format!("relaunch {IN_APPLICATIONS}"),
             ])
         );
