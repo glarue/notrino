@@ -53,6 +53,9 @@ pub trait Host {
     fn focus_browse(&mut self);
     /// Checks for a newer Nōtrino now, whatever the setting says (`UpdateCtl::check_now`).
     fn check_for_updates(&mut self);
+    /// Hands the ready update to the updater, which applies it once Nōtrino quits and starts the new version; then Quit
+    /// follows, through the queue (`UpdateCtl::restart`). A hand-off that fails quits nothing.
+    fn restart_to_update(&mut self);
 }
 
 /// The window a picture was opened from.
@@ -95,6 +98,8 @@ pub enum Input {
     AboutClosed,
     /// The tray's "Check for Updates…": the About window, where the status shows, and a check now.
     CheckForUpdates,
+    /// The tray's "Restart to Update (x.y.z)", offered while an update is ready: the update handed off, then Quit.
+    RestartToUpdate,
     /// ⌘⇧B in the panel, its footer button or ⋯ row, the tray's "Browse notes", or a `notrino://` link.
     OpenBrowse,
     /// ⌘W or the close button in the browse window.
@@ -291,6 +296,8 @@ impl Shell {
                 self.open_about(host);
                 host.check_for_updates();
             }
+            // Quit, which the hand-off raises, closes the windows.
+            Input::RestartToUpdate => host.restart_to_update(),
             Input::AboutClosed => {
                 if !self.about_open {
                     return;
@@ -546,6 +553,9 @@ mod tests {
         }
         fn check_for_updates(&mut self) {
             self.calls.push("check_for_updates");
+        }
+        fn restart_to_update(&mut self) {
+            self.calls.push("restart_to_update");
         }
     }
 
@@ -1046,6 +1056,16 @@ mod tests {
         s.handle(Input::CheckForUpdates, &mut h);
         assert_eq!(h.calls, ["record_front", "show_about", "check_for_updates"]);
         assert!(!s.about_open);
+    }
+
+    /// The tray's Restart to Update goes to the host (`UpdateCtl::restart`), which quits through Quit once the update is
+    /// handed off; the windows are Quit's to close, so nothing else happens here.
+    #[test]
+    fn restart_to_update_goes_to_the_host() {
+        let (mut s, mut h) = shown(WindowBehavior::Normal);
+        s.handle(Input::RestartToUpdate, &mut h);
+        assert_eq!(h.calls, ["restart_to_update"]);
+        assert!(s.visible, "Quit hides the panel, after the hand-off");
     }
 
     #[test]

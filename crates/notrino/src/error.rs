@@ -354,12 +354,14 @@ pub fn cause_of(e: &io::Error) -> Cause {
 
 pub const SUCCESS_MS: u64 = 1200;
 pub const DEGRADED_MS: u64 = 4000;
+/// How long the panel's line for a ready update (`Notice::Ready`) shows.
+pub const READY_HINT_MS: u64 = 8_000;
 
 /// Restore's line for a note no longer waiting there (`Op::Restore`, `Gone`): another Mac cleared it out, or restored
 /// it.
 pub const GONE_FROM_RECENTLY_DELETED: &str = "That note is no longer in Recently Deleted";
 
-/// The status line a failure or success raises, with its clearing policy.
+/// The status line a failure or success raises, with its clearing policy, or the line a ready update shows once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     Success(String),
@@ -368,12 +370,15 @@ pub enum Notice {
     Blocked(String),
     /// Raised by a draft write; clears when a later draft write succeeds.
     DraftBlocked(String),
+    /// An update is ready (`UpdateCtl::take_ready_hint`): the panel's footer says so at the first show after, with
+    /// Restart on its button, for `READY_HINT_MS`.
+    Ready(String),
 }
 
 impl Notice {
     pub fn text(&self) -> &str {
         match self {
-            Notice::Success(t) | Notice::Degraded(t) | Notice::Blocked(t) | Notice::DraftBlocked(t) => t,
+            Notice::Success(t) | Notice::Degraded(t) | Notice::Blocked(t) | Notice::DraftBlocked(t) | Notice::Ready(t) => t,
         }
     }
 
@@ -381,6 +386,7 @@ impl Notice {
         match self {
             Notice::Success(_) => Some(Duration::from_millis(SUCCESS_MS)),
             Notice::Degraded(_) => Some(Duration::from_millis(DEGRADED_MS)),
+            Notice::Ready(_) => Some(Duration::from_millis(READY_HINT_MS)),
             Notice::Blocked(_) | Notice::DraftBlocked(_) => None,
         }
     }

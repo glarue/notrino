@@ -123,6 +123,24 @@ fn take_back(st: &AppState, kept: HideKept, (text, pictures, shot): Landed) -> b
     true
 }
 
+/// What the footer line's button does (`Compose::line_button`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineAction {
+    /// Undo the delete or discard that waits (`Ctl::undo_trash`).
+    Undo,
+    /// Restart to Update (`UpdateCtl::restart`).
+    Restart,
+}
+
+impl LineAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            LineAction::Undo => "Undo",
+            LineAction::Restart => "Restart",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Compose {
     pub text: String,
@@ -134,7 +152,7 @@ pub struct Compose {
     /// Auto-screenshot for this show: starts at the `screenshot_default` setting, the ⋯ menu flips it.
     pub auto_shot: bool,
     autosave_due: Option<Instant>,
-    /// A `Success` or `Degraded` notice, until it ends.
+    /// A `Success`, `Degraded` or `Ready` notice, until it ends.
     timed: Option<(Notice, Instant)>,
     /// A `Blocked` or `DraftBlocked` line: it stays until its own clearing event, across a hide and show too.
     blocked: Option<Notice>,
@@ -261,13 +279,27 @@ impl Compose {
         matches!(shown, Some(Notice::Blocked(_) | Notice::DraftBlocked(_)))
     }
 
-    /// The word on the line's button: `Undo` while a delete waits and its line shows, else none.
-    pub fn line_action(&self) -> &'static str {
-        if self.trash.is_some() && self.over_trash().is_none() {
-            "Undo"
-        } else {
-            ""
+    /// The line's button for the line that shows: Undo while a delete waits and its line shows, Restart while the ready
+    /// update's line shows (`Notice::Ready`), else none.
+    pub fn line_button(&self) -> Option<LineAction> {
+        if self.trash.is_some() {
+            return self.over_trash().is_none().then_some(LineAction::Undo);
         }
+        matches!(self.shown(), Some(Notice::Ready(_))).then_some(LineAction::Restart)
+    }
+
+    /// The word on the line's button (`line_button`); empty for none.
+    pub fn line_action(&self) -> &'static str {
+        self.line_button().map_or("", LineAction::label)
+    }
+
+    /// The update isn't ready any more: its line ends, if it shows or waits under a delete's. True when it did.
+    pub fn end_ready_hint(&mut self) -> bool {
+        let ends = matches!(self.timed, Some((Notice::Ready(_), _)));
+        if ends {
+            self.timed = None;
+        }
+        ends
     }
 
     /// The blocked line raised while the delete waits, which shows over its line (unless `attaching` covers it, as it
@@ -2346,5 +2378,57 @@ mod tests {
         crate::stall::on_window("draft_autosave", || drafts.hold_writes(), || c.tick(&st, t0 + AUTOSAVE_DELAY));
         assert!(st.draft_writer.flush(Duration::from_millis(1500)), "written once the hold went");
         assert!(current_draft(&st).is_some_and(|d| d.contains("typing")));
+    }
+
+    /// The ready update's line (`Notice::Ready`) carries Restart and lasts `READY_HINT_MS`. A delete waiting for its
+    /// Undo wins: started over the line, it ends it as it ends any timed line; raised while one waits, the line waits
+    /// under the delete's, with Undo on the button, and once the delete is taken it shows, with Restart, for its full
+    /// time.
+    #[test]
+    fn the_ready_line_offers_restart_and_a_waiting_delete_wins() {
+        const LINE: &str = "Nōtrino 0.1.1 is ready";
+        let lasts = Duration::from_millis(crate::error::READY_HINT_MS);
+        let (_d, st) = state();
+        let trash = |until: Instant| PanelTrash { what: Pending::Draft { id: ulid::Ulid::new() }, line: "Discarded".into(), full: "Discarded".into(), until };
+        let mut c = Compose::default();
+        let t0 = Instant::now();
+        c.notify(Notice::Ready(LINE.into()), t0);
+        assert_eq!((c.line(), c.line_button(), c.line_action()), (Some(LINE), Some(LineAction::Restart), "Restart"));
+        assert!(!c.line_is_error());
+        assert!(c.needs_tick());
+        c.tick(&st, t0 + lasts - Duration::from_millis(1));
+        assert_eq!(c.line(), Some(LINE));
+        c.tick(&st, t0 + lasts);
+        assert_eq!((c.line(), c.line_button(), c.line_action()), (None, None, ""));
+
+        c.notify(Notice::Ready(LINE.into()), t0);
+        assert!(c.start_trash(trash(t0 + lasts)).is_none());
+        assert_eq!((c.line(), c.line_button(), c.line_action()), (Some("Discarded"), Some(LineAction::Undo), "Undo"));
+        assert!(c.take_trash().is_some());
+        assert_eq!(c.line(), None, "seen, it ended");
+
+        assert!(c.start_trash(trash(t0 + lasts)).is_none());
+        c.notify(Notice::Ready(LINE.into()), t0);
+        assert_eq!((c.line(), c.line_button()), (Some("Discarded"), Some(LineAction::Undo)));
+        let t1 = t0 + lasts;
+        assert!(c.due_trash(t1).is_some());
+        assert_eq!((c.line(), c.line_button()), (Some(LINE), Some(LineAction::Restart)));
+        c.tick(&st, t1 + lasts - Duration::from_millis(1));
+        assert_eq!(c.line(), Some(LINE), "its full time from then");
+        c.tick(&st, t1 + lasts);
+        assert_eq!(c.line(), None);
+    }
+
+    /// The ready update's line ends early once the update isn't ready (`end_ready_hint`); another line is left be.
+    #[test]
+    fn the_ready_line_ends_when_the_update_is_not_ready() {
+        let mut c = Compose::default();
+        let t0 = Instant::now();
+        c.notify(Notice::Ready("Nōtrino 0.1.1 is ready".into()), t0);
+        assert!(c.end_ready_hint());
+        assert_eq!((c.line(), c.line_button()), (None, None));
+        c.notify(Notice::Success("Saved".into()), t0);
+        assert!(!c.end_ready_hint());
+        assert_eq!(c.line(), Some("Saved"));
     }
 }

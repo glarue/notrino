@@ -40,14 +40,16 @@ pub enum Status {
     Failed(String),
 }
 
-/// The feed and the updater. The calls block (network, disk), so they run off the UI thread.
+/// The feed and the updater. A check and a download block (network, disk), so they run off the UI thread; a hand-off
+/// only starts the updater, so Restart runs it on the UI thread and quits right after.
 pub trait Backend: Send + Sync + 'static {
-    /// The newer version on the feed, if any. It is remembered for [`download`](Backend::download) and
-    /// [`hand_off`](Backend::hand_off).
+    /// The newer version on the feed, if any. It is remembered for [`download`](Backend::download).
     fn check(&self) -> Result<Option<String>, String>;
-    /// Downloads the version the last `check` found.
+    /// Downloads the version the last `check` found. Once downloaded, it is the one [`hand_off`](Backend::hand_off)
+    /// hands off, whatever later checks find.
     fn download(&self) -> Result<(), String>;
-    /// Hands the downloaded update to the updater, which applies it once Nōtrino exits and then starts it with `args`.
+    /// Hands the last update downloaded to the updater, which applies it once Nōtrino exits and then starts it with
+    /// `args`.
     fn hand_off(&self, args: &[String]) -> Result<(), String>;
 }
 

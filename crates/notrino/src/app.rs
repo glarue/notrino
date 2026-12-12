@@ -29,7 +29,7 @@ use crate::file_drop::FileDrop;
 use crate::hotkey::ctl::{HotkeyCtl, Slot};
 use crate::motion::config::{user_path, MotionConfig, Overrides};
 use crate::panel::column_ctl::{self, ColumnCtl};
-use crate::panel::compose::{wrap_selection, Compose};
+use crate::panel::compose::{wrap_selection, Compose, LineAction};
 use crate::panel::frame_ctl::{FrameCtl, WindowOps};
 use crate::panel::history_ctl::HistoryCtl;
 use crate::panel::nav_ctl::{Landing, NavCtl, NavDelivery, NavHop};
@@ -274,6 +274,10 @@ impl Host for AppHost {
 
     fn check_for_updates(&mut self) {
         self.update.check_now();
+    }
+
+    fn restart_to_update(&mut self) {
+        let _ = self.update.restart(); // a failure shows as Failed in About
     }
 
     /// As `show_settings`: a raise brings it back to the front as it was; a fresh show starts on Today
@@ -1312,6 +1316,11 @@ pub(crate) struct Ctl {
     shot_runner: RefCell<ShotRunner>,
     /// A screenshot for the note being edited is out (`shot_into_note`): a press meanwhile starts none.
     shot_out: Cell<bool>,
+    /// The line a show says once, if any: the ready update's (`UpdateCtl::take_ready_hint`, through
+    /// `connect_ready_hint`); none until it is set.
+    ready_hint: RefCell<Rc<dyn Fn() -> Option<String>>>,
+    /// What the footer line's Restart runs: `UpdateCtl::restart` (`connect_ready_hint`).
+    restart_hook: RefCell<Rc<dyn Fn()>>,
 }
 
 /// A screenshot taken off the main thread, and what its result then does on the main thread: compose's
@@ -1586,6 +1595,8 @@ impl Ctl {
             trash_news: RefCell::new(Rc::new(|_| {})),
             shot_runner: RefCell::new(shot_runner),
             shot_out: Cell::new(false),
+            ready_hint: RefCell::new(Rc::new(|| None)),
+            restart_hook: RefCell::new(Rc::new(|| log::info!("Restart was pressed before the updater exists"))),
         });
         ctl.apply_settings(&settings);
         ctl
@@ -1975,10 +1986,16 @@ impl Ctl {
     fn fresh_show(&self) {
         self.visible.set(true);
         self.compose.borrow_mut().reset_for_show(&self.st);
+        // An update ready since the last show says so, once, for its time (over a retained draft's line, which stays).
+        let hint = (self.ready_hint.borrow().clone())();
+        if let Some(line) = hint {
+            self.compose.borrow_mut().notify(Notice::Ready(line), Instant::now());
+        }
         self.sync_waiting(); // a retained draft written again may have retried them
         self.timer.stop();
         self.groups.borrow_mut().forget();
         self.render_all();
+        self.kick(); // the ready line's end
         self.history.on_show();
         if self.compose.borrow().auto_shot_wanted() {
             self.start_capture(false); // `screenshot_default`: as 📷 would
@@ -3117,6 +3134,21 @@ impl Ctl {
         *self.setting_hook.borrow_mut() = Rc::new(f);
     }
 
+    /// Replaces where a show takes the line it says once (`ready_hint`) and what the line's Restart runs
+    /// (`restart_hook`).
+    pub(crate) fn set_ready_hooks(&self, hint: impl Fn() -> Option<String> + 'static, restart: impl Fn() + 'static) {
+        *self.ready_hint.borrow_mut() = Rc::new(hint);
+        *self.restart_hook.borrow_mut() = Rc::new(restart);
+    }
+
+    /// The update isn't ready any more: the footer's line for it ends, if it is up.
+    pub(crate) fn end_ready_hint(&self) {
+        let ended = self.compose.borrow_mut().end_ready_hint();
+        if ended {
+            self.render();
+        }
+    }
+
     /// Replaces what a `notrino://` link runs with its page.
     pub(crate) fn set_page_hook(&self, f: impl Fn(PageUri) + 'static) {
         *self.page_hook.borrow_mut() = Rc::new(f);
@@ -3363,10 +3395,20 @@ impl Ctl {
         // The confirm prompt's answer: Return or its red button (yes), Cancel (no).
         let c = self.clone();
         ui.on_confirm_answered(move |yes| c.confirm_answered(yes));
-        // The footer line's button: a delete's Undo.
+        // The footer line's button, as the line that shows has it: a delete's Undo, or the ready update's Restart.
         let c = self.clone();
         ui.on_toast_action_clicked(move || {
-            c.undo_trash();
+            let button = c.compose.borrow().line_button();
+            match button {
+                Some(LineAction::Undo) => {
+                    c.undo_trash();
+                }
+                Some(LineAction::Restart) => {
+                    let restart = c.restart_hook.borrow().clone();
+                    restart();
+                }
+                None => {}
+            }
         });
         // A click on a cut footer line (the window takes it only then): its bubble opens with the line whole, or
         // closes. With no line up there is nothing to open.
@@ -3964,21 +4006,95 @@ fn tray_items() -> [(String, Input); 6] {
     ]
 }
 
-/// What a menu-bar menu item raises, by its id: read on any thread (`MenuEvent`'s handler), so an item added later
-/// routes once its id is pushed here.
+/// The menu-bar menu's item for what the updater offers, if anything, which sits just above Quit: Restart to Update
+/// (x.y.z) while an update is ready.
+fn tray_offer(s: &crate::update::Status) -> Option<(String, Input)> {
+    match s {
+        crate::update::Status::Ready(v) => Some((format!("Restart to Update ({v})"), Input::RestartToUpdate)),
+        _ => None,
+    }
+}
+
+/// What a menu-bar menu item raises, by its id, in menu order: read on any thread (`MenuEvent`'s handler), so an item
+/// added later routes once its id is here.
 type TrayRoutes = Arc<std::sync::Mutex<Vec<(MenuId, Input)>>>;
 
-/// The menu-bar icon and its menu, kept for the app's life so items can be added and removed while it runs
-/// (`Menu::insert`, `Menu::remove`): each item with the input it raises, in menu order, and the routes the menu's
-/// handler reads.
+/// The menu-bar menu's items as they change while the app runs (`TrayOffer`): muda's menu (made and changed on the
+/// main thread only), or a test's list.
+pub(crate) trait TrayMenu {
+    /// Inserts an item titled `title` at `at` (0: the top); its id.
+    fn insert(&mut self, title: &str, at: usize) -> Result<MenuId, String>;
+    /// Removes the item `id`.
+    fn remove(&mut self, id: &MenuId) -> Result<(), String>;
+}
+
+/// muda's menu, with the items inserted while the app runs (a removal takes the item itself).
+struct MudaMenu {
+    menu: Menu,
+    added: Vec<MenuItem>,
+}
+
+impl TrayMenu for MudaMenu {
+    fn insert(&mut self, title: &str, at: usize) -> Result<MenuId, String> {
+        let item = MenuItem::new(title, true, None);
+        self.menu.insert(&item, at).map_err(|e| e.to_string())?;
+        let id = item.id().clone();
+        self.added.push(item);
+        Ok(id)
+    }
+
+    fn remove(&mut self, id: &MenuId) -> Result<(), String> {
+        let at = self.added.iter().position(|item| item.id() == id).ok_or_else(|| format!("no item {}", id.as_ref()))?;
+        let item = self.added.remove(at);
+        self.menu.remove(&item).map_err(|e| e.to_string())
+    }
+}
+
+/// The menu-bar menu while the app runs: the item the updater offers just above Quit (`tray_offer`), each item's route
+/// kept with it in `routes`.
+pub(crate) struct TrayOffer {
+    menu: Box<dyn TrayMenu>,
+    routes: TrayRoutes,
+    /// The item offered now: its id, title and input.
+    shown: Option<(MenuId, String, Input)>,
+}
+
+impl TrayOffer {
+    /// Over `menu`, whose items `routes` lists in order.
+    pub(crate) fn new(menu: Box<dyn TrayMenu>, routes: TrayRoutes) -> TrayOffer {
+        TrayOffer { menu, routes, shown: None }
+    }
+
+    /// Offers `offer` just above Quit in place of what is offered now; none takes that away. The same offer again
+    /// changes nothing.
+    pub(crate) fn offer(&mut self, offer: Option<(String, Input)>) {
+        if self.shown.as_ref().map(|(_, title, i)| (title.clone(), *i)) == offer {
+            return;
+        }
+        let Ok(mut routes) = self.routes.lock() else { return };
+        if let Some((id, title, _)) = self.shown.take() {
+            if let Err(e) = self.menu.remove(&id) {
+                log::warn!("couldn't take {title:?} out of the menu-bar menu: {e}");
+            }
+            routes.retain(|(r, _)| *r != id);
+        }
+        let Some((title, input)) = offer else { return };
+        let at = routes.iter().position(|&(_, i)| i == Input::Quit).unwrap_or(routes.len());
+        match self.menu.insert(&title, at) {
+            Ok(id) => {
+                routes.insert(at, (id.clone(), input));
+                self.shown = Some((id, title, input));
+            }
+            Err(e) => log::warn!("couldn't add {title:?} to the menu-bar menu: {e}"),
+        }
+    }
+}
+
+/// The menu-bar icon and its menu, kept for the app's life; what the updater offers changes the menu while it runs
+/// (`connect_tray`).
 pub(crate) struct Tray {
     pub(crate) icon: TrayIcon,
-    #[allow(dead_code)] // held for items added and removed while the app runs
-    pub(crate) menu: Menu,
-    #[allow(dead_code)] // held for items added and removed while the app runs
-    pub(crate) items: Vec<(MenuItem, Input)>,
-    #[allow(dead_code)] // held for items added and removed while the app runs
-    pub(crate) routes: TrayRoutes,
+    pub(crate) offer: Rc<RefCell<TrayOffer>>,
 }
 
 fn build_tray() -> Result<Tray, String> {
@@ -4003,7 +4119,43 @@ fn build_tray() -> Result<Tray, String> {
     #[cfg(not(target_os = "macos"))]
     let builder = builder.with_icon(tray_icon_image());
     let icon = builder.build().map_err(|e| e.to_string())?;
-    Ok(Tray { icon, menu, items, routes })
+    let offer = TrayOffer::new(Box::new(MudaMenu { menu, added: Vec::new() }), routes);
+    Ok(Tray { icon, offer: Rc::new(RefCell::new(offer)) })
+}
+
+/// The menu-bar menu follows `u`: what its status offers (`tray_offer`) sits just above Quit, now and at every change.
+pub(crate) fn connect_tray(u: &UpdateCtl, t: &Rc<RefCell<TrayOffer>>) {
+    t.borrow_mut().offer(tray_offer(&u.status()));
+    let w = Rc::downgrade(t);
+    u.on_change(move |s| {
+        if let Some(t) = w.upgrade() {
+            t.borrow_mut().offer(tray_offer(s));
+        }
+    });
+}
+
+/// The panel follows `u`: the first show after an update is ready says so in the footer, once
+/// (`UpdateCtl::take_ready_hint`), with Restart, which restarts (`UpdateCtl::restart`); the line ends once the update
+/// isn't ready.
+pub(crate) fn connect_ready_hint(u: &Rc<UpdateCtl>, ctl: &Rc<Ctl>) {
+    let (w, w2) = (Rc::downgrade(u), Rc::downgrade(u));
+    ctl.set_ready_hooks(
+        move || w.upgrade().and_then(|u| u.take_ready_hint()),
+        move || {
+            if let Some(u) = w2.upgrade() {
+                let _ = u.restart(); // a failure shows as Failed in About, and ends the line
+            }
+        },
+    );
+    let c = Rc::downgrade(ctl);
+    u.on_change(move |s| {
+        if matches!(s, crate::update::Status::Ready(_)) {
+            return;
+        }
+        if let Some(c) = c.upgrade() {
+            c.end_ready_hint();
+        }
+    });
 }
 
 /// Shows `u`'s status in `sc`'s About card (and the About window's), now and at every change; the card's button runs
@@ -4029,11 +4181,14 @@ pub(crate) fn connect_updates(u: &Rc<UpdateCtl>, sc: &Rc<SettingsCtl>) {
 }
 
 /// This run's updater: Velopack's (none in a development build), for the bundle where it runs (outside a bundle,
-/// where it is), its record beside `settings.toml`, checking on its own as the setting says.
+/// where it is), its record beside `settings.toml`, checking on its own as the setting says. Its Restart quits through
+/// Quit once the update is handed off (`pump`: the drafts and everything else stored, as on any quit).
 fn updater(st: &AppState) -> Rc<UpdateCtl> {
     use crate::update::place::{classify, MacProbe, Placement};
     let placement = crate::platform::app_paths().bundle.as_deref().map_or(Placement::Writable, |b| classify(b, &MacProbe));
-    UpdateCtl::new(crate::update::velo::velopack_backend(), placement, crate::update::record::path(), st.settings.get().check_updates)
+    let u = UpdateCtl::new(crate::update::velo::velopack_backend(), placement, crate::update::record::path(), st.settings.get().check_updates);
+    u.set_quit_hook(|| dispatch_later(Input::Quit));
+    u
 }
 
 /// Routes a press of either global shortcut (any thread; once per run: global-hotkey keeps the first handler). Only
@@ -4314,9 +4469,11 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
     // This app's facts in the About section, and the About window as its twin (each show fills it again).
     sc.set_about(about_info(&st));
     sc.attach_about_window(&about_win);
-    // The updater: its status in both About cards, its first look a minute from now.
+    // The updater: its status in both About cards and, once ready, in the panel's footer once; its first look a minute
+    // from now. (The menu-bar menu follows it once the tray is built.)
     let update = updater(&st);
     connect_updates(&update, &sc);
+    connect_ready_hint(&update, &ctl);
     update.start();
     connect_system_appearance(&ctl, &panel, &sc);
     // The tray is built later (once the NSWindow exists); toasts reach it through this slot.
@@ -4492,6 +4649,9 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
         // Built whatever the icon switch says, and hidden at once when the switch is off and there is no fallback (no
         // flash while the shortcuts attach); the sync below shows it again if Open Nōtrino turns out to be broken.
         let tray = build_tray().map_err(|e| log::warn!("tray failed: {e}")).ok();
+        if let Some(t) = &tray {
+            connect_tray(&up2, &t.offer);
+        }
         let icon = tray.as_ref().map(|t| t.icon.clone());
         if let Some(t) = icon.clone() {
             ts2.set_sink(move |on| {
@@ -4543,6 +4703,9 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
 pub(crate) mod key_tests {
     use super::*;
     use crate::error::{Cause, Op};
+    use crate::update::ctl::fakes::FakeBackend;
+    use crate::update::place::Placement as UpdatePlacement;
+    use crate::update::Status;
     use crate::HRow;
     use slint::platform::WindowEvent;
     use std::cell::Cell;
@@ -10973,6 +11136,9 @@ pub(crate) mod key_tests {
             fn check_for_updates(&mut self) {
                 self.0.push("check_for_updates");
             }
+            fn restart_to_update(&mut self) {
+                self.0.push("restart_to_update");
+            }
         }
         let r = crate::settings::ctl::tests::rig();
         r.win.window().set_size(slint::LogicalSize::new(860.0, 600.0));
@@ -10985,6 +11151,150 @@ pub(crate) mod key_tests {
         Shell::new(notrino_core::WindowBehavior::Normal).handle(inputs[3], &mut host);
         assert_eq!(host.0, ["show_about", "check_for_updates"]);
         assert_eq!(r.win.get_ledger_scroll(), 0.0, "Settings stays at the top");
+    }
+
+    /// A menu-bar menu in a test (`TrayMenu`): its items' ids and titles, in order.
+    #[derive(Clone, Default)]
+    struct FakeMenu {
+        items: Rc<RefCell<Vec<(MenuId, String)>>>,
+        added: Rc<Cell<u32>>,
+    }
+
+    impl TrayMenu for FakeMenu {
+        fn insert(&mut self, title: &str, at: usize) -> Result<MenuId, String> {
+            self.added.set(self.added.get() + 1);
+            let id = MenuId::new(format!("added {}", self.added.get()));
+            self.items.borrow_mut().insert(at, (id.clone(), title.to_owned()));
+            Ok(id)
+        }
+
+        fn remove(&mut self, id: &MenuId) -> Result<(), String> {
+            let mut items = self.items.borrow_mut();
+            let at = items.iter().position(|(x, _)| x == id).ok_or("no such item")?;
+            items.remove(at);
+            Ok(())
+        }
+    }
+
+    /// An updater over `fake`, its record in `dir`, its Restart's quit counted, with an update ready: Check for Updates
+    /// found and downloaded what `fake` answers first.
+    fn ready_updater(fake: &Arc<FakeBackend>, dir: &std::path::Path) -> (Rc<UpdateCtl>, Rc<Cell<u32>>) {
+        backend();
+        let u = UpdateCtl::new(Some(fake.clone()), UpdatePlacement::Writable, dir.join(crate::update::record::FILE), false);
+        let quits = Rc::new(Cell::new(0));
+        let q = quits.clone();
+        u.set_quit_hook(move || q.set(q.get() + 1));
+        u.check_now();
+        u.settle();
+        assert!(matches!(u.status(), Status::Ready(_)));
+        (u, quits)
+    }
+
+    /// While an update is ready, the menu-bar menu offers Restart to Update (x.y.z) just above Quit, raising
+    /// `Input::RestartToUpdate`; once it isn't, the item goes. The menu and its routes agree, item for item.
+    #[test]
+    fn the_tray_offers_restart_only_when_ready() {
+        let menu = FakeMenu::default();
+        let routes: TrayRoutes = Arc::default();
+        for (n, (title, i)) in tray_items().into_iter().enumerate() {
+            let id = MenuId::new(n.to_string());
+            menu.items.borrow_mut().push((id.clone(), title));
+            routes.lock().unwrap().push((id, i));
+        }
+        let offer = Rc::new(RefCell::new(TrayOffer::new(Box::new(menu.clone()), routes.clone())));
+        let routed = || {
+            let (items, routes) = (menu.items.borrow(), routes.lock().unwrap());
+            let ids = |v: Vec<&MenuId>| v.into_iter().cloned().collect::<Vec<_>>();
+            assert_eq!(ids(items.iter().map(|(id, _)| id).collect()), ids(routes.iter().map(|(id, _)| id).collect()), "a route per item");
+            items.iter().zip(routes.iter()).map(|((_, t), &(_, i))| (t.clone(), i)).collect::<Vec<_>>()
+        };
+        let fixed = tray_items().to_vec();
+        let with = |title: &str| {
+            let mut v = fixed.clone();
+            v.insert(5, (title.to_owned(), Input::RestartToUpdate));
+            v
+        };
+        let d = tempfile::tempdir().unwrap();
+        let fake = FakeBackend::new(vec![Ok(Some("0.1.1".into())), Ok(Some("0.1.2".into()))]);
+        let (u, _) = ready_updater(&fake, d.path());
+        connect_tray(&u, &offer);
+        assert_eq!(routed(), with("Restart to Update (0.1.1)"));
+        assert_eq!(routed()[6].0, "Quit Nōtrino", "just above Quit");
+        u.check_now();
+        assert_eq!(routed(), fixed, "checking: not ready");
+        u.settle();
+        assert_eq!(routed(), with("Restart to Update (0.1.2)"));
+        fake.on_hand_off(|_| Err("x".into()));
+        assert!(u.restart().is_err());
+        assert_eq!(u.status(), Status::Failed("x".into()));
+        assert_eq!(routed(), fixed);
+    }
+
+    /// The first panel open after an update is ready shows its line, `Nōtrino 0.1.1 is ready`, with Restart, for
+    /// `READY_HINT_MS`; the next open doesn't. A newer version ready says so once too. A delete waiting for its Undo
+    /// shows over the line, with Undo, which undoes and restarts nothing. Restart restarts (`UpdateCtl::restart`: the
+    /// hand-off, then Quit); a hand-off that fails quits nothing, and the line ends with the update.
+    #[test]
+    fn the_ready_hint_shows_once() {
+        let (_d, ui, ctl) = wired_with(|st| {
+            let hooks = Arc::new(crate::sync::TestHooks::new());
+            st.syncer = Arc::new(notrino_core::syncer::Syncer::new(st.store.clone(), st.history.clone(), hooks));
+        });
+        let toast = || (ui.get_toast().to_string(), ui.get_toast_action().to_string());
+        let none = (String::new(), String::new());
+        let hint = |v: &str| (format!("Nōtrino {v} is ready"), "Restart".to_owned());
+        let d = tempfile::tempdir().unwrap();
+        let fake = FakeBackend::new(["0.1.1", "0.1.2", "0.1.3", "0.1.4"].map(|v| Ok(Some(v.to_owned()))).into());
+        let (u, quits) = ready_updater(&fake, d.path());
+        connect_ready_hint(&u, &ctl);
+        let lasts = Duration::from_millis(crate::error::READY_HINT_MS);
+        let before = Instant::now();
+        ctl.fresh_show();
+        assert_eq!(toast(), hint("0.1.1"));
+        assert!(ctl.timer.running(), "its end is timed");
+        ctl.compose.borrow_mut().tick(&ctl.st, before + lasts - Duration::from_millis(1));
+        ctl.render();
+        assert_eq!(toast(), hint("0.1.1"));
+        ctl.compose.borrow_mut().tick(&ctl.st, Instant::now() + lasts);
+        ctl.render();
+        assert_eq!(toast(), none);
+        ctl.hidden(|| {});
+        ctl.fresh_show();
+        assert_eq!(toast(), none, "once");
+
+        ctl.hidden(|| {});
+        u.check_now();
+        u.settle();
+        ctl.fresh_show();
+        assert_eq!(toast(), hint("0.1.2"));
+        let n = seed_note(&ctl, "Trip notes\nday one");
+        open(&ctl, &n, false);
+        ctl.menu_pick(6);
+        ctl.confirm_answered(true);
+        assert_eq!(toast(), ("Deleted \"Trip notes\"".to_owned(), "Undo".to_owned()));
+        ui.invoke_toast_action_clicked();
+        assert_eq!(ctl.nav.note_path().as_deref(), Some(n.rel_path.as_str()), "Undo opened the note again");
+        assert_eq!((fake.calls(), quits.get()), (vec!["check", "download", "check", "download"], 0));
+
+        ctl.hidden(|| {});
+        u.check_now();
+        u.settle();
+        ctl.fresh_show();
+        assert_eq!(toast(), hint("0.1.3"));
+        fake.on_hand_off(|_| Err("x".into()));
+        ui.invoke_toast_action_clicked();
+        assert_eq!((u.status(), quits.get()), (Status::Failed("x".into()), 0), "a failed hand-off quits nothing");
+        assert_eq!(toast(), none, "the line ends with the update");
+
+        ctl.hidden(|| {});
+        u.check_now();
+        u.settle();
+        fake.on_hand_off(|_| Ok(()));
+        ctl.fresh_show();
+        assert_eq!(toast(), hint("0.1.4"));
+        ui.invoke_toast_action_clicked();
+        assert_eq!(fake.calls().last(), Some(&"hand_off"));
+        assert_eq!(quits.get(), 1, "Restart quits");
     }
 
     #[test]

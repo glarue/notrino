@@ -1,9 +1,12 @@
 //! `UpdateCtl`: the updater on the UI thread. While the `check_updates` setting is on, it checks the feed about a
 //! minute after launch and then whenever a day has passed since the last check (`update::due`, by the wall clock),
 //! looking every `TICK`; "Check for Updates…" checks at any time. A check that finds a newer version downloads it, and
-//! the update is then ready for a restart. The backend's calls run on a worker thread, and what they give lands back
-//! here through the event loop (`slint::invoke_from_event_loop`). Each change of status goes to whoever listens
-//! (`on_change`), worded for the About card by `status_line` and `status_action`.
+//! the update is then ready for a restart (`restart`): it is handed to the updater, and Nōtrino quits as Quit does. The
+//! next launch settles that restart (`record::launch_outcome`): an update that didn't apply shows as Failed, and isn't
+//! fetched again by an automatic check that day. The backend's checks and downloads run on a worker thread, and what
+//! they give lands back here through the event loop (`slint::invoke_from_event_loop`). Each change of status goes to
+//! whoever listens (`on_change`), worded for the About card by `status_line` and `status_action`, for the panel's
+//! footer once by `take_ready_hint`.
 
 use std::cell::{Cell, RefCell};
 use std::panic::{self, AssertUnwindSafe};
@@ -20,10 +23,13 @@ use super::{due, record, Backend, Status, FIRST_CHECK_DELAY, TICK};
 /// The reason a backend call gives when it panicked.
 const STOPPED: &str = "the updater stopped unexpectedly";
 
+/// Why Restart did nothing: there was nothing to restart into.
+const NOTHING_READY: &str = "no update is ready";
+
 /// What a job on the worker gave.
 enum Done {
-    /// The newer version on the feed, if any.
-    Checked(Result<Option<String>, String>),
+    /// The newer version on the feed, if any; `by_hand` for Check for Updates, else an automatic check.
+    Checked { by_hand: bool, found: Result<Option<String>, String> },
     /// The download of this version.
     Downloaded(String, Result<(), String>),
 }
@@ -31,6 +37,16 @@ enum Done {
 /// The wall clock (`SystemTime::now`, or a test's).
 type Clock = Rc<dyn Fn() -> SystemTime>;
 type Listener = Rc<dyn Fn(&Status)>;
+
+/// The Failed reason for an update that didn't apply (the old version started again).
+fn didnt_apply(version: &str) -> String {
+    format!("the update to {version} didn't apply")
+}
+
+/// The panel footer's line for a ready update (`UpdateCtl::take_ready_hint`).
+pub fn ready_hint(version: &str) -> String {
+    format!("{} {version} is ready", crate::DISPLAY_NAME)
+}
 
 thread_local! {
     /// The `UpdateCtl`s on this thread (the app's one, on the UI thread), for what the worker gives to land in
@@ -45,7 +61,7 @@ pub enum Action {
     Check,
     /// Move to Applications: `UpdateCtl::move_to_applications`.
     MoveToApplications,
-    /// Restart to Update: `UpdateCtl::restart_to_update`.
+    /// Restart to Update: `UpdateCtl::restart`.
     Restart,
 }
 
@@ -105,6 +121,15 @@ pub struct UpdateCtl {
     /// The record's file (`record::path`, beside `settings.toml`).
     record_path: PathBuf,
     status: RefCell<Status>,
+    /// The update ready when the check out now started, if one was: that check leaves it ready unless it brings a newer
+    /// one.
+    ready_before: RefCell<Option<String>>,
+    /// The version whose line the panel was given (`take_ready_hint`): once per version.
+    hinted: RefCell<Option<String>>,
+    /// What Restart runs once the update is handed off: the app's Quit (`set_quit_hook`).
+    quit: RefCell<Rc<dyn Fn()>>,
+    /// Restart handed the update off; the quit is on its way.
+    handed_off: Cell<bool>,
     /// The `check_updates` setting.
     auto: Cell<bool>,
     clock: Clock,
@@ -127,17 +152,20 @@ pub struct UpdateCtl {
 
 impl UpdateCtl {
     /// The updater over `backend` (none: a development build) for an app at `placement`, its record at
-    /// `record_path`, with the `check_updates` setting `auto`. Nothing runs until `start`.
+    /// `record_path`, with the `check_updates` setting `auto`. With a backend, it settles the restart the record hands
+    /// off to, if any (`settle_launch`). Nothing else runs until `start`.
     pub fn new(backend: Option<Arc<dyn Backend>>, placement: Placement, record_path: PathBuf, auto: bool) -> Rc<Self> {
-        Self::with_clock(backend, placement, record_path, auto, Rc::new(SystemTime::now))
+        Self::with_clock(backend, placement, record_path, auto, Rc::new(SystemTime::now), env!("CARGO_PKG_VERSION"))
     }
 
-    /// `new`, reading the wall clock through `clock`.
-    pub(crate) fn with_clock(backend: Option<Arc<dyn Backend>>, placement: Placement, record_path: PathBuf, auto: bool, clock: Clock) -> Rc<Self> {
-        let status = match (&backend, placement) {
-            (None, _) => Status::Off,
-            (Some(_), Placement::Writable) => Status::Idle,
-            (Some(_), p) => Status::Paused(p),
+    /// `new`, reading the wall clock through `clock`, with `current` the running version.
+    pub(crate) fn with_clock(backend: Option<Arc<dyn Backend>>, placement: Placement, record_path: PathBuf, auto: bool, clock: Clock, current: &str) -> Rc<Self> {
+        let failed = backend.as_ref().and_then(|_| settle_launch(&record_path, current, &local_day(clock())));
+        let status = match (&backend, placement, failed) {
+            (None, ..) => Status::Off,
+            (Some(_), Placement::Writable, None) => Status::Idle,
+            (Some(_), Placement::Writable, Some(version)) => Status::Failed(didnt_apply(&version)),
+            (Some(_), p, _) => Status::Paused(p),
         };
         let (tx, rx) = mpsc::channel();
         let now = clock();
@@ -146,6 +174,10 @@ impl UpdateCtl {
             backend,
             record_path,
             status: RefCell::new(status),
+            ready_before: RefCell::new(None),
+            hinted: RefCell::new(None),
+            quit: RefCell::new(Rc::new(|| log::error!("the update was handed off, but nothing quits"))),
+            handed_off: Cell::new(false),
             auto: Cell::new(auto),
             clock,
             started: Cell::new(now),
@@ -180,12 +212,17 @@ impl UpdateCtl {
         self.auto.set(on);
     }
 
+    /// What Restart runs once the update is handed off: the app's Quit, through its queue.
+    pub fn set_quit_hook(&self, f: impl Fn() + 'static) {
+        *self.quit.borrow_mut() = Rc::new(f);
+    }
+
     /// Check for Updates: checks now, setting or not. Nothing while a check or download is out, nor while updates are
     /// off or paused.
     pub fn check_now(&self) {
         match self.status() {
             Status::Off | Status::Paused(_) | Status::Checking | Status::Downloading(_) => {}
-            Status::Idle | Status::UpToDate { .. } | Status::Ready(_) | Status::Failed(_) => self.check(),
+            Status::Idle | Status::UpToDate { .. } | Status::Ready(_) | Status::Failed(_) => self.check(true),
         }
     }
 
@@ -203,7 +240,9 @@ impl UpdateCtl {
         match action(&self.status()) {
             Some(Action::Check) => self.check_now(),
             Some(Action::MoveToApplications) => self.move_to_applications(),
-            Some(Action::Restart) => self.restart_to_update(),
+            Some(Action::Restart) => {
+                let _ = self.restart(); // a failure shows as Failed
+            }
             None => {}
         }
     }
@@ -212,9 +251,57 @@ impl UpdateCtl {
     /// Applications, clear its quarantine, start the copy and quit, so that updates can apply. Does nothing yet.
     pub fn move_to_applications(&self) {}
 
-    /// Restart to Update, offered once an update is ready: will hand it to the updater, which applies it once Nōtrino
-    /// quits and starts the new version, and then quit as Quit does. Does nothing yet.
-    pub fn restart_to_update(&self) {}
+    /// Restart to Update, offered once an update is ready (the About card, the menu-bar menu, the panel's line):
+    /// 1. writes the version to the record (`updating_to`, which the next launch settles: `settle_launch`);
+    /// 2. hands the update to the updater (`Backend::hand_off`), which applies it once Nōtrino exits and starts the new
+    ///    version with `--relaunched` (`instance::RELAUNCHED_ARG`);
+    /// 3. once handed off, quits as Quit does (`set_quit_hook`).
+    ///
+    /// A hand-off that fails quits nothing: the record forgets the version, and the status is Failed with why; so is a
+    /// record that can't be written, before any hand-off (a failed update would go unnoticed). A press after a good
+    /// hand-off does nothing (its quit is on the way), and one with no update ready is an error that changes nothing.
+    pub fn restart(&self) -> Result<(), String> {
+        if self.handed_off.get() {
+            return Ok(());
+        }
+        let (Status::Ready(version), Some(b)) = (self.status(), self.backend.clone()) else {
+            log::info!("Restart to Update with no update ready: nothing to do");
+            return Err(NOTHING_READY.into());
+        };
+        let mut rec = record::load(&self.record_path);
+        rec.updating_to = Some(version.clone());
+        if let Err(e) = record::save(&self.record_path, &rec) {
+            log::warn!("couldn't write the update record {}: {e}", self.record_path.display());
+            return Err(self.fail(format!("the update record can't be written ({e})")));
+        }
+        match guarded(|| b.hand_off(&[crate::instance::RELAUNCHED_ARG.to_owned()])) {
+            Ok(()) => {
+                log::info!("the update to {version} is handed to the updater; quitting");
+                self.handed_off.set(true);
+                let quit = self.quit.borrow().clone();
+                quit();
+                Ok(())
+            }
+            Err(why) => {
+                log::warn!("couldn't hand the update to {version} to the updater: {why}");
+                rec.updating_to = None;
+                self.save_record(&rec);
+                Err(self.fail(why))
+            }
+        }
+    }
+
+    /// The panel footer's line for the update ready now (`ready_hint`), for the first show after it is ready: once per
+    /// version, `None` after that and while none is ready.
+    pub fn take_ready_hint(&self) -> Option<String> {
+        let Status::Ready(version) = self.status() else { return None };
+        if self.hinted.borrow().as_deref() == Some(version.as_str()) {
+            return None;
+        }
+        let line = ready_hint(&version);
+        self.hinted.replace(Some(version));
+        Some(line)
+    }
 
     /// A look for a due check (`update::due`, from the record's last check or this run's last ask, whichever is later):
     /// only while the setting is on, and only when a check could start and no update waits for a restart.
@@ -226,15 +313,21 @@ impl UpdateCtl {
         let since_launch = now.duration_since(self.started.get()).unwrap_or(Duration::ZERO);
         let last = record::load(&self.record_path).last_check.max(self.asked.get());
         if due(last, now, since_launch) {
-            self.check();
+            self.check(false);
         }
     }
 
-    /// Asks the feed, on the worker.
-    fn check(&self) {
+    /// Asks the feed, on the worker: by hand (Check for Updates) or on its own. An update ready now stays ready through
+    /// it unless it brings a newer one (`landed`).
+    fn check(&self, by_hand: bool) {
+        let ready = match self.status() {
+            Status::Ready(v) => Some(v),
+            _ => None,
+        };
+        self.ready_before.replace(ready);
         self.asked.set(Some((self.clock)()));
         self.set(Status::Checking);
-        self.on_worker(|b| Done::Checked(guarded(|| b.check())));
+        self.on_worker(move |b| Done::Checked { by_hand, found: guarded(|| b.check()) });
     }
 
     /// Runs `job` with the backend on a worker thread; what it gives lands here through the event loop (`land_all`).
@@ -262,32 +355,61 @@ impl UpdateCtl {
         }
     }
 
-    /// A check that answered is recorded (`last_check`); a newer version is downloaded, and once it is, it is ready.
-    /// A failure says why.
+    /// A check that answered is recorded (`last_check`); a newer version is downloaded, and once it is, it is ready
+    /// and an earlier failure is forgotten. A failure says why. An automatic check doesn't fetch the version whose update
+    /// failed to apply today: that stays Failed until the next day's check. An update ready when the check started stays
+    /// ready through it, failed or not, unless a newer one downloads in its place.
     fn landed(&self, d: Done) {
+        let ready = self.ready_before.borrow().clone();
         match d {
-            Done::Checked(Ok(found)) => {
+            Done::Checked { by_hand, found: Ok(found) } => {
                 let now = (self.clock)();
                 let rec = record::Record { last_check: Some(now), ..record::load(&self.record_path) };
-                if let Err(e) = record::save(&self.record_path, &rec) {
-                    log::warn!("couldn't write the update record {}: {e}", self.record_path.display());
-                }
+                self.save_record(&rec);
                 match found {
-                    None => self.set(Status::UpToDate { at: now }),
-                    Some(v) => {
+                    Some(v) if ready.as_deref() != Some(v.as_str()) => {
+                        if !by_hand && self.failed_today(&rec, &v) {
+                            log::info!("the update to {v} failed to apply today; it is fetched again tomorrow");
+                            return self.set(Status::Failed(didnt_apply(&v)));
+                        }
                         self.set(Status::Downloading(v.clone()));
                         self.on_worker(move |b| {
                             let r = guarded(|| b.download());
                             Done::Downloaded(v, r)
                         });
                     }
+                    _ => self.set(ready.map_or(Status::UpToDate { at: now }, Status::Ready)),
                 }
             }
-            Done::Downloaded(v, Ok(())) => self.set(Status::Ready(v)),
-            Done::Checked(Err(why)) | Done::Downloaded(_, Err(why)) => {
-                log::warn!("update failed: {why}");
-                self.set(Status::Failed(why));
+            Done::Downloaded(v, Ok(())) => {
+                let mut rec = record::load(&self.record_path);
+                if rec.failed.take().is_some() {
+                    self.save_record(&rec);
+                }
+                self.set(Status::Ready(v));
             }
+            Done::Checked { found: Err(why), .. } | Done::Downloaded(_, Err(why)) => {
+                log::warn!("update failed: {why}");
+                self.set(ready.map_or(Status::Failed(why), Status::Ready));
+            }
+        }
+    }
+
+    /// `rec` keeps a failure to apply `version` today (`launch_outcome` dates it).
+    fn failed_today(&self, rec: &record::Record, version: &str) -> bool {
+        rec.failed.as_ref().is_some_and(|f| f.version == version && f.day == local_day((self.clock)()))
+    }
+
+    /// Shows `why` as Failed, and gives it back.
+    fn fail(&self, why: String) -> String {
+        self.set(Status::Failed(why.clone()));
+        why
+    }
+
+    /// Writes `rec`; a failure is logged.
+    fn save_record(&self, rec: &record::Record) {
+        if let Err(e) = record::save(&self.record_path, rec) {
+            log::warn!("couldn't write the update record {}: {e}", self.record_path.display());
         }
     }
 
@@ -320,6 +442,33 @@ impl UpdateCtl {
     }
 }
 
+/// Settles, at launch, the restart the record at `path` handed off to (`record::launch_outcome`, `current` the running
+/// version, `today` the local date), writing what it changed: the version whose update didn't apply, if one didn't.
+fn settle_launch(path: &std::path::Path, current: &str, today: &str) -> Option<String> {
+    let before = record::load(path);
+    let (after, outcome) = record::launch_outcome(&before, current, today);
+    if after != before {
+        if let Err(e) = record::save(path, &after) {
+            log::warn!("couldn't write the update record {}: {e}", path.display());
+        }
+    }
+    match outcome? {
+        record::Outcome::Updated(v) => {
+            log::info!("updated to {v}");
+            None
+        }
+        record::Outcome::Failed(v) => {
+            log::warn!("the update to {v} didn't apply: {current} started again");
+            Some(v)
+        }
+    }
+}
+
+/// The local date at `t`, `YYYY-MM-DD`, as the record keeps a failure's day.
+fn local_day(t: SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d").to_string()
+}
+
 /// Lands what the worker gave in each `UpdateCtl` on this thread (the event loop's).
 fn land_all() {
     let live: Vec<_> = LIVE.with(|l| l.borrow().clone());
@@ -347,11 +496,16 @@ pub(crate) mod fakes {
     use std::sync::{Arc, Mutex};
     use std::thread::{self, ThreadId};
 
+    /// What the fake's `hand_off` does with its args.
+    type HandOff = Box<dyn FnMut(&[String]) -> Result<(), String> + Send>;
+
     /// A `Backend` with scripted answers: each `check` gives the next of `checks` (none left: nothing newer), each
-    /// `download` the next of `downloads` (none left: done). It logs each call with the thread it ran on.
+    /// `download` the next of `downloads` (none left: done), and `hand_off` what `on_hand_off` says (by default it hands
+    /// off). It logs each call with the thread it ran on.
     pub(crate) struct FakeBackend {
         checks: Mutex<VecDeque<Result<Option<String>, String>>>,
         downloads: Mutex<VecDeque<Result<(), String>>>,
+        hand_off: Mutex<HandOff>,
         log: Mutex<Vec<(&'static str, ThreadId)>>,
     }
 
@@ -361,15 +515,26 @@ pub(crate) mod fakes {
         }
 
         pub(crate) fn scripted(checks: Vec<Result<Option<String>, String>>, downloads: Vec<Result<(), String>>) -> Arc<FakeBackend> {
-            Arc::new(FakeBackend { checks: Mutex::new(checks.into()), downloads: Mutex::new(downloads.into()), log: Mutex::new(Vec::new()) })
+            Arc::new(FakeBackend {
+                checks: Mutex::new(checks.into()),
+                downloads: Mutex::new(downloads.into()),
+                hand_off: Mutex::new(Box::new(|_| Ok(()))),
+                log: Mutex::new(Vec::new()),
+            })
         }
 
-        /// The calls so far, by name. Each ran on a worker: never on this thread, the UI thread.
+        /// What `hand_off` does from now on, given its args.
+        pub(crate) fn on_hand_off(&self, f: impl FnMut(&[String]) -> Result<(), String> + Send + 'static) {
+            *self.hand_off.lock().unwrap() = Box::new(f);
+        }
+
+        /// The calls so far, by name. A check and a download each ran on a worker, never on this thread (the UI
+        /// thread); a hand-off, which only starts the updater, ran on it (Restart quits right after).
         pub(crate) fn calls(&self) -> Vec<&'static str> {
             let ui = thread::current().id();
             let log = self.log.lock().unwrap();
             for (name, on) in log.iter() {
-                assert_ne!(*on, ui, "{name} ran on the UI thread");
+                assert_eq!(*on == ui, *name == "hand_off", "{name} ran on the wrong thread");
             }
             log.iter().map(|(name, _)| *name).collect()
         }
@@ -390,9 +555,9 @@ pub(crate) mod fakes {
             self.downloads.lock().unwrap().pop_front().unwrap_or(Ok(()))
         }
 
-        fn hand_off(&self, _: &[String]) -> Result<(), String> {
+        fn hand_off(&self, args: &[String]) -> Result<(), String> {
             self.called("hand_off");
-            Ok(())
+            (self.hand_off.lock().unwrap())(args)
         }
     }
 }
@@ -412,6 +577,9 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(1_800_000_000)
     }
 
+    /// The running version the rigs launch as, unless they say otherwise.
+    const CURRENT: &str = "0.1.0";
+
     struct Rig {
         _d: TempDir,
         /// The record's file.
@@ -422,28 +590,52 @@ mod tests {
         u: Rc<UpdateCtl>,
         /// Each status `on_change` reported, in order.
         seen: Rc<RefCell<Vec<Status>>>,
+        /// How many times Restart quit.
+        quits: Rc<Cell<u32>>,
     }
 
-    /// A started `UpdateCtl` over `fake` (none: a development build) at `placement`, `auto` as the setting has it, with
-    /// its record in a temp dir and its wall clock at `launch()`.
-    fn rig_with(fake: Option<Arc<FakeBackend>>, placement: Placement, auto: bool) -> Rig {
+    /// A started `UpdateCtl` over `fake` (none: a development build) at `placement`, `auto` as the setting has it,
+    /// running `current`, with its record in a temp dir holding `seed` and its wall clock at `launch()`. Its Restart's
+    /// quit is counted.
+    fn rig_full(fake: Option<Arc<FakeBackend>>, placement: Placement, auto: bool, current: &str, seed: &record::Record) -> Rig {
         crate::app::key_tests::backend();
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join(record::FILE);
+        if *seed != record::Record::default() {
+            record::save(&path, seed).unwrap();
+        }
         let clock = Rc::new(Cell::new(launch()));
         let c = clock.clone();
         let backend = fake.clone().map(|f| f as Arc<dyn Backend>);
-        let u = UpdateCtl::with_clock(backend, placement, path.clone(), auto, Rc::new(move || c.get()));
+        let u = UpdateCtl::with_clock(backend, placement, path.clone(), auto, Rc::new(move || c.get()), current);
         let seen = Rc::new(RefCell::new(Vec::new()));
         let s = seen.clone();
         u.on_change(move |st| s.borrow_mut().push(st.clone()));
+        let quits = Rc::new(Cell::new(0));
+        let q = quits.clone();
+        u.set_quit_hook(move || q.set(q.get() + 1));
         u.start();
-        Rig { _d: d, path, fake: fake.unwrap_or_else(|| FakeBackend::new(Vec::new())), clock, u, seen }
+        Rig { _d: d, path, fake: fake.unwrap_or_else(|| FakeBackend::new(Vec::new())), clock, u, seen, quits }
+    }
+
+    /// `rig_full` running `CURRENT`, with no record.
+    fn rig_with(fake: Option<Arc<FakeBackend>>, placement: Placement, auto: bool) -> Rig {
+        rig_full(fake, placement, auto, CURRENT, &record::Record::default())
     }
 
     /// Updates on, where Nōtrino can replace itself, over a feed that answers `checks`.
     fn rig(checks: Vec<Result<Option<String>, String>>) -> Rig {
         rig_with(Some(FakeBackend::new(checks)), Placement::Writable, true)
+    }
+
+    /// `rig`, launching after a restart that handed off to 0.1.1 while running `current`.
+    fn rig_after_restart(checks: Vec<Result<Option<String>, String>>, current: &str) -> Rig {
+        let seed = record::Record { updating_to: Some("0.1.1".into()), ..Default::default() };
+        rig_full(Some(FakeBackend::new(checks)), Placement::Writable, true, current, &seed)
+    }
+
+    fn ready(v: &str) -> Status {
+        Status::Ready(v.into())
     }
 
     impl Rig {
@@ -471,6 +663,16 @@ mod tests {
 
         fn seen(&self) -> Vec<Status> {
             self.seen.borrow().clone()
+        }
+
+        fn quits(&self) -> u32 {
+            self.quits.get()
+        }
+
+        /// Check for Updates, landed.
+        fn check_now(&self) {
+            self.u.check_now();
+            self.u.settle();
         }
     }
 
@@ -642,5 +844,149 @@ mod tests {
         assert_eq!(r.u.status(), Status::Checking);
         r.u.settle();
         assert_eq!(r.fake.calls(), ["check"]);
+    }
+
+    /// Once an update is ready, the card's button restarts into it.
+    #[test]
+    fn the_action_in_ready_restarts() {
+        let r = rig(vec![Ok(Some("0.1.1".into()))]);
+        r.check_now();
+        assert_eq!(action(&r.u.status()), Some(Action::Restart));
+        r.u.act();
+        assert_eq!(r.fake.calls(), ["check", "download", "hand_off"]);
+        assert_eq!(r.quits(), 1);
+    }
+
+    /// Restart writes the version it hands off to into the record before the hand-off (`updating_to`, which the next
+    /// launch settles), hands off with `--relaunched`, then quits, once: a second press hands nothing off again, its quit
+    /// being on the way. A hand-off that fails quits nothing: the record forgets the version and the status says why.
+    /// With no update ready, nothing happens.
+    #[test]
+    fn restart_quits_only_after_a_good_hand_off() {
+        let r = rig(vec![Ok(Some("0.1.1".into()))]);
+        assert_eq!(r.u.restart(), Err("no update is ready".into()));
+        assert!(r.fake.calls().is_empty());
+        r.check_now();
+        assert_eq!(r.u.status(), ready("0.1.1"));
+        let handed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (h, p) = (handed.clone(), r.path.clone());
+        r.fake.on_hand_off(move |args| {
+            h.lock().unwrap().push((args.to_vec(), record::load(&p).updating_to));
+            Ok(())
+        });
+        assert_eq!(r.u.restart(), Ok(()));
+        assert_eq!(*handed.lock().unwrap(), [(vec!["--relaunched".to_owned()], Some("0.1.1".to_owned()))], "written before the hand-off");
+        assert_eq!(crate::instance::RELAUNCHED_ARG, "--relaunched");
+        assert_eq!(r.quits(), 1);
+        assert_eq!(r.record().updating_to.as_deref(), Some("0.1.1"), "for the next launch to settle");
+        assert_eq!(r.u.restart(), Ok(()), "a second press");
+        assert_eq!((handed.lock().unwrap().len(), r.quits()), (1, 1));
+
+        let r = rig(vec![Ok(Some("0.1.1".into()))]);
+        r.check_now();
+        r.fake.on_hand_off(|_| Err("x".into()));
+        assert_eq!(r.u.restart(), Err("x".into()));
+        assert_eq!(r.quits(), 0, "nothing quits");
+        assert_eq!(r.u.status(), Status::Failed("x".into()));
+        assert_eq!(r.record().updating_to, None);
+        assert_eq!(r.fake.calls(), ["check", "download", "hand_off"]);
+    }
+
+    /// A launch after a restart settles it (`record::launch_outcome`, with today's local date): the old version running
+    /// means the update didn't apply, which the card shows from the start and the record keeps with today's date. The
+    /// new version running is quiet, and so is a development build, which leaves the record alone.
+    #[test]
+    fn launch_shows_a_failed_update() {
+        let r = rig_after_restart(vec![], "0.1.0");
+        assert_eq!(r.u.status(), Status::Failed("the update to 0.1.1 didn't apply".into()));
+        assert_eq!(status_line(&r.u.status()), "Couldn't update: the update to 0.1.1 didn't apply");
+        let failed = record::Failed { version: "0.1.1".into(), day: local_day(launch()) };
+        assert_eq!(r.record(), record::Record { failed: Some(failed), ..Default::default() });
+        assert!(r.seen().is_empty(), "the status it starts with");
+
+        let r = rig_after_restart(vec![], "0.1.1");
+        assert_eq!(r.u.status(), Status::Idle);
+        assert_eq!(r.record(), record::Record::default(), "it applied");
+
+        let seed = record::Record { updating_to: Some("0.1.1".into()), ..Default::default() };
+        let r = rig_full(None, Placement::Writable, true, "0.1.0", &seed);
+        assert_eq!(r.u.status(), Status::Off);
+        assert_eq!(r.record(), seed, "a development build leaves it");
+    }
+
+    /// The version whose update failed to apply today isn't fetched again by an automatic check: it stays Failed until
+    /// the next day's check, which downloads it, and a good download forgets the failure. A newer version is fetched
+    /// at once, and Check for Updates fetches the failed one at any time.
+    #[test]
+    fn a_failed_version_is_not_fetched_again_today() {
+        let failed = Status::Failed("the update to 0.1.1 didn't apply".into());
+        let r = rig_after_restart(vec![Ok(Some("0.1.1".into())), Ok(Some("0.1.1".into()))], "0.1.0");
+        r.wait(MINUTE);
+        assert_eq!(r.fake.calls(), ["check"]);
+        assert_eq!(r.seen(), [Status::Checking, failed.clone()]);
+        assert_eq!(r.record().last_check, Some(r.now()), "the check counts");
+        r.wait(HOUR - MINUTE);
+        r.hours(23);
+        assert_eq!(r.fake.calls(), ["check"]);
+        assert_eq!(r.u.status(), failed);
+        r.hours(1);
+        assert_ne!(local_day(r.now()), local_day(launch()), "the next day");
+        assert_eq!(r.fake.calls(), ["check", "check", "download"]);
+        assert_eq!(r.u.status(), ready("0.1.1"));
+        assert_eq!(r.record().failed, None, "a good download forgets the failure");
+
+        let r = rig_after_restart(vec![Ok(Some("0.1.2".into()))], "0.1.0");
+        r.wait(MINUTE);
+        assert_eq!(r.fake.calls(), ["check", "download"], "a newer version");
+        assert_eq!(r.u.status(), ready("0.1.2"));
+
+        let r = rig_after_restart(vec![Ok(Some("0.1.1".into()))], "0.1.0");
+        r.check_now();
+        assert_eq!(r.fake.calls(), ["check", "download"], "Check for Updates");
+        assert_eq!(r.u.status(), ready("0.1.1"));
+        assert_eq!(r.record().failed, None);
+    }
+
+    /// A check while an update is ready never loses it: one that fails, finds the same version (nothing is downloaded
+    /// again) or finds nothing newer leaves it ready, and so does a newer version whose download fails; a newer version
+    /// that downloads is ready in its place.
+    #[test]
+    fn a_check_while_ready_keeps_the_update() {
+        let checks = ["0.1.1", "offline", "0.1.1", "", "0.1.2", "0.1.3"].map(|c| match c {
+            "offline" => Err(c.to_owned()),
+            "" => Ok(None),
+            v => Ok(Some(v.to_owned())),
+        });
+        let fake = FakeBackend::scripted(checks.into(), vec![Ok(()), Ok(()), Err("disk full".into())]);
+        let r = rig_with(Some(fake), Placement::Writable, true);
+        r.check_now();
+        assert_eq!(r.u.status(), ready("0.1.1"));
+        r.seen.borrow_mut().clear();
+        for _ in 0..3 {
+            r.check_now();
+            assert_eq!(r.seen(), [Status::Checking, ready("0.1.1")]);
+            r.seen.borrow_mut().clear();
+        }
+        assert_eq!(r.fake.calls(), ["check", "download", "check", "check", "check"], "nothing downloaded again");
+        assert_eq!(r.record().last_check, Some(r.now()));
+        r.check_now();
+        assert_eq!(r.seen(), [Status::Checking, Status::Downloading("0.1.2".into()), ready("0.1.2")]);
+        r.seen.borrow_mut().clear();
+        r.check_now();
+        assert_eq!(r.seen(), [Status::Checking, Status::Downloading("0.1.3".into()), ready("0.1.2")]);
+    }
+
+    /// The panel's line for a ready update, given to the first show after it is ready: once per version.
+    #[test]
+    fn the_ready_line_is_given_once() {
+        let r = rig(vec![Ok(Some("0.1.1".into())), Ok(Some("0.1.1".into())), Ok(Some("0.1.2".into()))]);
+        assert_eq!(r.u.take_ready_hint(), None, "nothing is ready");
+        r.check_now();
+        assert_eq!(r.u.take_ready_hint().as_deref(), Some("Nōtrino 0.1.1 is ready"));
+        assert_eq!(r.u.take_ready_hint(), None);
+        r.check_now();
+        assert_eq!(r.u.take_ready_hint(), None, "the same version again");
+        r.check_now();
+        assert_eq!(r.u.take_ready_hint().as_deref(), Some("Nōtrino 0.1.2 is ready"));
     }
 }
