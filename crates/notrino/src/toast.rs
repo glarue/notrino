@@ -1,5 +1,6 @@
 //! Toasts on the menu-bar icon: pure generation logic plus the platform setter.
-//! As in the Tauri app, a toast is the tray title on macOS (no window) and the tooltip elsewhere.
+//! As in the Tauri app, a toast is the tray title on macOS (no window) and the tooltip elsewhere. A plain save
+//! (`Notice::Saved`) says nothing there: the icon pulses instead (`Pulse`).
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -26,6 +27,26 @@ pub const EDIT_CONFLICT_HIDDEN: &str = "Note changed elsewhere · not saved · �
 /// Pinned on the icon while drafts wait in memory (`Ctl::sync_waiting`): the drafts folder refused them, so a quit or
 /// relaunch would lose them. The panel's own red line, for text still in its editor, is another (`Op::KeepDraftNowhere`'s).
 pub const DRAFTS_WAITING: &str = "Draft couldn't be saved anywhere · keep Nōtrino open until it's saved";
+
+/// How long the icon's pulse for a plain save lasts.
+pub const PULSE_MS: u64 = 800;
+
+/// The icon's pulse for a plain save (`Notice::Saved`): macOS's `platform::TrayPulse`, else `NoPulse`.
+pub trait Pulse {
+    /// Plays the pulse from its start, cutting short one playing now.
+    fn play(&self);
+    /// Ends a pulse playing now.
+    fn stop(&self);
+}
+
+/// No pulse: off macOS, or without a menu-bar icon.
+pub struct NoPulse;
+
+impl Pulse for NoPulse {
+    fn play(&self) {}
+
+    fn stop(&self) {}
+}
 
 /// Generation counter: the latest toast wins, an older one's clear is a no-op.
 #[derive(Default)]
@@ -55,7 +76,7 @@ fn set_text(tray: &TrayIcon, msg: Option<&str>) {
 }
 
 /// Shows notices on one tray icon, each for its policy time (`Notice::lasts`), over a line that may be pinned there
-/// (`pin`). Main thread only (it uses `slint::Timer`).
+/// (`pin`); a plain save pulses the icon instead (`Pulse`). Main thread only (it uses `slint::Timer`).
 pub struct Toaster {
     inner: Rc<Inner>,
 }
@@ -76,10 +97,12 @@ struct Inner {
     pinned: RefCell<Option<String>>,
     /// What the icon says now; `None` is its own title.
     text: RefCell<Option<String>>,
+    /// Plays for a plain save, in place of its text.
+    pulse: Rc<dyn Pulse>,
 }
 
 impl Toaster {
-    pub fn new(tray: Option<TrayIcon>, hold: Rc<dyn Fn(bool)>) -> Self {
+    pub fn new(tray: Option<TrayIcon>, hold: Rc<dyn Fn(bool)>, pulse: Rc<dyn Pulse>) -> Self {
         let inner = Inner {
             tray,
             hold,
@@ -89,6 +112,7 @@ impl Toaster {
             toast_holds: Cell::new(false),
             pinned: RefCell::new(None),
             text: RefCell::new(None),
+            pulse,
         };
         Toaster { inner: Rc::new(inner) }
     }
@@ -96,8 +120,22 @@ impl Toaster {
     /// Shows `n` until it ends or a later toast replaces it. Anything but a success holds the icon on (a degraded
     /// notice must be seen with the icon switched off), as does any toast that comes while the icon is held; the hold
     /// ends when the latest toast ends, whatever its kind, unless a line is pinned. The pinned line shows again then.
+    ///
+    /// A plain save (`Notice::Saved`) shows no text: it ends the toast showing now, as its time running out would, and
+    /// plays the pulse (again, from its start, if it is playing), leaving a pinned line as it is. It never holds the
+    /// icon on. Any other notice stops the pulse.
     pub fn show(&self, n: &Notice) {
         let inner = &self.inner;
+        if matches!(n, Notice::Saved) {
+            if inner.toast.get() {
+                // The ended toast's timer is a no-op now.
+                let gen = inner.gens.borrow_mut().show();
+                inner.expire(gen);
+            }
+            inner.pulse.play();
+            return;
+        }
+        inner.pulse.stop();
         inner.say(Some(n.text()));
         let gen = inner.gens.borrow_mut().show();
         inner.toast.set(true);
@@ -111,9 +149,12 @@ impl Toaster {
     }
 
     /// Pins `line` on the icon until it is unpinned (`None`): it shows whenever no toast does, and holds a switched-off
-    /// icon on. A toast showing now keeps the icon's text until it ends.
+    /// icon on. A toast showing now keeps the icon's text until it ends. A line pinned stops the pulse.
     pub fn pin(&self, line: Option<&str>) {
         let inner = &self.inner;
+        if line.is_some() {
+            inner.pulse.stop();
+        }
         *inner.pinned.borrow_mut() = line.map(str::to_string);
         if !inner.toast.get() {
             inner.say(line);
@@ -170,5 +211,77 @@ mod tests {
         let b = t.show();
         assert!(t.expired(a));
         assert!(!t.expired(b));
+    }
+
+    /// Records what the toaster asks of the pulse.
+    struct Recording(Rc<RefCell<Vec<&'static str>>>);
+
+    impl Pulse for Recording {
+        fn play(&self) {
+            self.0.borrow_mut().push("play");
+        }
+
+        fn stop(&self) {
+            self.0.borrow_mut().push("stop");
+        }
+    }
+
+    /// A toaster with no icon, and what its hold and its pulse heard.
+    fn toaster() -> (Toaster, Rc<RefCell<Vec<bool>>>, Rc<RefCell<Vec<&'static str>>>) {
+        i_slint_backend_testing::init_no_event_loop();
+        let (holds, pulses) = (Rc::new(RefCell::new(vec![])), Rc::new(RefCell::new(vec![])));
+        let h = holds.clone();
+        let t = Toaster::new(None, Rc::new(move |on| h.borrow_mut().push(on)), Rc::new(Recording(pulses.clone())));
+        (t, holds, pulses)
+    }
+
+    #[test]
+    fn a_save_pulses_instead_of_saying_saved() {
+        let (t, holds, pulses) = toaster();
+        t.show(&Notice::Saved);
+        assert_eq!(t.text(), None);
+        assert_eq!(*pulses.borrow(), ["play"]);
+        assert!(holds.borrow().is_empty(), "a pulse never holds the icon on");
+    }
+
+    #[test]
+    fn a_save_ends_a_text_toast() {
+        let (t, holds, _) = toaster();
+        t.show(&Notice::Degraded("x".into()));
+        assert_eq!((t.text().as_deref(), holds.borrow().clone()), (Some("x"), vec![true]));
+        t.show(&Notice::Saved);
+        assert_eq!((t.text(), holds.borrow().clone()), (None, vec![true, false]), "the toast and its hold end");
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(DEGRADED_MS + 100));
+        assert_eq!((t.text(), holds.borrow().clone()), (None, vec![true, false]), "the ended toast's timer changes nothing");
+    }
+
+    #[test]
+    fn a_save_keeps_a_pinned_line() {
+        let (t, _, pulses) = toaster();
+        t.pin(Some("waiting"));
+        pulses.borrow_mut().clear();
+        t.show(&Notice::Saved);
+        assert_eq!(t.text().as_deref(), Some("waiting"));
+        assert_eq!(*pulses.borrow(), ["play"]);
+    }
+
+    #[test]
+    fn a_text_toast_or_pin_stops_the_pulse() {
+        let (t, _, pulses) = toaster();
+        t.show(&Notice::Saved);
+        t.show(&Notice::Degraded("x".into()));
+        assert_eq!(*pulses.borrow(), ["play", "stop"]);
+        t.show(&Notice::Saved);
+        t.pin(Some("w"));
+        assert!(pulses.borrow().ends_with(&["play", "stop"]), "{:?}", pulses.borrow());
+        assert_eq!(t.text().as_deref(), Some("w"), "a pin during a pulse shows at once");
+    }
+
+    #[test]
+    fn a_second_save_restarts_the_pulse() {
+        let (t, _, pulses) = toaster();
+        t.show(&Notice::Saved);
+        t.show(&Notice::Saved);
+        assert_eq!(*pulses.borrow(), ["play", "play"]);
     }
 }

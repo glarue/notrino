@@ -152,7 +152,7 @@ pub struct Compose {
     /// Auto-screenshot for this show: starts at the `screenshot_default` setting, the ⋯ menu flips it.
     pub auto_shot: bool,
     autosave_due: Option<Instant>,
-    /// A `Success`, `Degraded` or `Ready` notice, until it ends.
+    /// A `Success` (or `Saved`), `Degraded` or `Ready` notice, until it ends.
     timed: Option<(Notice, Instant)>,
     /// A `Blocked` or `DraftBlocked` line: it stays until its own clearing event, across a hide and show too.
     blocked: Option<Notice>,
@@ -1097,7 +1097,7 @@ mod tests {
         let mut c = Compose::default();
         c.on_edit("hello world", Instant::now());
         let r = save_and_hide(&mut c, &st).unwrap();
-        assert_eq!(service::save_toast(&r.result), Notice::Success("Saved".into()));
+        assert_eq!(service::save_toast(&r.result), Notice::Saved);
         assert_eq!(md_count(d.path()), 1);
         assert_eq!(c.text, "");
         // The pending autosave must not resurrect the saved text as a draft.

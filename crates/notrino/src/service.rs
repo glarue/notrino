@@ -676,11 +676,11 @@ pub fn index_saved(st: &AppState, rel: &Path) {
     log::info!("index {}: changed while read {INDEX_SAVED_TRIES} times, left to the watcher", rel.display());
 }
 
-/// The notice a save raises: "Saved" / "Added to 10:15" (the target note's capture-local time) succeed; a save that landed
-/// elsewhere, or without the screenshot asked for, is degraded.
+/// The notice a save raises: "Saved" (`Notice::Saved`) / "Added to 10:15" (the target note's capture-local time)
+/// succeed; a save that landed elsewhere, or without the screenshot asked for, is degraded.
 pub fn save_toast(r: &SaveResultDto) -> Notice {
     let notice = match r.kind {
-        SaveKind::Created => Notice::Success("Saved".into()),
+        SaveKind::Created => Notice::Saved,
         SaveKind::Appended => Notice::Success(match DateTime::parse_from_rfc3339(&r.note.created) {
             Ok(c) => format!("Added to {}", c.format("%H:%M")),
             Err(_) => "Added to note".into(),
@@ -1095,7 +1095,7 @@ pub fn edit_toast(r: &EditResultDto) -> Option<Notice> {
 /// The notice an edit save of `kind` raises (`target_missing`: a fallback's target was gone); none for a conflict.
 fn edit_notice(kind: EditKind, target_missing: bool) -> Option<Notice> {
     Some(match kind {
-        EditKind::Saved => Notice::Success("Saved".into()),
+        EditKind::Saved => Notice::Saved,
         EditKind::KeptBoth => Notice::Success("Saved as a new note".into()),
         EditKind::FallbackCreated if target_missing => Notice::Degraded("Note was deleted · saved as a new note".into()),
         EditKind::FallbackCreated => Notice::Degraded("Couldn't update that note · saved as a new note".into()),
@@ -1987,7 +1987,7 @@ mod tests {
         let hm = DateTime::parse_from_rfc3339(&note.created).unwrap().format("%H:%M").to_string();
         let (ok, meh) = (|t: &str| Notice::Success(t.into()), |t: &str| Notice::Degraded(t.into()));
         let save = |kind, screenshot_dropped| save_toast(&SaveResultDto { kind, note: note.clone(), screenshot_dropped });
-        assert_eq!(save(SaveKind::Created, false), ok("Saved"));
+        assert_eq!(save(SaveKind::Created, false), Notice::Saved);
         assert_eq!(save(SaveKind::Appended, false), ok(&format!("Added to {hm}")));
         assert_eq!(save(SaveKind::FallbackCreated, false), meh("Couldn't append · saved as a new note"));
         assert_eq!(save(SaveKind::Created, true), meh("Saved · no screenshot"));
@@ -1995,7 +1995,7 @@ mod tests {
         let edit = |kind, target_missing, screenshot_dropped| {
             edit_toast(&EditResultDto { kind, note: Some(note.clone()), screenshot_dropped, target_missing })
         };
-        assert_eq!(edit(EditKind::Saved, false, false), Some(ok("Saved")));
+        assert_eq!(edit(EditKind::Saved, false, false), Some(Notice::Saved));
         assert_eq!(edit(EditKind::KeptBoth, false, false), Some(ok("Saved as a new note")));
         assert_eq!(edit(EditKind::FallbackCreated, true, false), Some(meh("Note was deleted · saved as a new note")));
         assert_eq!(edit(EditKind::FallbackCreated, false, false), Some(meh("Couldn't update that note · saved as a new note")));
@@ -2405,7 +2405,7 @@ mod tests {
     fn save_toast_wording() {
         let (_d, st) = state();
         let a = save_logic(&st, "first", None, false, &[], now()).unwrap().result;
-        assert_eq!(save_toast(&a), Notice::Success("Saved".into()));
+        assert_eq!(save_toast(&a), Notice::Saved);
         let t = NoteRefDto { id: a.note.id.clone(), rel_path: a.note.rel_path.clone() };
         let b = save_logic(&st, "more", Some(&t), false, &[], now()).unwrap().result;
         let created = DateTime::parse_from_rfc3339(&a.note.created).unwrap().with_timezone(&Local);

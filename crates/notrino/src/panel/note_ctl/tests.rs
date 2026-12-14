@@ -710,7 +710,7 @@ fn edit_save_writes_and_toasts_saved() {
     assert!(r.notices.borrow().is_empty(), "nothing said until it lands");
     r.land();
     assert!(r.file(0).contains("rewritten body"));
-    assert_eq!(*r.notices.borrow(), [Notice::Success("Saved".into())]);
+    assert_eq!(*r.notices.borrow(), [Notice::Saved]);
     assert!(r.drafts().is_empty(), "the draft kept of its text went as it landed");
 }
 
@@ -769,7 +769,7 @@ fn conflict_overwrite_replaces() {
     r.land();
     let f = std::fs::read_to_string(path).unwrap();
     assert!(f.contains("my text") && !f.contains("external change"), "{f}");
-    assert_eq!(*r.notices.borrow(), [Notice::Success("Saved".into())]);
+    assert_eq!(*r.notices.borrow(), [Notice::Saved]);
 }
 
 #[test]
@@ -1421,7 +1421,7 @@ fn a_save_that_meets_an_outside_append_merges_instead_of_showing_the_bar() {
     let f = std::fs::read_to_string(&path).unwrap();
     assert!(f.contains("note one, mine\nline two\nline three") && f.contains("*+ 2026-11-23 10:42*\ntheirs"), "{f}");
     assert!(!r.ui.get_note_conflict());
-    assert_eq!(*r.notices.borrow(), [Notice::Success("Saved".into())]);
+    assert_eq!(*r.notices.borrow(), [Notice::Saved]);
 }
 
 /// The disk check decides a write from `read_disk` (the merged text it autosaves), so where a moved note lives now is

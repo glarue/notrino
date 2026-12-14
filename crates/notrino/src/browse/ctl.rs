@@ -1340,7 +1340,7 @@ impl BrowseCtl {
     /// The notice `n` on the status line for its time (`Notice::lasts`, then `tick` takes it down): red unless it is a
     /// success. Under a line with a button, its time starts once it shows (`end_button`).
     fn timed_status(&self, n: &Notice) {
-        self.set_status(n.text(), !matches!(n, Notice::Success(_)));
+        self.set_status(n.text(), !matches!(n, Notice::Success(_) | Notice::Saved));
         let lasts = n.lasts().map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let covered = self.button_holds();
         self.status_lasts.set(lasts);

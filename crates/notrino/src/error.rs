@@ -365,6 +365,9 @@ pub const GONE_FROM_RECENTLY_DELETED: &str = "That note is no longer in Recently
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     Success(String),
+    /// A plain save ("Saved"): a success everywhere, except that the menu-bar icon pulses for it instead of saying it
+    /// (`Toaster::show`).
+    Saved,
     Degraded(String),
     /// Clears at the next keystroke or a retry.
     Blocked(String),
@@ -379,12 +382,13 @@ impl Notice {
     pub fn text(&self) -> &str {
         match self {
             Notice::Success(t) | Notice::Degraded(t) | Notice::Blocked(t) | Notice::DraftBlocked(t) | Notice::Ready(t) => t,
+            Notice::Saved => "Saved",
         }
     }
 
     pub fn lasts(&self) -> Option<Duration> {
         match self {
-            Notice::Success(_) => Some(Duration::from_millis(SUCCESS_MS)),
+            Notice::Success(_) | Notice::Saved => Some(Duration::from_millis(SUCCESS_MS)),
             Notice::Degraded(_) => Some(Duration::from_millis(DEGRADED_MS)),
             Notice::Ready(_) => Some(Duration::from_millis(READY_HINT_MS)),
             Notice::Blocked(_) | Notice::DraftBlocked(_) => None,
@@ -756,6 +760,13 @@ mod tests {
         assert_eq!(Notice::Degraded("x".into()).lasts(), Some(Duration::from_millis(4000)));
         assert_eq!(Notice::Blocked("x".into()).lasts(), None);
         assert_eq!(Notice::DraftBlocked("x".into()).lasts(), None);
+    }
+
+    /// A plain save's notice says "Saved" and lasts as a success does (only the menu-bar icon shows it differently).
+    #[test]
+    fn a_plain_save_is_a_success() {
+        assert_eq!(Notice::Saved.text(), "Saved");
+        assert_eq!(Notice::Saved.lasts(), Notice::Success("x".into()).lasts());
     }
 
     #[test]

@@ -1192,7 +1192,7 @@ fn with_app(f: impl FnOnce(&mut App) + Send + 'static) {
 
 /// Every notice but a success is logged (an `AppError` behind it was logged in full where it became the notice).
 fn log_notice(n: &Notice) {
-    if !matches!(n, Notice::Success(_)) {
+    if !matches!(n, Notice::Success(_) | Notice::Saved) {
         log::warn!("notice: {}", n.text());
     }
 }
@@ -2124,7 +2124,7 @@ impl Ctl {
             return;
         }
         log_notice(&n);
-        if !self.visible.get() && matches!(n, Notice::Success(_) | Notice::Degraded(_)) {
+        if !self.visible.get() && matches!(n, Notice::Success(_) | Notice::Saved | Notice::Degraded(_)) {
             return self.to_icon(&n);
         }
         self.compose.borrow_mut().notify(n, Instant::now());
@@ -2441,7 +2441,7 @@ impl Ctl {
         self.forget_link_sources();
         let notices = self.deferred.borrow_mut().take().unwrap_or_default();
         let hides = out == Some(SaveOutcome::Hide);
-        let (on_icon, in_panel): (Vec<_>, Vec<_>) = notices.into_iter().partition(|n| hides && matches!(n, Notice::Success(_) | Notice::Degraded(_)));
+        let (on_icon, in_panel): (Vec<_>, Vec<_>) = notices.into_iter().partition(|n| hides && matches!(n, Notice::Success(_) | Notice::Saved | Notice::Degraded(_)));
         for n in in_panel {
             self.notify(n);
         }
@@ -4000,6 +4000,21 @@ fn tray_icon_image() -> Icon {
     Icon::from_rgba(TRAY_ICON_RGBA.to_vec(), TRAY_ICON_PX, TRAY_ICON_PX).expect("tray icon")
 }
 
+/// The pulse a plain save plays on `icon` (macOS), under the app's Reduce Motion (`HistoryCtl::reduce_motion`, read
+/// at each play); none without an icon, or elsewhere.
+fn save_pulse(icon: Option<&TrayIcon>, ctl: &Ctl) -> Rc<dyn crate::toast::Pulse> {
+    #[cfg(target_os = "macos")]
+    if let Some(icon) = icon {
+        let hist = Rc::downgrade(&ctl.history);
+        if let Some(p) = crate::platform::TrayPulse::new(icon, move || hist.upgrade().is_some_and(|h| h.reduce_motion())) {
+            return Rc::new(p);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (icon, ctl);
+    Rc::new(crate::toast::NoPulse)
+}
+
 /// The menu-bar menu, top to bottom: each item's title and the input it raises.
 fn tray_items() -> [(String, Input); 6] {
     [
@@ -4680,9 +4695,10 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
             });
         }
         ts2.sync_unattached(&settings, st2.forces_icon());
-        // A degraded toast holds a switched-off icon on until it ends.
+        // A degraded toast holds a switched-off icon on until it ends; a plain save pulses the icon.
         let ts = ts2.clone();
-        *toaster.borrow_mut() = Some(crate::toast::Toaster::new(icon, Rc::new(move |on| ts.hold(on))));
+        let pulse = save_pulse(icon.as_ref(), &ctl2);
+        *toaster.borrow_mut() = Some(crate::toast::Toaster::new(icon, Rc::new(move |on| ts.hold(on)), pulse));
         // Drafts waiting in memory pin their warning on the icon, held on, until they are written.
         let pin = toaster.clone();
         ctl2.set_waiting_sink(move |line| {
@@ -4814,7 +4830,7 @@ pub(crate) mod key_tests {
         tray.set_sink(move |on| l.borrow_mut().push(on));
         tray.sync_unattached(&notrino_core::Settings { menu_bar_icon: false, ..Default::default() }, false);
         let t = tray.clone();
-        let toaster = crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)));
+        let toaster = crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), Rc::new(crate::toast::NoPulse));
         toaster.show(&Notice::Degraded("Couldn't append · saved as a new note".into()));
         assert_eq!(*log.borrow(), [false, true], "the icon shows for it");
         mock_elapsed_time(Duration::from_millis(1000));
@@ -7338,7 +7354,7 @@ pub(crate) mod key_tests {
         tray.set_sink(move |on| l.borrow_mut().push(on));
         tray.sync_unattached(&notrino_core::Settings { menu_bar_icon: false, ..Default::default() }, false);
         let t = tray.clone();
-        let toaster = Rc::new(crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on))));
+        let toaster = Rc::new(crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), Rc::new(crate::toast::NoPulse)));
         let pin = toaster.clone();
         ctl.set_waiting_sink(move |line| pin.pin(line));
         (toaster, log)
@@ -7439,7 +7455,7 @@ pub(crate) mod key_tests {
         tray.set_sink(move |on| l.borrow_mut().push(on));
         tray.sync_unattached(&notrino_core::Settings { menu_bar_icon: false, ..Default::default() }, false);
         let t = tray.clone();
-        let toaster = crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)));
+        let toaster = crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), Rc::new(crate::toast::NoPulse));
         toaster.pin(Some("waiting"));
         assert_eq!((log.borrow().clone(), toaster.text().as_deref()), (vec![false, true], Some("waiting")));
         toaster.show(&Notice::Degraded("Screenshot failed · the note saves without it".into()));

@@ -11,7 +11,7 @@ Wording and keys follow the app and the other checklists. Where a key isn't sett
 
 ## Capture
 - [ ] Press the global hotkey (⌘⇧Space unless changed): the panel opens over the app you're in, with the cursor in a blank editor.
-- [ ] Type a line and press ⌘↩: the panel closes, a toast says "Saved", and the note is a new `.md` file in the notes folder. (smoke)
+- [ ] Type a line and press ⌘↩: the panel closes, the menu-bar icon pulses green, and the note is a new `.md` file in the notes folder. (smoke)
 - [ ] Reopen the panel and press ⌥↑, then ⌥↩ on the newest note: the note opens for append, and the Save button reads "Append". Type a line and press ⌘↩: the toast says "Added to <time>", and the note file keeps its text and ends with the new line. (smoke)
 - [ ] In the panel press ⌘⇧S (or the 📷 button): a thumbnail chip with × appears. Save: the note shows the picture, and the new file in the note's `.assets` folder in Finder is named `screen-<n>-<hash6>.png` (for example `screen-1-a1b2c3.png`).
 - [ ] Open a note from Recent, put the cursor on its first line and press 📷: a screenshot line appears under it, and after ⌘↩ its file in `.assets` is `screen-<n>-<hash6>.png`.
@@ -67,7 +67,7 @@ Wording and keys follow the app and the other checklists. Where a key isn't sett
 ## Stay responsive (phase 2)
 - [ ] Type in panel search (⌘F) during a full rescan of an iCloud folder: the letters appear as typed.
 - [ ] Type quickly in a long browse note on a slow folder: no stutter.
-- [ ] Press ⌘↩ in the panel on a slow folder: the panel closes at once, and "Saved" follows.
+- [ ] Press ⌘↩ in the panel on a slow folder: the panel closes at once, and the icon's green pulse follows.
 
 ## Search
 - [ ] In ⌘F, search `#` and a tag you use: each row shows the tag highlighted in its text when the note has it there, and its pill highlighted and first.
@@ -104,3 +104,8 @@ Wording and keys follow the app and the other checklists. Where a key isn't sett
 - [ ] In scrollback (⌥↑), a note with a screenshot shows a camera at the end of its row, a note with an attached picture shows a picture glyph, and a note with both shows the camera then the picture, each 12 px and dim.
 - [ ] Dismiss a draft that has an attached picture and no screenshot: its row shows the picture glyph only.
 - [ ] In Browse with thumbnails off, a note whose pictures are all screenshots shows the camera as its row's mark; one with an attached picture shows the picture glyph.
+- [ ] Save a new note (⌘↩) in a light menu bar, then in a dark one: no text shows beside the icon, and a small green dot fades in and out over the mark's bottom dot, in about a second.
+- [ ] Save twice quickly: the pulse starts over with the second save.
+- [ ] Append to a note, and make a save fail (or lose its screenshot): "Added to …" and the error still show as text beside the icon.
+- [ ] With Reduce Motion on (System Settings ▸ Accessibility ▸ Display), save a note: the green dot shows at once for the same time, then goes, without fading.
+- [ ] With a line pinned on the icon (drafts waiting in memory), save a note: the line stays, and the pulse sits over the mark's dot, not over the text.

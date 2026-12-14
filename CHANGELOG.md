@@ -4,6 +4,7 @@
 
 - Opening a note with a picture grows the panel smoothly, without a jump.
 - Scrollback shows whether a note has a screenshot, an attached picture, or both.
+- Saving a note shows a brief green pulse on the menu-bar icon instead of the word "Saved".
 
 ## 0.1.0 — 2026-12-13
 
