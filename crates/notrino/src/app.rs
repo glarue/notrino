@@ -4001,18 +4001,17 @@ fn tray_icon_image() -> Icon {
 }
 
 /// The pulse a plain save plays on `icon` (macOS), under the app's Reduce Motion (`HistoryCtl::reduce_motion`, read
-/// at each play); none without an icon, or elsewhere.
-fn save_pulse(icon: Option<&TrayIcon>, ctl: &Ctl) -> Rc<dyn crate::toast::Pulse> {
+/// at each play); none without an icon, or elsewhere, where a plain save says "Saved" in the tooltip as before.
+fn save_pulse(icon: Option<&TrayIcon>, ctl: &Ctl) -> Option<Rc<dyn crate::toast::Pulse>> {
     #[cfg(target_os = "macos")]
     if let Some(icon) = icon {
         let hist = Rc::downgrade(&ctl.history);
-        if let Some(p) = crate::platform::TrayPulse::new(icon, move || hist.upgrade().is_some_and(|h| h.reduce_motion())) {
-            return Rc::new(p);
-        }
+        let pulse = crate::platform::TrayPulse::new(icon, move || hist.upgrade().is_some_and(|h| h.reduce_motion()));
+        return pulse.map(|p| Rc::new(p) as Rc<dyn crate::toast::Pulse>);
     }
     #[cfg(not(target_os = "macos"))]
     let _ = (icon, ctl);
-    Rc::new(crate::toast::NoPulse)
+    None
 }
 
 /// The menu-bar menu, top to bottom: each item's title and the input it raises.
@@ -4830,7 +4829,7 @@ pub(crate) mod key_tests {
         tray.set_sink(move |on| l.borrow_mut().push(on));
         tray.sync_unattached(&notrino_core::Settings { menu_bar_icon: false, ..Default::default() }, false);
         let t = tray.clone();
-        let toaster = crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), Rc::new(crate::toast::NoPulse));
+        let toaster = crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), None);
         toaster.show(&Notice::Degraded("Couldn't append · saved as a new note".into()));
         assert_eq!(*log.borrow(), [false, true], "the icon shows for it");
         mock_elapsed_time(Duration::from_millis(1000));
@@ -7354,7 +7353,7 @@ pub(crate) mod key_tests {
         tray.set_sink(move |on| l.borrow_mut().push(on));
         tray.sync_unattached(&notrino_core::Settings { menu_bar_icon: false, ..Default::default() }, false);
         let t = tray.clone();
-        let toaster = Rc::new(crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), Rc::new(crate::toast::NoPulse)));
+        let toaster = Rc::new(crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), None));
         let pin = toaster.clone();
         ctl.set_waiting_sink(move |line| pin.pin(line));
         (toaster, log)
@@ -7455,7 +7454,7 @@ pub(crate) mod key_tests {
         tray.set_sink(move |on| l.borrow_mut().push(on));
         tray.sync_unattached(&notrino_core::Settings { menu_bar_icon: false, ..Default::default() }, false);
         let t = tray.clone();
-        let toaster = crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), Rc::new(crate::toast::NoPulse));
+        let toaster = crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), None);
         toaster.pin(Some("waiting"));
         assert_eq!((log.borrow().clone(), toaster.text().as_deref()), (vec![false, true], Some("waiting")));
         toaster.show(&Notice::Degraded("Screenshot failed · the note saves without it".into()));

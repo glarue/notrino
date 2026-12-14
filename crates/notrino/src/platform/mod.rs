@@ -28,7 +28,8 @@ mod macos_paste;
 pub mod macos_scroll;
 #[cfg(target_os = "macos")]
 mod macos_tray_pulse;
-/// The menu-bar icon's pulse for a plain save (`toast::Pulse`). macOS only: elsewhere the toaster has `toast::NoPulse`.
+/// The menu-bar icon's pulse for a plain save (`toast::Pulse`). macOS only: elsewhere the toaster has none, and a plain
+/// save says "Saved" in the tooltip.
 #[cfg(target_os = "macos")]
 pub use macos_tray_pulse::TrayPulse;
 #[cfg(target_os = "macos")]

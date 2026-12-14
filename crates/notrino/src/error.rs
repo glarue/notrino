@@ -365,8 +365,8 @@ pub const GONE_FROM_RECENTLY_DELETED: &str = "That note is no longer in Recently
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     Success(String),
-    /// A plain save ("Saved"): a success everywhere, except that the menu-bar icon pulses for it instead of saying it
-    /// (`Toaster::show`).
+    /// A plain save ("Saved"): a success everywhere, except that a menu-bar icon that can pulse (macOS) pulses for it
+    /// instead of saying it (`Toaster::show`).
     Saved,
     Degraded(String),
     /// Clears at the next keystroke or a retry.

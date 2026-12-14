@@ -1,6 +1,6 @@
 //! Toasts on the menu-bar icon: pure generation logic plus the platform setter.
-//! As in the Tauri app, a toast is the tray title on macOS (no window) and the tooltip elsewhere. A plain save
-//! (`Notice::Saved`) says nothing there: the icon pulses instead (`Pulse`).
+//! As in the Tauri app, a toast is the tray title on macOS (no window) and the tooltip elsewhere. Where the icon can
+//! pulse (`Pulse`: macOS), a plain save (`Notice::Saved`) says nothing there: the icon pulses instead.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -31,21 +31,12 @@ pub const DRAFTS_WAITING: &str = "Draft couldn't be saved anywhere · keep Nōtr
 /// How long the icon's pulse for a plain save lasts.
 pub const PULSE_MS: u64 = 800;
 
-/// The icon's pulse for a plain save (`Notice::Saved`): macOS's `platform::TrayPulse`, else `NoPulse`.
+/// The icon's pulse for a plain save (`Notice::Saved`): macOS's `platform::TrayPulse`.
 pub trait Pulse {
     /// Plays the pulse from its start, cutting short one playing now.
     fn play(&self);
     /// Ends a pulse playing now.
     fn stop(&self);
-}
-
-/// No pulse: off macOS, or without a menu-bar icon.
-pub struct NoPulse;
-
-impl Pulse for NoPulse {
-    fn play(&self) {}
-
-    fn stop(&self) {}
 }
 
 /// Generation counter: the latest toast wins, an older one's clear is a no-op.
@@ -76,7 +67,7 @@ fn set_text(tray: &TrayIcon, msg: Option<&str>) {
 }
 
 /// Shows notices on one tray icon, each for its policy time (`Notice::lasts`), over a line that may be pinned there
-/// (`pin`); a plain save pulses the icon instead (`Pulse`). Main thread only (it uses `slint::Timer`).
+/// (`pin`); a plain save pulses the icon instead where it can (`Pulse`). Main thread only (it uses `slint::Timer`).
 pub struct Toaster {
     inner: Rc<Inner>,
 }
@@ -97,12 +88,13 @@ struct Inner {
     pinned: RefCell<Option<String>>,
     /// What the icon says now; `None` is its own title.
     text: RefCell<Option<String>>,
-    /// Plays for a plain save, in place of its text.
-    pulse: Rc<dyn Pulse>,
+    /// Plays for a plain save, in place of its text. Without one (off macOS, no icon) a plain save says "Saved", as
+    /// any success does.
+    pulse: Option<Rc<dyn Pulse>>,
 }
 
 impl Toaster {
-    pub fn new(tray: Option<TrayIcon>, hold: Rc<dyn Fn(bool)>, pulse: Rc<dyn Pulse>) -> Self {
+    pub fn new(tray: Option<TrayIcon>, hold: Rc<dyn Fn(bool)>, pulse: Option<Rc<dyn Pulse>>) -> Self {
         let inner = Inner {
             tray,
             hold,
@@ -121,25 +113,25 @@ impl Toaster {
     /// notice must be seen with the icon switched off), as does any toast that comes while the icon is held; the hold
     /// ends when the latest toast ends, whatever its kind, unless a line is pinned. The pinned line shows again then.
     ///
-    /// A plain save (`Notice::Saved`) shows no text: it ends the toast showing now, as its time running out would, and
-    /// plays the pulse (again, from its start, if it is playing), leaving a pinned line as it is. It never holds the
-    /// icon on. Any other notice stops the pulse.
+    /// With a pulse, a plain save (`Notice::Saved`) shows no text: it ends the toast showing now, as its time running
+    /// out would, and plays the pulse (again, from its start, if it is playing), leaving a pinned line as it is. It
+    /// never holds the icon on. Any other notice stops the pulse. Without one, a plain save is a success like any other.
     pub fn show(&self, n: &Notice) {
         let inner = &self.inner;
-        if matches!(n, Notice::Saved) {
+        if let (Notice::Saved, Some(pulse)) = (n, &inner.pulse) {
             if inner.toast.get() {
                 // The ended toast's timer is a no-op now.
                 let gen = inner.gens.borrow_mut().show();
                 inner.expire(gen);
             }
-            inner.pulse.play();
+            pulse.play();
             return;
         }
-        inner.pulse.stop();
+        inner.stop_pulse();
         inner.say(Some(n.text()));
         let gen = inner.gens.borrow_mut().show();
         inner.toast.set(true);
-        if !matches!(n, Notice::Success(_)) || inner.held.get() {
+        if !matches!(n, Notice::Success(_) | Notice::Saved) || inner.held.get() {
             inner.toast_holds.set(true);
         }
         inner.sync_hold();
@@ -153,7 +145,7 @@ impl Toaster {
     pub fn pin(&self, line: Option<&str>) {
         let inner = &self.inner;
         if line.is_some() {
-            inner.pulse.stop();
+            inner.stop_pulse();
         }
         *inner.pinned.borrow_mut() = line.map(str::to_string);
         if !inner.toast.get() {
@@ -181,6 +173,13 @@ impl Inner {
         let pinned = self.pinned.borrow().clone();
         self.say(pinned.as_deref());
         self.sync_hold();
+    }
+
+    /// Ends a pulse playing now, if the icon has one.
+    fn stop_pulse(&self) {
+        if let Some(p) = &self.pulse {
+            p.stop();
+        }
     }
 
     /// Holds the icon on while the toasts or a pinned line need it; `hold` hears only a change.
@@ -226,13 +225,27 @@ mod tests {
         }
     }
 
-    /// A toaster with no icon, and what its hold and its pulse heard.
+    /// A toaster with no icon and a pulse (as on macOS), and what its hold and its pulse heard.
     fn toaster() -> (Toaster, Rc<RefCell<Vec<bool>>>, Rc<RefCell<Vec<&'static str>>>) {
         i_slint_backend_testing::init_no_event_loop();
         let (holds, pulses) = (Rc::new(RefCell::new(vec![])), Rc::new(RefCell::new(vec![])));
         let h = holds.clone();
-        let t = Toaster::new(None, Rc::new(move |on| h.borrow_mut().push(on)), Rc::new(Recording(pulses.clone())));
+        let t = Toaster::new(None, Rc::new(move |on| h.borrow_mut().push(on)), Some(Rc::new(Recording(pulses.clone()))));
         (t, holds, pulses)
+    }
+
+    /// Without a pulse (off macOS), a plain save says "Saved" for a success's time, as before, and doesn't hold the
+    /// icon on.
+    #[test]
+    fn without_a_pulse_a_save_says_saved() {
+        i_slint_backend_testing::init_no_event_loop();
+        let holds = Rc::new(RefCell::new(vec![]));
+        let h = holds.clone();
+        let t = Toaster::new(None, Rc::new(move |on| h.borrow_mut().push(on)), None);
+        t.show(&Notice::Saved);
+        assert_eq!(t.text().as_deref(), Some("Saved"));
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(crate::error::SUCCESS_MS + 100));
+        assert_eq!((t.text(), holds.borrow().clone()), (None, vec![]), "it ends, and never held the icon");
     }
 
     #[test]
