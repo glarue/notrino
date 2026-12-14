@@ -392,7 +392,12 @@ fn a_bulk_change_that_ends_first_still_lands_through_the_hop() {
     let (_d, root, r) = edit_rig(three);
     let rx = hops(&r);
     r.st.copies.ends_first();
-    ran(&r, &rx, Page::Day(nov(17)), "Add tag to all 3…", "zq");
+    on(&r, Page::Day(nov(17)));
+    pick(&r, "Add tag to all 3…");
+    field_reads(&r, "zq");
+    key(&r, &[], K::Return);
+    assert!(r.b.bulk.borrow().is_some(), "it waits for the hop");
+    land(&r, &rx);
     r.release();
     settle(&r);
     assert_eq!(status(&r), ("Added #zq to 3 notes".to_string(), false));

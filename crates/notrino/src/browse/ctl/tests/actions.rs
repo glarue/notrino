@@ -593,6 +593,7 @@ fn a_rename_that_ends_first_still_lands_through_the_hop() {
     typed(&r, "art");
     r.release();
     key(&r, &[], K::Return);
+    assert!(r.b.renaming.borrow().is_some(), "it waits for the hop");
     land(&r, &rx);
     assert_eq!(body(&root, "a.md"), "#art one");
 }
@@ -1236,12 +1237,13 @@ fn pinned(r: &Rig, rel: &str) -> bool {
 /// nothing changed yet. Let go, it lands through the hop: the page loads again with the note pinned.
 #[test]
 fn a_pin_never_waits_and_lands_through_the_hop() {
-    // A pin that waited would wait out the limit: well past the bound below, however busy the machine.
-    let (_d, root, r) = pin_rig_saving(Duration::from_secs(2));
+    // A pin that waited would wait out the limit: twice the bound, however busy the machine.
+    let bound = crate::stall::time_limit(500);
+    let (_d, root, r) = pin_rig_saving(bound * 2);
     let hold = r.st.io.hold();
     let start = Instant::now();
     pin(&r, "b.md");
-    assert!(start.elapsed() < crate::stall::time_limit(500), "waited {} ms", start.elapsed().as_millis());
+    assert!(start.elapsed() < bound, "waited {} ms", start.elapsed().as_millis());
     assert_eq!(r.st.io.queued(), 1, "sent");
     assert_eq!(status(&r), (String::new(), false), "no line");
     assert!(!pinned(&r, "b.md"));
@@ -1303,10 +1305,14 @@ fn a_write_that_lands_tells_the_app_once_and_a_failed_one_never() {
 fn the_stalled_line_shows_after_the_limit_and_clears_when_the_write_lands() {
     let (_d, _root, r) = pin_rig();
     let hold = r.st.io.hold();
+    let (before, limit) = (Instant::now(), r.st.timeouts.save);
     pin(&r, "b.md");
     crate::service::poll_stalled();
-    assert_eq!(status(&r), (String::new(), false), "not past its limit yet");
-    std::thread::sleep(Duration::from_millis(150));
+    // A busy machine can take longer than the limit to get here.
+    if before.elapsed() < limit {
+        assert_eq!(status(&r), (String::new(), false), "not past its limit yet");
+    }
+    std::thread::sleep((limit + Duration::from_millis(50)).saturating_sub(before.elapsed()));
     crate::service::poll_stalled();
     assert_eq!(status(&r), ("Notes folder isn't responding · note not pinned".to_string(), true));
     drop(hold);

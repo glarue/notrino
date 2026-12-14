@@ -340,6 +340,7 @@ pub fn copy_run(st: &AppState, op: Op) -> Result<CopyRun<'_>, AppError> {
 }
 
 /// A write let onto the copy thread (`copy_run`), to send with `run` or `run_then`.
+#[must_use = "nothing runs until it's sent with `run` or `run_then`"]
 pub struct CopyRun<'a> {
     st: &'a AppState,
     op: Op,

@@ -2414,10 +2414,14 @@ fn the_stalled_line_shows_on_a_block_after_the_limit_and_clears() {
     enter(&r, "n.md");
     typed(&r, " mine");
     let hold = r.st.io.hold();
+    let (before, limit) = (Instant::now(), r.st.timeouts.save);
     r.b.edit_tick(1300);
     crate::service::poll_stalled();
-    assert_eq!(status(&r), (String::new(), false), "not past its limit yet");
-    std::thread::sleep(Duration::from_millis(150));
+    // A busy machine can take longer than the limit to get here.
+    if before.elapsed() < limit {
+        assert_eq!(status(&r), (String::new(), false), "not past its limit yet");
+    }
+    std::thread::sleep((limit + Duration::from_millis(50)).saturating_sub(before.elapsed()));
     crate::service::poll_stalled();
     assert_eq!(status(&r), ("Notes folder isn't responding · text kept here".to_string(), true));
     drop(hold);

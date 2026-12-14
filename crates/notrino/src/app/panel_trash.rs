@@ -1561,17 +1561,18 @@ mod tests {
     /// lands, through the panel's hop.
     #[test]
     fn a_delete_commit_never_waits_and_its_stalled_line_follows_the_limit() {
-        // A tick that waited would wait out the limit: well past the bound below, however busy the machine.
+        // A tick that waited would wait out the limit: twice the bound, however busy the machine.
+        let bound = crate::stall::time_limit(500);
         let (_d, ui, ctl, _hooks) = rig_with(|st| {
             st.io = crate::io_worker::IoWorker::new();
-            st.timeouts.save = Duration::from_secs(2);
+            st.timeouts.save = bound * 2;
         });
         let n = trip_open(&ctl);
         trash(&ctl);
         let hold = ctl.st.io.hold();
         let start = Instant::now();
         ctl.trash_tick(past_the_wait());
-        assert!(start.elapsed() < crate::stall::time_limit(500), "waited {} ms", start.elapsed().as_millis());
+        assert!(start.elapsed() < bound, "waited {} ms", start.elapsed().as_millis());
         assert_eq!(ctl.st.io.queued(), 1, "sent");
         let toast = || (ui.get_toast().to_string(), ui.get_toast_error());
         assert_eq!(toast(), (String::new(), false), "no line");
