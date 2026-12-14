@@ -28,8 +28,9 @@
 //! rules (stepped on the frame clock, snapped under Reduce Motion) and goes out as `base-shown`, so it moves with the
 //! list closing under the note or reopening over the list: the two sum to one motion. Growth claims the window first and
 //! glides once it has the room; a shrink glides first, and once it rests the window lets go (`glide_cap` is the safety
-//! net). While it glides every height change retargets it; at rest a change (typing) resizes at once. A drawer covered
-//! while it closes keeps the room it had through such a change, so it never steps down mid-close.
+//! net), the card holding its old grant until that resize lands. While it glides every height change retargets it; at
+//! rest a change (typing) resizes at once. A drawer covered while it closes keeps the room it had through such a
+//! change, so it never steps down mid-close.
 //!
 //! Until `attach`, every method is a no-op and the UI keeps its mode-P defaults. Main thread only.
 use std::cell::{Cell, RefCell};
@@ -169,6 +170,10 @@ struct State {
     /// The drawer was covered (closing under a note) when the rest changed: it keeps the grant and the room it had, as
     /// re-granted around the new rest it could step down mid-close.
     drawer_kept: bool,
+    /// A shrink the glide held is letting the window go: the content keeps its old base (`base-granted`) until the
+    /// resize lands, so the push is still measured from the geometry the card is drawn in (`rest-bottom` and
+    /// `push-room` go out only then). The card already shows its new height (`base-shown`).
+    keep_base: bool,
     /// What the content shows now (never more than the window it is in has room for).
     shown: Content,
     /// The frame last asked of the host (or found there).
@@ -288,6 +293,9 @@ pub struct FrameCtl {
     settle: Cell<SettleRules>,
     /// The safety net on a shrink waiting for the glide to rest (`glide_cap`).
     glide_timer: slint::Timer,
+    /// The glide rested on a shrink and the window is letting go: `base-shown` stays on the new height until the
+    /// resize lands (content and geometry go out together, `publish(true)`); then the card follows its content.
+    glide_landing: Cell<bool>,
     /// The last rendered frame had the frame last asked for (false from a resize until a frame is drawn after it).
     drawn: Cell<bool>,
     /// The hide's `done`, waiting for the collapse to be drawn (or the fallback timer).
@@ -346,6 +354,7 @@ impl FrameCtl {
             drawn_at: Cell::new(None),
             settle: Cell::new(cfg.settle.rules()),
             glide_timer: slint::Timer::default(),
+            glide_landing: Cell::new(false),
             drawn: Cell::new(true),
             collapse: RefCell::new(None),
             collapse_timer: slint::Timer::default(),
@@ -431,6 +440,7 @@ impl FrameCtl {
                 waiting: Vec::new(),
                 base: card.h as f64,
                 drawer_kept: false,
+                keep_base: false,
                 shown: old.as_ref().map_or(Content { gate: 0.0, push_limit: 0.0, base: card.h as f64, popup: false, search_cap: 0.0 }, |o| o.shown),
                 requested,
                 pending,
@@ -486,6 +496,7 @@ impl FrameCtl {
             self.glide.borrow_mut().snap(from);
             self.glide_last.set(None);
         }
+        let landing = self.glide_landing.replace(false); // a change before the shrink landed glides on from here
         self.glide_to.set(want);
         let covered = self.history.is_covered();
         let held = self.s.borrow().as_ref().is_some_and(|st| want < st.base);
@@ -502,6 +513,7 @@ impl FrameCtl {
         }
         self.update(|slot| {
             let Some(st) = slot.as_mut() else { return };
+            st.keep_base &= !landing;
             if want > st.base {
                 self.set_base(st, want, covered);
             }
@@ -525,7 +537,7 @@ impl FrameCtl {
     /// drawer's `[settle]` rules (snapped under Reduce Motion), never past what the window has granted, and goes out as
     /// `base-shown`. Once it rests on `glide_to`, the glide ends (`glide_rested`).
     fn tick_glide(&self, now: Ms) {
-        if !self.gliding.get() {
+        if !self.gliding.get() || self.glide_landing.get() {
             return;
         }
         let Some(granted) = self.s.borrow().as_ref().map(|st| st.shown.base) else { return };
@@ -556,28 +568,37 @@ impl FrameCtl {
         }
     }
 
-    /// The glide is over (at rest on `glide_to`, or past `glide_cap`): the card follows its content again, and a shrink
-    /// that waited for it lets the window go.
+    /// The glide is over (at rest on `glide_to`, or past `glide_cap`): the card follows its content again. A shrink
+    /// that waited for it lets the window go: the card shows its new height already, and holds it in glide mode on the
+    /// old grant until that resize lands (`glide_landing`), as the app draws a frame before a queued resize lands and
+    /// the geometry goes out only with it.
     fn glide_rested(&self) {
-        if !self.gliding.get() {
+        if !self.gliding.get() || self.glide_landing.get() {
             return;
         }
-        self.stop_glide();
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_base_shown(-1.0);
-        }
+        self.glide_timer.stop();
         let (want, covered) = (self.glide_to.get(), self.history.is_covered());
+        if !self.s.borrow().as_ref().is_some_and(|st| want < st.base) {
+            self.stop_glide();
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_base_shown(-1.0);
+            }
+            return;
+        }
+        self.glide.borrow_mut().snap(want);
+        self.glide_last.set(None);
+        self.glide_landing.set(true);
         self.update(|slot| {
             let Some(st) = slot.as_mut() else { return };
-            if want < st.base {
-                self.set_base(st, want, covered);
-            }
+            st.keep_base = true;
+            self.set_base(st, want, covered);
         });
     }
 
     /// No glide any more (the next `publish` sends `base-shown` back to following).
     fn stop_glide(&self) {
         self.gliding.set(false);
+        self.glide_landing.set(false);
         self.glide_last.set(None);
         self.glide_timer.stop();
     }
@@ -640,6 +661,7 @@ impl FrameCtl {
         let mut stale = Vec::new();
         self.update(|slot| {
             let Some(st) = slot.as_mut() else { return };
+            st.keep_base = false;
             if let Some(want) = glided.filter(|&w| w < st.base) {
                 self.set_base(st, want, false); // a shrink the glide held goes with the rest
             }
@@ -1141,7 +1163,11 @@ impl FrameCtl {
             change(&mut slot);
             let Some(st) = slot.as_mut() else { return };
             let target = st.target();
+            let base = st.shown.base;
             st.shown = st.shown.min(target);
+            if st.keep_base {
+                st.shown.base = base; // until the shrink lands (`glide_rested`)
+            }
             let frame = st.frame_rect();
             let mut ready = Vec::new();
             let then = if frame != st.requested {
@@ -1152,6 +1178,7 @@ impl FrameCtl {
                 Then::Resize(frame, gen)
             } else if st.pending.is_none() {
                 st.shown = target;
+                st.keep_base = false;
                 ready = std::mem::take(&mut st.waiting);
                 Then::Show
             } else {
@@ -1230,6 +1257,7 @@ impl FrameCtl {
             }
             st.pending = None;
             st.shown = st.target();
+            st.keep_base = false;
             std::mem::take(&mut st.waiting)
         };
         self.publish(true);
@@ -1255,6 +1283,9 @@ impl FrameCtl {
             (st.shown, geometry.then_some(geo))
         };
         ui.set_base_granted(shown.base as f32);
+        if geometry && self.glide_landing.get() {
+            self.stop_glide(); // the shrink landed: content and geometry go out together
+        }
         if self.gliding.get() {
             // A lowered grant applies to the glide at once; a raised one lets it go on.
             let h = {

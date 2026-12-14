@@ -2194,7 +2194,27 @@ fn closing_the_note_glides_down_then_lets_the_window_go() {
     assert!(gliding.is_some(), "the note's height glided down");
     let bases = r.ops.bases.borrow();
     assert!(bases.len() > n, "the window changed");
-    assert_eq!(*bases.last().unwrap(), -1.0, "the last resize came once the glide had ended: {bases:?}");
+    assert_eq!(*bases.last().unwrap(), r.ui.get_base_want(), "the last resize came once the glide had rested on the new height: {bases:?}");
+    assert_eq!(r.ui.get_base_shown(), -1.0, "and once it landed, the card follows its content");
+}
+
+/// Near the menu bar the closing note's rest moves (`rest_in_work` shifted it down): the window lets go with a resize
+/// that lands a frame later (the app queues it), and no frame in between shows the card off its place.
+#[test]
+fn closing_the_note_near_the_menu_bar_glides_both_edges_one_way() {
+    let r = rig(Mode::Deferred, natural(125));
+    r.open_drawer();
+    let open = card_edges(&r);
+    r.open_column_note();
+    r.edges_over(1500.0);
+    let mut edges = vec![card_edges(&r)];
+    r.close_note();
+    edges.extend(r.edges_over(1500.0));
+    let (top, bottom) = (tops(&edges), bottoms(&edges));
+    let step = one_way(&top, "the top").max(one_way(&bottom, "the bottom"));
+    assert!(step <= 40.0, "no jump: a step of {step} px: {edges:?}");
+    assert_eq!(card_edges(&r), open, "note closed, list open: the card as it was");
+    assert_eq!(r.ui.get_base_shown(), -1.0, "the card follows its content again");
 }
 
 /// Esc on a note opened over Compose (no list): the card glides down to the compose card, then the window lets go.
@@ -2213,7 +2233,8 @@ fn closing_a_note_back_to_compose_glides_down_then_lets_the_window_go() {
     let gliding = gliding.expect("the note's height glided down");
     assert!(gliding > 5, "over frames: rested at frame {gliding}");
     assert_eq!(r.grown(), n + 1, "one resize, the shrink");
-    assert_eq!(*r.ops.bases.borrow().last().unwrap(), -1.0, "it came once the glide had ended");
+    assert_eq!(*r.ops.bases.borrow().last().unwrap(), r.ui.get_base_want(), "it came once the glide had rested on the new height");
+    assert_eq!(r.ui.get_base_shown(), -1.0, "and once it landed, the card follows its content");
     assert_eq!(r.last_resize(), rest);
 }
 
