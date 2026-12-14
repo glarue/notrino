@@ -95,3 +95,9 @@ Wording and keys follow the app and the other checklists. Where a key isn't sett
 - [ ] Edit different lines of the same note on both computers (one offline), then reconnect: both changes end up in the note, once each, with no question (if it asks instead, note it as a failure).
 - [ ] Change the same line differently on both: the menu-bar icon says "A note needs your choice", and the sidebar shows `Conflicts` with a count.
 - [ ] Open Conflicts, pick the note, and choose Keep this, Keep other or Keep both: the row goes, the note holds your choice, and the sidebar's `Conflicts` row is gone.
+
+## 0.1.1 — unreleased
+- [ ] With the panel low on the screen, press ⌥↑ and click a note with a photo: the card glides one way to the note's height as the list closes, with no pop or spring-back. Press Esc: it glides back as the list reopens.
+- [ ] Drag the panel up against the menu bar and do the same: both edges glide, each one way, with no pop or spring-back, and Esc glides it back.
+- [ ] In the panel, type lines until the editor needs more room: the card grows at once with each line, no glide.
+- [ ] Turn on Reduce Motion (System Settings ▸ Accessibility ▸ Display) and open the photo note from the list again: the card takes the note's height at once.

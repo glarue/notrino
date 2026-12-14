@@ -607,6 +607,12 @@ impl HistoryCtl {
         self.s.try_borrow().map_or_else(|_| self.reduce_override.get().unwrap_or(false), |s| s.reduce)
     }
 
+    /// The drawer's own settle (`[settle]`), live through tune reloads: the rest card glides on it when a note opens or
+    /// closes, so it moves with the list. `None` while the drawer is busy.
+    pub fn settle_rules(&self) -> Option<crate::motion::drawer::SettleRules> {
+        self.s.try_borrow().ok().map(|s| s.cfg.settle.rules())
+    }
+
     /// The results region's settle (`[views] results_*`), live through tune reloads. `None` while the drawer is busy.
     pub fn results_rules(&self) -> Option<crate::motion::drawer::SettleRules> {
         self.s.try_borrow().ok().map(|s| s.cfg.views.results_rules())

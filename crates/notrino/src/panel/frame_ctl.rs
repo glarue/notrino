@@ -24,6 +24,13 @@
 //! `[views] flip_speed` times faster; the normal rules return once the new side first rests. A drag that re-grants the
 //! claims shortens, never flips.
 //!
+//! When a note opens or closes (`glide_next_base`), the rest card's height glides on the drawer's own `[settle]`
+//! rules (stepped on the frame clock, snapped under Reduce Motion) and goes out as `base-shown`, so it moves with the
+//! list closing under the note or reopening over the list: the two sum to one motion. Growth claims the window first and
+//! glides once it has the room; a shrink glides first, and once it rests the window lets go (`glide_cap` is the safety
+//! net). While it glides every height change retargets it; at rest a change (typing) resizes at once. A drawer covered
+//! while it closes keeps the room it had through such a change, so it never steps down mid-close.
+//!
 //! Until `attach`, every method is a no-op and the UI keeps its mode-P defaults. Main thread only.
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak as RcWeak};
@@ -156,8 +163,12 @@ struct State {
     menu: Option<(i32, i32)>,
     /// Runs once the window has the room (at once when it already has).
     waiting: Waiting,
-    /// The rest card's wanted height.
+    /// The rest card's height (what the window holds for it): the wanted height, or while a glide shrinks the card the
+    /// height it had, until the glide rests.
     base: f64,
+    /// The drawer was covered (closing under a note) when the rest changed: it keeps the grant and the room it had, as
+    /// re-granted around the new rest it could step down mid-close.
+    drawer_kept: bool,
     /// What the content shows now (never more than the window it is in has room for).
     shown: Content,
     /// The frame last asked of the host (or found there).
@@ -260,6 +271,23 @@ pub struct FrameCtl {
     last_card: Cell<Option<(f32, f32)>>,
     /// `HideOnClickAway`: a headroom click hides.
     click_away: Cell<bool>,
+    /// The next rest change glides (`glide_next_base`); dropped by the next `before_render`.
+    glide_armed: Cell<bool>,
+    /// The rest card glides: `base-shown` is `glide`'s height, not the content's.
+    gliding: Cell<bool>,
+    /// The rest card's height while it glides, settling toward `glide_to` (never past what the window has granted).
+    glide: RefCell<Region>,
+    /// The rest card's wanted height while it glides (the last `on_base_want`).
+    glide_to: Cell<f64>,
+    /// The frame clock at the glide's last step while it moves.
+    glide_last: Cell<Option<Ms>>,
+    /// The frame clock at the last `before_render`: a glide's first step is the time since, a frame at most (the
+    /// drawer's own first step after an idle frame), so it moves with a drawer that starts in the same turn.
+    drawn_at: Cell<Option<Ms>>,
+    /// The drawer's live `[settle]` rules, last read from the history.
+    settle: Cell<SettleRules>,
+    /// The safety net on a shrink waiting for the glide to rest (`glide_cap`).
+    glide_timer: slint::Timer,
     /// The last rendered frame had the frame last asked for (false from a resize until a frame is drawn after it).
     drawn: Cell<bool>,
     /// The hide's `done`, waiting for the collapse to be drawn (or the fallback timer).
@@ -310,6 +338,14 @@ impl FrameCtl {
             gen: Cell::new(0),
             last_card: Cell::new(None),
             click_away: Cell::new(false),
+            glide_armed: Cell::new(false),
+            gliding: Cell::new(false),
+            glide: RefCell::new(Region::new(cfg.settle.rules())),
+            glide_to: Cell::new(0.0),
+            glide_last: Cell::new(None),
+            drawn_at: Cell::new(None),
+            settle: Cell::new(cfg.settle.rules()),
+            glide_timer: slint::Timer::default(),
             drawn: Cell::new(true),
             collapse: RefCell::new(None),
             collapse_timer: slint::Timer::default(),
@@ -374,6 +410,7 @@ impl FrameCtl {
     pub fn placed(&self, card: Rect, work: Rect) {
         let Some(ops) = self.ops() else { return };
         let host = ops.frame();
+        self.stop_glide(); // the rest is `card` now
         self.update(|slot| {
             let old = slot.take();
             let (requested, pending) = match &old {
@@ -393,6 +430,7 @@ impl FrameCtl {
                 menu: None,
                 waiting: Vec::new(),
                 base: card.h as f64,
+                drawer_kept: false,
                 shown: old.as_ref().map_or(Content { gate: 0.0, push_limit: 0.0, base: card.h as f64, popup: false, search_cap: 0.0 }, |o| o.shown),
                 requested,
                 pending,
@@ -411,15 +449,137 @@ impl FrameCtl {
     }
 
     /// The rest card wants `want` px (the editor grew, a note bar came): R9 keeps the bottom anchor, then the window
-    /// follows.
+    /// follows. Armed (`glide_next_base`) or while gliding, the card glides to it instead (`glide_base`).
     pub fn on_base_want(&self, want: f64) {
         crate::dlog!("base want {want}");
+        if (self.glide_armed.take() || self.gliding.get()) && self.sizing() {
+            self.glide_base(want);
+            return;
+        }
+        let covered = self.history.is_covered();
         self.update(|slot| {
             let Some(st) = slot.as_mut() else { return };
-            st.base = want;
-            st.sizer.set_rest(rest_in_work(st.anchor, want.ceil() as i32, st.work));
-            self.reclaim(st);
+            self.set_base(st, want, covered);
         });
+    }
+
+    /// The next rest change glides: a note opens or closes (its content swaps in one step) and the list moves with it.
+    /// Unused, it is dropped by the next `before_render`.
+    pub fn glide_next_base(&self) {
+        self.glide_armed.set(true);
+    }
+
+    /// The rest card is `want` px: R9 keeps the bottom anchor, and every claim is taken again around it, but a drawer
+    /// `covered` (closing under a note) keeps the room it has.
+    fn set_base(&self, st: &mut State, want: f64, covered: bool) {
+        st.base = want;
+        st.sizer.set_rest(rest_in_work(st.anchor, want.ceil() as i32, st.work));
+        st.drawer_kept = covered && st.drawer.is_some();
+        self.reclaim(st);
+    }
+
+    /// The card glides to `want` from what it shows now: growth claims the window now (the glide follows what it has
+    /// granted); a shrink keeps the window's room until the glide rests on it (`glide_rested`), or `glide_cap` passes.
+    fn glide_base(&self, want: f64) {
+        if !self.gliding.replace(true) {
+            let from = self.s.borrow().as_ref().map_or(want, |st| st.base.min(st.shown.base));
+            self.glide.borrow_mut().snap(from);
+            self.glide_last.set(None);
+        }
+        self.glide_to.set(want);
+        let covered = self.history.is_covered();
+        let held = self.s.borrow().as_ref().is_some_and(|st| want < st.base);
+        if held {
+            let me = self.me.clone();
+            self.glide_timer.start(slint::TimerMode::SingleShot, self.glide_cap(), move || {
+                if let Some(me) = me.upgrade() {
+                    crate::dlog!("the card's glide never came to rest: the window lets go anyway");
+                    me.glide_rested();
+                }
+            });
+        } else {
+            self.glide_timer.stop();
+        }
+        self.update(|slot| {
+            let Some(st) = slot.as_mut() else { return };
+            if want > st.base {
+                self.set_base(st, want, covered);
+            }
+        });
+    }
+
+    /// How long a shrink waits for the glide at most: its settle's cap (from the live rules), plus slack.
+    fn glide_cap(&self) -> Duration {
+        Duration::from_millis(region::rest_cap_ms(&self.live_settle()).ceil() as u64) + REST_CAP_SLACK
+    }
+
+    /// The drawer's live `[settle]` rules; the last ones read while the history is busy.
+    fn live_settle(&self) -> SettleRules {
+        if let Some(r) = self.history.settle_rules() {
+            self.settle.set(r);
+        }
+        self.settle.get()
+    }
+
+    /// One frame of the rest card's glide (from the frame clock, before each render): it settles toward `glide_to` on the
+    /// drawer's `[settle]` rules (snapped under Reduce Motion), never past what the window has granted, and goes out as
+    /// `base-shown`. Once it rests on `glide_to`, the glide ends (`glide_rested`).
+    fn tick_glide(&self, now: Ms) {
+        if !self.gliding.get() {
+            return;
+        }
+        let Some(granted) = self.s.borrow().as_ref().map(|st| st.shown.base) else { return };
+        let to = self.glide_to.get();
+        // No borrow of ours is held while the history is asked.
+        let (rules, reduce) = (self.live_settle(), self.history.reduce_motion());
+        let dt = self.glide_last.get().map_or_else(|| self.drawn_at.get().map_or(region::FRAME_MS, |t| (now - t).clamp(0.0, region::FRAME_MS)), |t| now - t);
+        let (h, busy) = {
+            let mut g = self.glide.borrow_mut();
+            let target = to.min(granted);
+            g.set_rules(rules);
+            g.set_target(target);
+            if reduce {
+                g.snap(target);
+            }
+            let busy = g.tick(dt, granted);
+            (g.h, busy)
+        };
+        self.glide_last.set(busy.then_some(now));
+        if !busy && h == to {
+            self.glide_rested();
+            return;
+        }
+        let Some(ui) = self.ui.upgrade() else { return };
+        ui.set_base_shown(h as f32);
+        if busy {
+            ui.window().request_redraw();
+        }
+    }
+
+    /// The glide is over (at rest on `glide_to`, or past `glide_cap`): the card follows its content again, and a shrink
+    /// that waited for it lets the window go.
+    fn glide_rested(&self) {
+        if !self.gliding.get() {
+            return;
+        }
+        self.stop_glide();
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_base_shown(-1.0);
+        }
+        let (want, covered) = (self.glide_to.get(), self.history.is_covered());
+        self.update(|slot| {
+            let Some(st) = slot.as_mut() else { return };
+            if want < st.base {
+                self.set_base(st, want, covered);
+            }
+        });
+    }
+
+    /// No glide any more (the next `publish` sends `base-shown` back to following).
+    fn stop_glide(&self) {
+        self.gliding.set(false);
+        self.glide_last.set(None);
+        self.glide_timer.stop();
     }
 
     /// A press on a grab surface: the host drags the window (false if it could not start one).
@@ -475,9 +635,14 @@ impl FrameCtl {
         self.popup_timer.stop();
         self.search_timer.stop();
         self.cancel_await();
+        let glided = self.gliding.get().then(|| self.glide_to.get());
+        self.stop_glide();
         let mut stale = Vec::new();
         self.update(|slot| {
             let Some(st) = slot.as_mut() else { return };
+            if let Some(want) = glided.filter(|&w| w < st.base) {
+                self.set_base(st, want, false); // a shrink the glide held goes with the rest
+            }
             stale = std::mem::take(&mut st.waiting);
             (st.drawer, st.search, st.popup, st.menu) = (None, None, None, None);
             st.sizer.release_all();
@@ -514,9 +679,10 @@ impl FrameCtl {
         }
     }
 
-    /// The rest moved or changed height: every held claim is taken again around it (search keeps its side).
+    /// The rest moved or changed height: every held claim is taken again around it (search keeps its side; a covered
+    /// drawer kept its room, `set_base`).
     fn reclaim(&self, st: &mut State) {
-        if st.drawer.is_some() {
+        if st.drawer.is_some() && !st.drawer_kept {
             self.claim_drawer(st);
         }
         if let Some(c) = st.search {
@@ -553,6 +719,7 @@ impl FrameCtl {
     fn claim_drawer(&self, st: &mut State) {
         let g = self.drawer_grant(st);
         st.drawer = Some(g);
+        st.drawer_kept = false;
         st.sizer.claim(Claim::Drawer, claim_span(st.sizer.rest(), g));
     }
 
@@ -990,7 +1157,9 @@ impl FrameCtl {
             } else {
                 Then::Wait // the pending resize raises the content when it lands
             };
-            (then, self.drawer_grant(st).cap as f64, ready)
+            // A kept drawer keeps its view too: a smaller one would step its height down mid-close.
+            let cap = st.drawer.filter(|_| st.drawer_kept).unwrap_or_else(|| self.drawer_grant(st)).cap;
+            (then, cap as f64, ready)
         };
         self.history.set_view_cap(cap);
         match then {
@@ -1033,13 +1202,18 @@ impl FrameCtl {
     }
 
     /// From the frame clock, before each render: runs a pending `after` whose size has landed (the fallback when Slint
-    /// learned the size after the host's block), then steps the results region.
+    /// learned the size after the host's block), then steps the results region and the rest card's glide. A glide
+    /// armed but not used by now is dropped.
     pub fn before_render(&self) {
+        self.glide_armed.set(false);
         let issued = self.s.borrow().as_ref().is_some_and(|st| matches!(st.pending, Some((_, true))));
         if issued {
             self.land();
         }
         self.tick_results();
+        let now = self.history.now();
+        self.tick_glide(now);
+        self.drawn_at.set(Some(now));
     }
 
     /// The window has the requested size: raise the content and re-anchor the geometry.
@@ -1081,6 +1255,18 @@ impl FrameCtl {
             (st.shown, geometry.then_some(geo))
         };
         ui.set_base_granted(shown.base as f32);
+        if self.gliding.get() {
+            // A lowered grant applies to the glide at once; a raised one lets it go on.
+            let h = {
+                let mut g = self.glide.borrow_mut();
+                g.cap(shown.base);
+                g.h
+            };
+            ui.set_base_shown(h as f32);
+            ui.window().request_redraw();
+        } else {
+            ui.set_base_shown(-1.0);
+        }
         ui.set_push_limit(shown.push_limit as f32);
         ui.set_popup_granted(shown.popup);
         ui.set_search_room(shown.search_cap as f32);

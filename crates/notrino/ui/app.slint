@@ -116,15 +116,23 @@ export component PanelWindow inherits Window {
     // difference while a growth waits for the window (`FrameCtl` raises `base-granted` once the window is big enough).
     out property <length> base-want: compose.want-h + root.mode-bar-h + root.conflict-bar-h;
     in property <length> base-granted: 100000px;
-    out property <length> base-h: min(root.base-want, root.base-granted);
+    // The rest card's height while it glides (a note opened or closed: `FrameCtl` steps it on the frame clock), never
+    // past `base-granted`. Below 0 the card follows its content. While it glides, compose fills it: a card taller than
+    // its new content shows empty editor space, the footer at the bottom.
+    in property <length> base-shown: -1px;
+    out property <length> base-h: root.base-shown < 0px ? min(root.base-want, root.base-granted) : min(root.base-granted, root.base-shown);
     // The card's top in the window: the rest card stays on the rest, pushed down by what overflows the room above;
     // what sits above it (the drawer, the results unless they are below) grows upward.
     out property <length> card-top: root.rest-bottom + root.push - (root.card-h - root.below-h);
-    // The ceiling handoff. The Rust twin is `sizer::push_knee`; keep the two identical.
-    property <length> over: root.card-h - root.below-h - root.base-h - root.push-room;
+    // The ceiling handoff. The Rust twin is `sizer::push_knee`; keep the two identical. `push-room` is the room above
+    // the rest, so what overflows it is measured from the rest's height: while the card glides that is `base-granted`
+    // (the rest the window holds), not the shorter card it shows.
+    property <length> over: root.card-h - root.below-h - (root.base-shown < 0px ? root.base-h : root.base-granted) - root.push-room;
     property <length> over-shut: root.over - root.drawer-h;
     property <length> over-open: root.over-shut + root.list-view-h;
-    property <length> knee: root.push-knee > 0px && root.over-shut < 0px && root.over-open > 0px
+    // While the card glides the push is the hard clamp (the twin with `knee` 0): the knee rounds the drawer's own
+    // crossing of the ceiling, and against the glide it would rock the edge held at the menu bar.
+    property <length> knee: root.base-shown < 0px && root.push-knee > 0px && root.over-shut < 0px && root.over-open > 0px
         ? min(root.push-knee, -2 * root.over-shut, 2 * root.over-open, 2 * root.push-limit) : 0px;
     property <length> push: root.knee <= 0px || root.over >= root.knee / 2 ? clamp(root.over, 0px, root.push-limit)
         : root.over <= -root.knee / 2 ? 0px
@@ -704,6 +712,7 @@ export component PanelWindow inherits Window {
             y: root.compose-y;
             width: parent.width;
             max-h: root.base-h - root.mode-bar-h - root.conflict-bar-h;
+            fill: root.base-shown >= 0px;
             background: transparent;
             border-radius: 0px;
             view: root.view;

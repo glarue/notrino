@@ -36,6 +36,8 @@ struct FakeOps {
     at_resize: RefCell<Vec<(f32, f32)>>,
     /// The search region's (animated) height at the moment of each `resize`.
     regions: RefCell<Vec<f32>>,
+    /// `base-shown` at the moment of each `resize` (below 0: the card follows its content, no glide).
+    bases: RefCell<Vec<f32>>,
     queue: RefCell<Queued>,
     shadows: Cell<usize>,
     outs: Cell<usize>,
@@ -76,6 +78,7 @@ impl WindowOps for FakeOps {
         self.resizes.borrow_mut().push(frame);
         self.at_resize.borrow_mut().push((ui.get_drawer_h(), ui.get_base_granted()));
         self.regions.borrow_mut().push(ui.get_search_region_h());
+        self.bases.borrow_mut().push(ui.get_base_shown());
         match self.mode.get() {
             Mode::Immediate => self.report(frame, after, false),
             Mode::Deferred | Mode::Stale => self.queue.borrow_mut().push_back((frame, after)),
@@ -154,6 +157,7 @@ fn rig_with(mode: Mode, rest: impl FnOnce(&PanelWindow) -> Rect, cfg: Option<Mot
         resizes: RefCell::default(),
         at_resize: RefCell::default(),
         regions: RefCell::default(),
+        bases: RefCell::default(),
         queue: RefCell::default(),
         shadows: Cell::new(0),
         outs: Cell::new(0),
@@ -571,11 +575,25 @@ fn grow_resizes_before_any_content_flip() {
     assert!(fits(&r));
     r.ops.flush();
     assert_eq!(r.log(), ["resize", "size_reported", "after"]);
-    assert_eq!(r.ui.get_base_h(), r.ui.get_base_want());
+    assert_eq!(r.ui.get_base_h(), base, "a note's height glides in, from where the card was");
     assert!(fits(&r));
+    // Once the window has it, the card glides up to the note's height, never past what fits.
+    let mut last = base;
+    for _ in 0..200 {
+        r.frame();
+        let h = r.ui.get_base_h();
+        assert!(h >= last, "one way: {last} -> {h}");
+        assert!(fits(&r));
+        last = h;
+        if r.ui.get_base_shown() < 0.0 {
+            break;
+        }
+    }
+    assert!(last > base, "it moved");
+    assert_eq!(r.ui.get_base_h(), r.ui.get_base_want());
     r.ops.log.borrow_mut().clear();
 
-    // Typing until a line no longer fits the editor's minimum.
+    // Typing until a line no longer fits the editor's minimum: at once, no glide.
     let shown = r.ui.get_base_h();
     for _ in 0..20 {
         typed(r.ui.window(), "line\n");
@@ -2062,4 +2080,204 @@ fn a_tall_column_shifts_the_card_down_and_still_reaches_the_limit() {
     let rest = r.frame.rest();
     assert!(rest.y >= WORK.y && rest.y + rest.h <= WORK.y + WORK.h, "the card stays in the work area: {rest:?}");
     assert_eq!(rest.h, r.ui.get_base_want().ceil() as i32, "the rest card is the whole view: nothing capped it");
+}
+
+// ---- a note's open and close glide ----
+
+impl Rig {
+    /// Esc on the note on top: back to the level it opened over (Compose, or the list, which comes back open).
+    fn close_note(&self) {
+        assert_eq!(self.ui.get_view(), 3, "a note on top");
+        self.esc();
+        assert_ne!(self.ui.get_view(), 3, "the note closed");
+    }
+
+    /// `ms` of frames as the app draws them, the host landing any resize first; the card's screen edges after each.
+    fn edges_over(&self, ms: f64) -> Vec<(f32, f32)> {
+        let end = self.t.get() + ms;
+        let mut seen = vec![];
+        while self.t.get() < end {
+            self.ops.flush();
+            self.frame();
+            seen.push(card_edges(self));
+        }
+        seen
+    }
+}
+
+/// Every step of `xs` goes the way of its net change (0.5 px of slack); the largest step.
+fn one_way(xs: &[f32], what: &str) -> f32 {
+    let net = xs.last().unwrap() - xs[0];
+    let mut largest = 0.0f32;
+    for (i, w) in xs.windows(2).enumerate() {
+        let d = w[1] - w[0];
+        let back = if net.abs() < 0.5 { d.abs() } else { -d * net.signum() };
+        assert!(back <= 0.5, "{what} steps back at frame {i}: {} -> {} (net {net}): {xs:?}", w[0], w[1]);
+        largest = largest.max(d.abs());
+    }
+    largest
+}
+
+fn tops(edges: &[(f32, f32)]) -> Vec<f32> {
+    edges.iter().map(|e| e.0).collect()
+}
+
+fn bottoms(edges: &[(f32, f32)]) -> Vec<f32> {
+    edges.iter().map(|e| e.1).collect()
+}
+
+/// The pop: the note's height used to land in one frame, then the closing list took its own height back over 340 ms.
+#[test]
+fn a_note_opened_from_the_open_list_glides_one_way() {
+    let r = rig(Mode::Deferred, natural(500));
+    r.open_drawer();
+    let mut edges = vec![card_edges(&r)];
+    r.open_column_note();
+    edges.extend(r.edges_over(1500.0));
+    let top = tops(&edges);
+    let step = one_way(&top, "the top");
+    assert!(step <= 40.0, "no pop: a step of {step} px: {top:?}");
+    assert!(top.last().unwrap() > &top[0], "the card ends shorter than note and list: {top:?}");
+    assert_eq!(r.ui.get_base_h(), r.ui.get_base_want());
+}
+
+/// Near the menu bar the note's growth pushes the card down while the list closes: both edges glide.
+#[test]
+fn near_the_menu_bar_both_edges_glide() {
+    let r = rig(Mode::Deferred, natural(125));
+    r.open_drawer();
+    let mut edges = vec![card_edges(&r)];
+    r.open_column_note();
+    edges.extend(r.edges_over(1500.0));
+    let (top, bottom) = (tops(&edges), bottoms(&edges));
+    let step = one_way(&top, "the top").max(one_way(&bottom, "the bottom"));
+    assert!(step <= 40.0, "no pop: a step of {step} px: {edges:?}");
+    assert_eq!(r.ui.get_base_h(), r.ui.get_base_want());
+}
+
+/// After `close_note`: `ms` of frames, checking the window holds the card on each. The tops seen (from before the
+/// close), and the last frame on which the card still glided (`base-shown` 0 or more).
+fn close_and_watch(r: &Rig, ms: f64) -> (Vec<f32>, Option<usize>) {
+    let mut top = vec![card_edges(r).0];
+    let mut gliding = None;
+    r.close_note();
+    let end = r.t.get() + ms;
+    let mut i = 0;
+    while r.t.get() < end {
+        r.ops.flush();
+        r.frame();
+        i += 1;
+        assert!(r.ops.frame().h as f32 >= r.ui.get_card_h() - 0.01, "frame {i}: the window holds the card: {} < {}", r.ops.frame().h, r.ui.get_card_h());
+        if r.ui.get_base_shown() >= 0.0 {
+            gliding = Some(i);
+        }
+        top.push(card_edges(r).0);
+    }
+    (top, gliding)
+}
+
+/// Esc on a note opened from the list: the note's height glides down while the list reopens over it, one way, and the
+/// window lets the note's room go only once the glide has come to rest.
+#[test]
+fn closing_the_note_glides_down_then_lets_the_window_go() {
+    let r = rig(Mode::Deferred, natural(500));
+    r.open_drawer();
+    let open = card_edges(&r);
+    r.open_column_note();
+    r.edges_over(1500.0);
+    let n = r.grown();
+    let (top, gliding) = close_and_watch(&r, 1500.0);
+    assert_eq!(r.ui.get_view(), 1, "back on the list");
+    let step = one_way(&top, "the top");
+    assert!(step <= 40.0, "no jump: a step of {step} px: {top:?}");
+    assert_eq!(card_edges(&r), open, "note closed, list open: the card as it was");
+    assert!(gliding.is_some(), "the note's height glided down");
+    let bases = r.ops.bases.borrow();
+    assert!(bases.len() > n, "the window changed");
+    assert_eq!(*bases.last().unwrap(), -1.0, "the last resize came once the glide had ended: {bases:?}");
+}
+
+/// Esc on a note opened over Compose (no list): the card glides down to the compose card, then the window lets go.
+#[test]
+fn closing_a_note_back_to_compose_glides_down_then_lets_the_window_go() {
+    let r = rig(Mode::Deferred, natural(500));
+    let rest = r.frame.rest();
+    r.open_column_note();
+    r.edges_over(1500.0);
+    let n = r.grown();
+    let (top, gliding) = close_and_watch(&r, 1500.0);
+    assert_eq!(r.ui.get_view(), 0, "back on Compose");
+    let step = one_way(&top, "the top");
+    assert!(step <= 40.0, "no jump: a step of {step} px: {top:?}");
+    assert_eq!(*top.last().unwrap(), rest.y as f32, "back on the rest");
+    let gliding = gliding.expect("the note's height glided down");
+    assert!(gliding > 5, "over frames: rested at frame {gliding}");
+    assert_eq!(r.grown(), n + 1, "one resize, the shrink");
+    assert_eq!(*r.ops.bases.borrow().last().unwrap(), -1.0, "it came once the glide had ended");
+    assert_eq!(r.last_resize(), rest);
+}
+
+#[test]
+fn a_glide_that_never_rests_lets_the_window_go_after_the_cap() {
+    let r = rig(Mode::Immediate, natural(500));
+    let rest = r.frame.rest();
+    r.open_column_note();
+    r.run(1500.0);
+    let n = r.grown();
+    r.close_note();
+    mock(1); // the change lands: the card starts to glide down, holding the window
+    assert!(r.ui.get_base_shown() >= 0.0, "gliding");
+    let cap = r.frame.glide_cap().as_millis() as u64;
+    assert!(cap >= 1500, "{cap}");
+    mock(cap - 10);
+    assert_eq!(r.grown(), n, "no frames: still waiting on the glide");
+    mock(20);
+    assert_eq!(r.grown(), n + 1, "the safety cap");
+    assert_eq!((r.last_resize(), r.ui.get_base_shown()), (rest, -1.0));
+    assert_eq!(r.ui.get_base_h(), r.ui.get_base_want());
+}
+
+#[test]
+fn an_unused_glide_is_dropped() {
+    let r = rig(Mode::Deferred, natural(500));
+    r.frame.glide_next_base();
+    r.frame();
+    r.ui.set_text("line\n".repeat(40).into());
+    r.run(16.0);
+    r.ops.flush();
+    assert_eq!(r.ui.get_base_h(), r.ui.get_base_want(), "typing grows the card at once");
+}
+
+#[test]
+fn a_second_note_mid_glide_retargets_without_a_jump() {
+    let r = rig(Mode::Deferred, natural(500));
+    r.open_drawer();
+    let mut edges = vec![card_edges(&r)];
+    r.open_column_note();
+    edges.extend(r.edges_over(100.0));
+    r.open_note();
+    edges.extend(r.edges_over(1500.0));
+    let top = tops(&edges);
+    let step = top.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+    assert!(step <= 40.0, "no jump: a step of {step} px: {top:?}");
+    assert_eq!(r.ui.get_base_h(), r.ui.get_base_want());
+    assert_eq!(r.ops.frame(), r.frame.rest(), "the window let the column's room go");
+}
+
+#[test]
+fn reduce_motion_snaps_the_glide() {
+    let r = rig(Mode::Deferred, natural(500));
+    r.ctl.history.set_reduce_override(Some(true));
+    r.open_drawer();
+    r.open_column_note();
+    for i in 0..10 {
+        let landing = !r.ops.queue.borrow().is_empty();
+        r.ops.flush();
+        r.frame();
+        if landing && r.ops.frame().h as f32 >= r.ui.get_base_want() {
+            assert_eq!(r.ui.get_base_h(), r.ui.get_base_want(), "the first frame after the resize: no glide");
+            return;
+        }
+        assert!(i < 9, "the note's room never landed");
+    }
 }

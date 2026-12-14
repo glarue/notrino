@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1 — unreleased
+
+- Opening a note with a picture grows the panel smoothly, without a jump.
+
 ## 0.1.0 — 2026-12-13
 
 - The first public release of Nōtrino.

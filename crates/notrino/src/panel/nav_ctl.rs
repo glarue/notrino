@@ -275,6 +275,14 @@ impl NavCtl {
         self.frame.borrow().clone()
     }
 
+    /// A note opens or closes: the card's next height change glides (`FrameCtl::glide_next_base`), with the list's own
+    /// motion under it.
+    fn glide_base(&self) {
+        if let Some(f) = self.frame() {
+            f.glide_next_base();
+        }
+    }
+
     /// Where "a level change landed in Compose or History" goes (the host's `render`).
     pub fn set_on_landed(&self, f: impl Fn() + 'static) {
         *self.landed.borrow_mut() = Rc::new(f);
@@ -417,6 +425,9 @@ impl NavCtl {
                 let mut nav = self.nav.borrow_mut();
                 nav.popup = Popup::None;
                 nav.stack.pop();
+            }
+            if out != SaveOutcome::Hide {
+                self.glide_base();
             }
             if out == SaveOutcome::BackToList {
                 self.refresh_after_save(note.saved_id().as_deref());
@@ -994,6 +1005,7 @@ impl NavCtl {
         }
         let rel = target.rel_path.clone();
         let parked = ui.get_text().to_string();
+        self.glide_base();
         if matches!(self.nav.borrow().top(), Level::Compose | Level::History) {
             self.history.cover();
         }
@@ -1230,6 +1242,9 @@ impl NavCtl {
         if was_search && matches!(r, Back::Popped(_)) {
             self.leave_search();
         }
+        if matches!(r, Back::Popped(Level::Note(_))) {
+            self.glide_base();
+        }
         if matches!(r, Back::Popped(_)) && matches!(self.nav.borrow().top(), Level::Compose | Level::History) {
             self.history.uncover();
         }
@@ -1239,7 +1254,9 @@ impl NavCtl {
 
     /// ⌘N: back to a bare Compose with the drawer shut; an open note is left first (drafts kept, compose text back).
     fn new_note(&self) {
-        self.leave_note();
+        if self.leave_top(true).is_some() {
+            self.glide_base();
+        }
         self.to_bare_compose();
     }
 
@@ -1258,6 +1275,7 @@ impl NavCtl {
     pub fn leave_for_trash(&self) -> Option<NoteLevel> {
         self.trashable()?;
         let lvl = self.leave_top(false)?;
+        self.glide_base();
         self.to_bare_compose();
         Some(lvl)
     }

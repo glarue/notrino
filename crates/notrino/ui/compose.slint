@@ -192,11 +192,14 @@ export component ComposeCard inherits Rectangle {
 
     // The most the card may be (the base gate): the editor area gives up the rest, down to nothing.
     in property <length> max-h: 100000px;
+    // The card is `max-h` tall whatever its content (the rest card gliding to a new height): a card taller than its
+    // content shows empty editor space, the footer at the bottom.
+    in property <bool> fill: false;
     property <length> editor-natural: max(Theme.editor-min, root.column-mode ? min(Theme.column-max, column.content-h) : min(Theme.editor-max, editor.content-h));
     property <length> fixed-h: Theme.card-top-padding + Theme.card-padding + Theme.footer-h
         + (shot-on ? Theme.chip-h : 0px) + (show-pictures ? pictures.length * Theme.picture-chip-h : 0px)
         + (format-bar ? Theme.format-bar-h : 0px);
-    property <length> editor-area: max(0px, min(root.editor-natural, root.max-h - root.fixed-h));
+    property <length> editor-area: root.fill ? max(0px, root.max-h - root.fixed-h) : max(0px, min(root.editor-natural, root.max-h - root.fixed-h));
     // The card's natural height, and what it shows.
     out property <length> want-h: root.fixed-h + root.editor-natural;
     out property <length> card-h: root.fixed-h + root.editor-area;
@@ -426,7 +429,7 @@ export component ComposeCard inherits Rectangle {
                         y: 0px;
                         border-radius: 4px; border-width: 1px; border-color: Theme.hairline;
                         clip: true;
-                        Image { source: root.thumb; width: root.thumb-w; height: root.thumb-h; x: 1px; y: 1px; image-fit: fill; }
+                        Image { source: root.thumb; width: root.thumb-w; height: root.thumb-h; x: 1px; y: 1px; image-fit: ImageFit.fill; }
                     }
                     Rectangle { horizontal-stretch: 1; }
                     VerticalLayout {
