@@ -257,6 +257,7 @@ pub(crate) fn to_hrow(r: &Row, ink: &lines::Ink) -> HRow {
         styled: styled.unwrap_or_default(),
         fit_tags: tag_model(&fit),
         shot: r.shot,
+        picture: r.picture,
         draft_mark: r.draft_mark,
         label: r.label.as_str().into(),
         count: r.count as i32,

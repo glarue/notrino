@@ -209,6 +209,8 @@ pub struct Row {
     pub pinnable: bool,
     /// A dense row: how many pictures its note has, and the first of them (what its thumbnail shows), hidden or not.
     pub pictures: usize,
+    /// A dense row: its note's pictures are all screenshots, so its fallback glyph is the camera, not the picture.
+    pub shots_only: bool,
     pub picture: Option<Picture>,
     pub rel_path: Option<PathBuf>,
     pub day: Option<NaiveDate>,
@@ -241,6 +243,7 @@ impl Row {
             pinned: false,
             pinnable: false,
             pictures: 0,
+            shots_only: false,
             picture: None,
             rel_path: None,
             day: None,
@@ -1221,6 +1224,7 @@ impl PageModel {
             };
             r.dim = shot_only;
             r.pictures = n.items.iter().filter(|it| matches!(it, Item::Picture(_))).count();
+            r.shots_only = p.note.picture_kinds.shot && !p.note.picture_kinds.picture;
             r.picture = first_picture(n).map(|p| self.sized_picture(p));
             return r;
         }
@@ -1635,6 +1639,7 @@ mod tests {
             first_line_md: first_line.into(),
             tags: vec![],
             has_attachments: false,
+            picture_kinds: Default::default(),
             copy: false,
             downloading: false,
         }

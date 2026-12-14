@@ -7946,6 +7946,7 @@ pub(crate) mod key_tests {
             md: md.into(),
             tags: tags.iter().map(|t| t.to_string()).collect(),
             shot: false,
+            picture: false,
             draft_mark: false,
             label: String::new(),
             count: 0,

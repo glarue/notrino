@@ -7,7 +7,7 @@ import { TagRef, TagPill } from "tags.slint";
 export struct HRow {
     kind: int, y: length, h: length, time: string, text: string, tags: [TagRef],
     styled: styled-text, rich: bool, fit-tags: [TagRef],
-    shot: bool, draft-mark: bool, label: string, count: int, selected: bool,
+    shot: bool, picture: bool, draft-mark: bool, label: string, count: int, selected: bool,
 }
 
 // One indicator line piece; x from the card's left edge, y relative to the hinge center-line.
@@ -18,11 +18,12 @@ component Tx inherits Text {
     font-family: Theme.font;
 }
 
-// What a note row shows after its text, `gap` apart: its draft pill, its tag pills (`tags`) and 📷.
+// What a note row shows after its text, `gap` apart: its draft pill, its tag pills (`tags`) and a glyph for each kind of picture it has.
 component RowEnd inherits Rectangle {
     in property <bool> draft-mark;
     in property <[TagRef]> tags;
     in property <bool> shot;
+    in property <bool> picture;
     in property <length> gap;
     HorizontalLayout {
         spacing: root.gap;
@@ -35,7 +36,19 @@ component RowEnd inherits Rectangle {
             spacing: 4px;
             for t in root.tags: TagPill { tag: t; y: (parent.height - self.height) / 2; }
         }
-        if root.shot: Tx { text: "📷"; font-size: 11px; color: Theme.tags-fg; vertical-alignment: center; }
+        if root.shot || root.picture: HorizontalLayout {
+            spacing: 3px;
+            if root.shot: Image {
+                width: 12px; height: 12px; y: (parent.height - self.height) / 2;
+                source: @image-url("icons/camera.svg"); colorize: Theme.tags-fg;
+                accessible-role: image; accessible-label: "Screenshot";
+            }
+            if root.picture: Image {
+                width: 12px; height: 12px; y: (parent.height - self.height) / 2;
+                source: @image-url("icons/picture.svg"); colorize: Theme.tags-fg;
+                accessible-role: image; accessible-label: "Picture";
+            }
+        }
     }
 }
 
@@ -91,14 +104,14 @@ component NoteRow inherits Rectangle {
                 }
             }
         }
-        if r.draft-mark || root.pills.length > 0 || r.shot: end := RowEnd {
-            draft-mark: r.draft-mark; tags: root.pills; shot: r.shot; gap: root.gap;
+        if r.draft-mark || root.pills.length > 0 || r.shot || r.picture: end := RowEnd {
+            draft-mark: r.draft-mark; tags: root.pills; shot: r.shot; picture: r.picture; gap: root.gap;
         }
     }
     // Every pill, measured and never shown (hidden, VoiceOver skips it); empty unless the row may drop some.
     every-end := RowEnd {
         visible: false; width: 0px; height: 0px; gap: root.gap;
-        draft-mark: root.drops && r.draft-mark; tags: root.drops ? r.tags : []; shot: root.drops && r.shot;
+        draft-mark: root.drops && r.draft-mark; tags: root.drops ? r.tags : []; shot: root.drops && r.shot; picture: root.drops && r.picture;
     }
 }
 

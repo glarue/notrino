@@ -988,6 +988,7 @@ fn to_slint(r: &Row, look: &Look, thumbs: &HashMap<ThumbKey, Thumb>) -> BRow {
         tag_rows: model_of(look.tag_runs.iter().map(|&(first, n, add)| run(first, n, false, add)).collect()),
         chip_rows: model_of(look.chip_runs.iter().map(|&(first, n, back)| run(first, n, back, false)).collect()),
         pictures: i32::try_from(r.pictures).unwrap_or(i32::MAX),
+        shots_only: r.shots_only,
         thumb_loaded: thumb.is_some(),
         thumb: thumb.unwrap_or_default(),
         thumb_w,

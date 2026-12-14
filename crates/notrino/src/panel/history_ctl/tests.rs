@@ -1729,6 +1729,7 @@ fn a_history_row_carries_each_tag_with_its_hue() {
         md: "a note".into(),
         tags: vec!["work".into(), "Idea/x".into()],
         shot: false,
+        picture: false,
         draft_mark: false,
         label: String::new(),
         count: 0,
@@ -1757,6 +1758,7 @@ fn md_row(md: &str, tags: &[&str]) -> Row {
         md: md.into(),
         tags: tags.iter().map(|t| t.to_string()).collect(),
         shot: false,
+        picture: false,
         draft_mark: false,
         label: String::new(),
         count: 0,
@@ -1848,4 +1850,29 @@ fn stall_index_recent_reload() {
     crate::stall::on_window("index_recent_reload", || st.hold_index_write(), || r.h.notes_changed());
     let texts: Vec<String> = r.h.s.borrow().hist.rows().iter().filter(|w| w.kind == RowKind::Note).map(|w| w.text.clone()).collect();
     assert_eq!(texts, ["a third note", "note 0", "note 1"]);
+}
+
+/// A row's glyphs: a "Screenshot" camera, then a "Picture", each shown only for a kind the note has.
+#[test]
+fn a_row_with_both_kinds_shows_both_glyphs() {
+    use i_slint_backend_testing::ElementHandle;
+    let r = rig(1);
+    r.chord(&[Key::Alt], Key::UpArrow);
+    r.run(1500.0);
+    let at = |label: &str| ElementHandle::find_by_accessible_label(&r.ui, label).next().map(|e| e.absolute_position().x);
+    assert_eq!((at("Screenshot"), at("Picture")), (None, None), "a note with neither shows neither");
+    let note = (0..r.h.rows.row_count()).find(|&i| r.h.rows.row_data(i).unwrap().kind == 1).expect("the note's row");
+    let set = |shot: bool, picture: bool| {
+        let mut row = r.h.rows.row_data(note).unwrap();
+        (row.shot, row.picture) = (shot, picture);
+        r.h.rows.set_row_data(note, row);
+        r.run(50.0);
+    };
+    set(true, true);
+    let (cam, pic) = (at("Screenshot").expect("the camera"), at("Picture").expect("the picture"));
+    assert!(cam < pic, "camera first: {cam} then {pic}");
+    set(true, false);
+    assert!(at("Screenshot").is_some() && at("Picture").is_none(), "a shot-only row has no picture glyph");
+    set(false, true);
+    assert!(at("Screenshot").is_none() && at("Picture").is_some());
 }

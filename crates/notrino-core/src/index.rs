@@ -11,14 +11,14 @@ use ulid::Ulid;
 use crate::copies;
 use crate::dates::Stamp;
 use crate::links::{self, LinkKind, RawLink, Resolved};
-use crate::note::{append_days, capture_day, derived_id, NoteRef, ParsedNote};
+use crate::note::{append_days, capture_day, derived_id, NoteRef, ParsedNote, PictureKinds};
 use crate::pages::{self, PageUri};
 use crate::picture_table::PictureRow;
 use crate::projects::{self, Candidate, ProjectRule};
 use crate::reconcile::{self, Report};
 use crate::store::NoteStore;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 /// The prepared statements the index keeps (rusqlite keeps 16 by default; the browse window's loader alone runs more
 /// distinct ones, and one let go is parsed and planned again on its next run).
 const STATEMENTS: usize = 64;
@@ -65,7 +65,8 @@ const TABLES: &[Table] = &[
 /// on a note listed from its stand-in (`note::stand_in_note`), whose text was never read here. SQLite keeps 0 and 1 in a
 /// row's header alone, so a test of it never reads the `body` stored before it. Each comes last in its turn, where
 /// `UPGRADES` adds it to an older index, so an upgraded index and a new one have the same columns. `notes.first_line_md`
-/// is `first_line` with its inline Markdown kept (`note::first_line_markdown`).
+/// is `first_line` with its inline Markdown kept (`note::first_line_markdown`). `notes.picture_kinds` is `PictureKinds::bits`:
+/// which kinds of picture the note has.
 ///
 /// `pictures` holds a row for each picture the store wrote into an `.assets` folder. A row is checked against the
 /// file before use, so a rebuild leaves them.
@@ -80,7 +81,7 @@ const SCHEMA: &str = "
         proj_key TEXT NOT NULL DEFAULT '', name_key TEXT NOT NULL DEFAULT '',
         day TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
         conflict_copy INT NOT NULL DEFAULT 0, downloading INT NOT NULL DEFAULT 0,
-        first_line_md TEXT NOT NULL DEFAULT '');
+        first_line_md TEXT NOT NULL DEFAULT '', picture_kinds INT NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS notes_created ON notes(created_sort DESC, id DESC);
     CREATE INDEX IF NOT EXISTS notes_copy_of ON notes(copy_of) WHERE copy_of IS NOT NULL;
     CREATE INDEX IF NOT EXISTS notes_day ON notes(day);
@@ -111,7 +112,7 @@ const SCHEMA: &str = "
 /// The steps `open` brings an older index up to date by, in place, each from its version to the next, in order: an
 /// index at 5 takes every step from 5 on. Each works from the index's own rows and reads no note file, so a note
 /// still in the cloud keeps its indexed text. An index at a version no step starts from is dropped and rebuilt.
-const UPGRADES: &[(i64, Upgrade)] = &[(5, add_conflict_copy), (6, add_downloading), (7, add_pictures), (8, add_first_line_md)];
+const UPGRADES: &[(i64, Upgrade)] = &[(5, add_conflict_copy), (6, add_downloading), (7, add_pictures), (8, add_first_line_md), (9, add_picture_kinds)];
 
 /// A step of `UPGRADES`, run in `open`'s transaction.
 type Upgrade = fn(&Transaction) -> Result<()>;
@@ -161,6 +162,28 @@ fn add_first_line_md(tx: &Transaction) -> Result<()> {
     Ok(())
 }
 
+/// 9 → 10: `notes.picture_kinds`, made from each row's stored `body` and path (no file is read), in batches.
+fn add_picture_kinds(tx: &Transaction) -> Result<()> {
+    tx.execute_batch("ALTER TABLE notes ADD COLUMN picture_kinds INT NOT NULL DEFAULT 0")?;
+    let mut last = 0_i64;
+    loop {
+        let rows: Vec<(i64, String, String)> = {
+            let mut st = tx.prepare(
+                "SELECT rowid, rel_path, body FROM notes WHERE rowid > ?1 AND has_attachments = 1 ORDER BY rowid LIMIT 200",
+            )?;
+            let rows = st.query_map([last], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let Some(&(end, ..)) = rows.last() else { break };
+        let mut set = tx.prepare_cached("UPDATE notes SET picture_kinds = ?1 WHERE rowid = ?2")?;
+        for (rowid, rel, body) in &rows {
+            set.execute(params![crate::note::picture_kinds(Path::new(rel), body).bits(), rowid])?;
+        }
+        last = end;
+    }
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum IndexError {
     #[error(transparent)]
@@ -207,6 +230,8 @@ pub struct NoteSummary {
     pub first_line_md: String,
     pub tags: Vec<String>,
     pub has_attachments: bool,
+    /// Which kinds of picture the note has (`PictureKinds`).
+    pub picture_kinds: PictureKinds,
     /// Listed under its path's id: its front matter claims an id that a file with a shorter path holds.
     pub copy: bool,
     /// Listed from a stand-in's name and dates (`note::stand_in_note`): its text is still in the cloud.
@@ -415,6 +440,7 @@ fn summary(row: &rusqlite::Row) -> Result<NoteSummary> {
         first_line_md: row.get("first_line_md")?,
         tags: Vec::new(),
         has_attachments: has != 0,
+        picture_kinds: PictureKinds::from_bits(row.get("picture_kinds")?),
         copy: row.get(5)?,
         downloading: row.get(6)?,
     })
@@ -519,7 +545,7 @@ fn project_key(r: &ProjectRule) -> String {
 /// of `summary`, then the day, `k`, the app columns, the body, the OCR text and the rowid.
 const PAGE_COLUMNS: &str = "n.id, n.rel_path, n.created, n.first_line, n.has_attachments, n.copy_of IS NOT NULL,
     n.downloading, p.day, p.k, n.app, n.bundle, n.window, n.body, (SELECT ocr FROM notes_fts WHERE rowid = n.rowid), n.rowid,
-    n.first_line_md";
+    n.first_line_md, n.picture_kinds";
 
 /// `Index::page_stats`' statement: the count of `q`'s rows (`page_rows`) and their first and last days.
 fn page_stats_sql(q: &PageQuery) -> String {
@@ -1274,8 +1300,8 @@ fn insert(tx: &Transaction, n: &ParsedNote, ocr: &str, pending: usize) -> Result
     tx.execute(
         "INSERT INTO notes(id, rel_path, created, created_sort, updated, first_line, has_attachments, ocr_pending,
                            copy_of, mtime_ns, ctime_ns, size, app, bundle, window, proj_key, name_key, day, body,
-                           downloading, first_line_md)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                           downloading, first_line_md, picture_kinds)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
         params![
             id,
             rel,
@@ -1298,6 +1324,7 @@ fn insert(tx: &Transaction, n: &ParsedNote, ocr: &str, pending: usize) -> Result
             n.body,
             n.downloading,
             n.first_line_md,
+            n.picture_kinds.bits(),
         ],
     )?;
     let rowid = tx.last_insert_rowid();
@@ -1684,7 +1711,7 @@ impl Index {
             None => (None, String::new()),
         };
         self.listed(
-            "SELECT id, rel_path, created, first_line, has_attachments, copy_of IS NOT NULL, downloading, first_line_md FROM notes
+            "SELECT id, rel_path, created, first_line, has_attachments, copy_of IS NOT NULL, downloading, first_line_md, picture_kinds FROM notes
              WHERE conflict_copy = 0 AND (?1 IS NULL OR created_sort < ?1 OR (created_sort = ?1 AND id < ?3))
              ORDER BY created_sort DESC, id DESC LIMIT ?2",
             params![bs, limit as i64, bid],
@@ -1709,7 +1736,7 @@ impl Index {
             None => (None, String::new()),
         };
         self.listed(
-            r"SELECT id, rel_path, created, first_line, has_attachments, copy_of IS NOT NULL, downloading, first_line_md FROM notes
+            r"SELECT id, rel_path, created, first_line, has_attachments, copy_of IS NOT NULL, downloading, first_line_md, picture_kinds FROM notes
              WHERE conflict_copy = 0
                AND (CASE WHEN trim(first_line) = '' THEN name_key ELSE first_line END) LIKE ?1 ESCAPE '\'
                AND (?3 IS NULL OR created_sort < ?3 OR (created_sort = ?3 AND id < ?4))
@@ -2018,7 +2045,7 @@ impl Index {
             format!(
                 "SELECT n.id, n.rel_path, n.created, n.first_line, n.has_attachments, n.copy_of IS NOT NULL, n.downloading,
                         snippet(notes_fts, 0, char(2), char(3), '…', 12),
-                        snippet(notes_fts, 2, char(2), char(3), '…', 12), n.first_line_md
+                        snippet(notes_fts, 2, char(2), char(3), '…', 12), n.first_line_md, n.picture_kinds
                  FROM notes_fts JOIN notes n ON n.rowid = notes_fts.rowid
                  WHERE notes_fts MATCH ?1 AND n.conflict_copy = 0{filters}
                  ORDER BY bm25(notes_fts, 1.0, 4.0, 0.5), n.created_sort DESC LIMIT ?{lim}"
@@ -2032,7 +2059,7 @@ impl Index {
             };
             format!(
                 "SELECT n.id, n.rel_path, n.created, n.first_line, n.has_attachments, n.copy_of IS NOT NULL, n.downloading,
-                        {body}, '', n.first_line_md
+                        {body}, '', n.first_line_md, n.picture_kinds
                  FROM notes n WHERE n.conflict_copy = 0{filters}
                  ORDER BY n.created_sort DESC, n.id DESC LIMIT ?{lim}"
             )
@@ -2395,7 +2422,7 @@ impl Index {
         let sources = self.backlink_sources(std::slice::from_ref(&slash))?.remove(&slash).unwrap_or_default();
         let rowids = json_ints(sources);
         self.listed(
-            "SELECT id, rel_path, created, first_line, has_attachments, copy_of IS NOT NULL, downloading, first_line_md FROM notes
+            "SELECT id, rel_path, created, first_line, has_attachments, copy_of IS NOT NULL, downloading, first_line_md, picture_kinds FROM notes
              WHERE rowid IN (SELECT value FROM json_each(?1)) AND conflict_copy = 0 ORDER BY created_sort DESC, id DESC",
             [rowids],
         )
@@ -2416,7 +2443,7 @@ impl Index {
     /// The notes whose body links to `page`'s address, each once, newest first. A pin is not a link.
     pub fn linked_here(&self, page: &PageUri) -> Result<Vec<NoteSummary>> {
         self.listed(
-            "SELECT id, rel_path, created, first_line, has_attachments, copy_of IS NOT NULL, downloading, first_line_md FROM notes
+            "SELECT id, rel_path, created, first_line, has_attachments, copy_of IS NOT NULL, downloading, first_line_md, picture_kinds FROM notes
              WHERE rowid IN (SELECT src FROM links WHERE target_path = ?1 AND kind = ?2) AND conflict_copy = 0
              ORDER BY created_sort DESC, id DESC",
             params![page.to_uri(), LinkKind::Page.as_str()],
@@ -4059,6 +4086,63 @@ mod tests {
         s.write_ocr(&r.rel_path, &n.attachments[0], "text").unwrap();
         reindex(&s, &mut ix, &r.rel_path);
         assert!(ix.ocr_pending().unwrap().is_empty());
+    }
+
+    #[test]
+    fn picture_kinds_are_indexed() {
+        use crate::note::PictureKinds;
+        use crate::store::{NewAttachment, PictureSource};
+        let (_d, s, mut ix) = setup();
+        let kinds = |ix: &Index, rel: &Path| ix.recent(None, 20).unwrap().into_iter().find(|n| n.rel_path == rel).unwrap().picture_kinds;
+        let (shot, picture) = (PictureKinds { shot: true, picture: false }, PictureKinds { shot: false, picture: true });
+        let src = tempfile::tempdir().unwrap();
+        let file = src.path().join("outside.png");
+        std::fs::write(&file, b"other bytes").unwrap();
+        let pic = || NewAttachment::Picture(PictureSource::File(file.clone()));
+        let shot_at = |at: &str| NewAttachment::Screenshot { png: std::sync::Arc::new(b"PNG".to_vec().into()), captured: dt(at) };
+        let make = |ix: &mut Index, body: &str, at: &str, with: &[NewAttachment]| {
+            let r = s.create(body, with, None, dt(at)).unwrap();
+            reindex(&s, ix, &r.rel_path);
+            r.rel_path
+        };
+        let a = make(&mut ix, "shot", "2026-11-08T09:00:00-08:00", &[shot_at("2026-11-08T09:00:00-08:00")]);
+        let b = make(&mut ix, "pic", "2026-11-08T09:01:00-08:00", &[pic()]);
+        let c = make(&mut ix, "both", "2026-11-08T09:02:00-08:00", &[shot_at("2026-11-08T09:02:00-08:00"), pic()]);
+        let n = make(&mut ix, "none", "2026-11-08T09:03:00-08:00", &[]);
+        assert_eq!(kinds(&ix, &a), shot);
+        assert_eq!(kinds(&ix, &b), picture);
+        assert_eq!(kinds(&ix, &c), PictureKinds { shot: true, picture: true });
+        assert_eq!(kinds(&ix, &n), PictureKinds::default());
+
+        // A link written by hand has no front matter entry, so it is a picture however it was made.
+        let e = make(&mut ix, "hand", "2026-11-08T09:04:00-08:00", &[]);
+        let assets = e.with_extension("assets");
+        let text = format!("hand\n\n![]({}/x.png)\n", assets.file_name().unwrap().to_string_lossy());
+        let parsed = crate::note::parse_note_with(&e, &text, dt("2026-11-08T09:04:00-08:00"), |_| Some(dt("2026-11-08T09:04:00-08:00"))).unwrap();
+        assert_eq!(parsed.picture_kinds, picture, "a captured time from the file's mtime does not make a screenshot");
+        ix.upsert_pending(&parsed, "", 0).unwrap();
+        assert_eq!(kinds(&ix, &e), picture);
+
+        let h = make(&mut ix, "hand shot", "2026-11-08T09:05:00-08:00", &[]);
+        let text = format!("hand shot\n\n![screenshot 09:00]({}/s.png)\n", h.with_extension("assets").file_name().unwrap().to_string_lossy());
+        let parsed = crate::note::parse_note_with(&h, &text, dt("2026-11-08T09:05:00-08:00"), |_| None).unwrap();
+        ix.upsert_pending(&parsed, "", 0).unwrap();
+        assert_eq!(kinds(&ix, &h), shot);
+
+        // The column is rebuilt from the files.
+        ix.rebuild(&s).unwrap();
+        assert_eq!(kinds(&ix, &a), shot);
+        assert_eq!(kinds(&ix, &c), PictureKinds { shot: true, picture: true });
+    }
+
+    #[test]
+    fn bits_round_trip() {
+        use crate::note::PictureKinds;
+        for (shot, picture) in [(false, false), (true, false), (false, true), (true, true)] {
+            let k = PictureKinds { shot, picture };
+            assert_eq!(PictureKinds::from_bits(k.bits()), k);
+        }
+        assert_eq!(PictureKinds { shot: true, picture: true }.bits(), 3);
     }
 
     #[test]

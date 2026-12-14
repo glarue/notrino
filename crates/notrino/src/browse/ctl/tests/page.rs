@@ -2457,6 +2457,7 @@ fn one_tag_one_hue_across_views() {
         md: String::new(),
         tags: vec!["Work".into()],
         shot: false,
+        picture: false,
         draft_mark: false,
         label: String::new(),
         count: 0,

@@ -26,6 +26,25 @@ pub struct Attachment {
     pub captured: Option<DateTime<FixedOffset>>,
 }
 
+/// Which kinds of picture a note has: a screenshot (an image link whose alt text starts with `screenshot`, as
+/// `screenshot_link` writes it) or a picture (any other image the body links into its `.assets` folder).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PictureKinds {
+    pub shot: bool,
+    pub picture: bool,
+}
+
+impl PictureKinds {
+    /// The index's column: 1 for a screenshot, 2 for a picture.
+    pub fn bits(self) -> i64 {
+        i64::from(self.shot) | i64::from(self.picture) << 1
+    }
+
+    pub fn from_bits(bits: i64) -> Self {
+        Self { shot: bits & 1 != 0, picture: bits & 2 != 0 }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct AppContext {
     pub app: String,
@@ -46,6 +65,8 @@ pub struct ParsedNote {
     pub first_line_md: String,
     /// Reconciled set: the body's image links into `<stem>.assets/`, enriched with front matter metadata.
     pub attachments: Vec<Attachment>,
+    /// Which kinds of picture `attachments` holds (`picture_kinds`).
+    pub picture_kinds: PictureKinds,
     pub app_context: Option<AppContext>,
     /// The file's stat, taken before its bytes were read (size 0 when parsed from a bare modified time).
     pub stamp: Stamp,
@@ -118,25 +139,62 @@ pub fn reconcile_attachments(
     fm_entries: &[Attachment],
     png_mtime: impl Fn(&Path) -> Option<DateTime<FixedOffset>>,
 ) -> Vec<Attachment> {
-    let assets = assets_dir_name(note_rel);
-    let mut out: Vec<Attachment> = Vec::new();
-    for ev in Parser::new_ext(body, crate::md::options()) {
-        if let Event::Start(MdTag::Image { link_type, dest_url, .. }) = ev {
-            let dest = match link_type {
-                LinkType::WikiLink { .. } => dest_url.split(['#', '|']).next().unwrap_or_default().to_string(),
-                _ => crate::links::percent_decode(&dest_url),
-            };
-            let Some(file) = safe_asset_target(&dest, &assets) else { continue };
-            if out.iter().any(|a| a.file == file) {
-                continue;
-            }
+    body_images(note_rel, body)
+        .into_iter()
+        .map(|(file, _)| {
             let entry = fm_entries.iter().find(|e| e.file == file);
             let ocr = entry.and_then(|e| e.ocr.clone()).or_else(|| Some(default_ocr(&file)));
             let captured = entry.and_then(|e| e.captured).or_else(|| png_mtime(&file));
-            out.push(Attachment { file, ocr, captured });
+            Attachment { file, ocr, captured }
+        })
+        .collect()
+}
+
+/// The note's images into its `.assets` folder, each file once at its first link, with that link's alt text (empty for
+/// an embed): what `reconcile_attachments` and `picture_kinds` both walk.
+fn body_images(note_rel: &Path, body: &str) -> Vec<(PathBuf, String)> {
+    let assets = assets_dir_name(note_rel);
+    let mut out: Vec<(PathBuf, String)> = Vec::new();
+    let mut open: Option<usize> = None;
+    for ev in Parser::new_ext(body, crate::md::options()) {
+        match ev {
+            Event::Start(MdTag::Image { link_type, dest_url, .. }) => {
+                let dest = match link_type {
+                    LinkType::WikiLink { .. } => dest_url.split(['#', '|']).next().unwrap_or_default().to_string(),
+                    _ => crate::links::percent_decode(&dest_url),
+                };
+                open = None;
+                let Some(file) = safe_asset_target(&dest, &assets) else { continue };
+                if out.iter().any(|(f, _)| *f == file) {
+                    continue;
+                }
+                out.push((file, String::new()));
+                open = Some(out.len() - 1);
+            }
+            Event::Text(t) | Event::Code(t) => {
+                if let Some(i) = open {
+                    out[i].1.push_str(&t);
+                }
+            }
+            Event::End(TagEnd::Image) => open = None,
+            _ => {}
         }
     }
     out
+}
+
+/// The kinds among the images `body` links into `note_rel`'s `.assets` folder: a screenshot when the alt text starts
+/// with `screenshot`, a picture otherwise.
+pub(crate) fn picture_kinds(note_rel: &Path, body: &str) -> PictureKinds {
+    let mut kinds = PictureKinds::default();
+    for (_, alt) in body_images(note_rel, body) {
+        if alt.starts_with("screenshot") {
+            kinds.shot = true;
+        } else {
+            kinds.picture = true;
+        }
+    }
+    kinds
 }
 
 fn yaml_string(v: &serde_yaml::Value) -> Option<String> {
@@ -1084,6 +1142,7 @@ pub fn parse_note_with(
     let first_line = clean_first_line(&doc.body);
     let first_line_md = first_line_markdown(&doc.body);
     let attachments = reconcile_attachments(rel, &doc.body, &entries, png_mtime);
+    let picture_kinds = picture_kinds(rel, &doc.body);
     Ok(ParsedNote {
         id: id.unwrap_or_else(|| derived_id(rel)),
         rel_path: rel.to_path_buf(),
@@ -1094,6 +1153,7 @@ pub fn parse_note_with(
         first_line,
         first_line_md,
         attachments,
+        picture_kinds,
         app_context,
         stamp: meta.stamp(),
         pins: page_pins(pinned),
@@ -1109,6 +1169,7 @@ pub fn parse_note_lenient(rel: &Path, text: &str, meta: impl Into<FileMeta>) -> 
         Ok(n) => n,
         Err(_) => {
             let first = lenient_first_text(text);
+            let attachments = reconcile_attachments(rel, text, &[], |_| None);
             ParsedNote {
                 id: derived_id(rel),
                 rel_path: rel.to_path_buf(),
@@ -1118,7 +1179,8 @@ pub fn parse_note_lenient(rel: &Path, text: &str, meta: impl Into<FileMeta>) -> 
                 body: text.to_string(),
                 first_line: clean_first_line(&first),
                 first_line_md: first_line_markdown(&first),
-                attachments: reconcile_attachments(rel, text, &[], |_| None),
+                picture_kinds: picture_kinds(rel, text),
+                attachments,
                 app_context: None,
                 stamp: meta.stamp(),
                 pins: Vec::new(),
@@ -1148,6 +1210,7 @@ pub fn stand_in_note(rel: &Path, meta: FileMeta) -> ParsedNote {
         first_line_md: first_line.clone(),
         first_line,
         attachments: Vec::new(),
+        picture_kinds: PictureKinds::default(),
         app_context: None,
         stamp: meta.stamp(),
         pins: Vec::new(),

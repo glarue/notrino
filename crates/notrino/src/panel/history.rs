@@ -33,7 +33,10 @@ pub struct Row {
     /// the row's suffix as `text` has it. The window draws it styled (`history_ctl::to_hrow`).
     pub md: String,
     pub tags: Vec<String>,
+    /// A screenshot (`PictureKinds::shot`; a draft's `has_screenshot`).
     pub shot: bool,
+    /// An attached picture (`PictureKinds::picture`; a draft's `has_pictures`).
+    pub picture: bool,
     pub draft_mark: bool,
     pub label: String,
     pub count: u32,
@@ -359,6 +362,7 @@ impl History {
                 md: String::new(),
                 tags: Vec::new(),
                 shot: false,
+                picture: false,
                 draft_mark: false,
                 label: day_label(*day, today),
                 count: its.len() as u32,
@@ -390,7 +394,8 @@ impl History {
                             text: format!("{line}{suffix}"),
                             md: format!("{md}{suffix}"),
                             tags: n.tags.clone(),
-                            shot: n.has_attachments,
+                            shot: n.picture_kinds.shot,
+                            picture: n.picture_kinds.picture,
                             draft_mark: marks.iter().any(|d| d.target.as_ref().is_some_and(|t| t.id == n.id)),
                             label: String::new(),
                             count: 0,
@@ -409,6 +414,7 @@ impl History {
                             md: first_line_markdown(&d.text),
                             tags: Vec::new(),
                             shot: d.has_screenshot,
+                            picture: d.has_pictures,
                             draft_mark: false,
                             label: String::new(),
                             count: 0,
@@ -442,7 +448,7 @@ mod tests {
     }
 
     fn note(id: &str, created: &str, line: &str) -> NoteSummaryDto {
-        NoteSummaryDto { id: id.into(), rel_path: format!("{id}.md"), created: created.into(), first_line: line.into(), first_line_md: line.into(), tags: vec![], has_attachments: false, copy: false, downloading: false }
+        NoteSummaryDto { id: id.into(), rel_path: format!("{id}.md"), created: created.into(), first_line: line.into(), first_line_md: line.into(), tags: vec![], has_attachments: false, picture_kinds: Default::default(), copy: false, downloading: false }
     }
 
     fn draft(id: &str, at: &str, mode: DraftMode, target: Option<&str>) -> DraftDto {
@@ -454,6 +460,7 @@ mod tests {
             mode,
             base_hash: None,
             has_screenshot: false,
+            has_pictures: false,
             screenshot: None,
             pictures: vec![],
             set_aside: None,
@@ -590,6 +597,19 @@ mod tests {
     }
 
     /// A row keeps its first line's Markdown beside its plain text: a note's from the index, a draft's from its text.
+    /// A row's glyphs follow the note's kinds; a draft's follow its screenshot and its pictures.
+    #[test]
+    fn a_row_shows_each_kind_of_picture() {
+        use notrino_core::note::PictureKinds;
+        let mut h = History::new();
+        let both = NoteSummaryDto { picture_kinds: PictureKinds { shot: true, picture: true }, ..note("a", "2026-11-08T00:10:00+00:00", "both") };
+        let mut d = draft("d", "2026-11-08T00:20:00+00:00", DraftMode::New, None);
+        d.has_pictures = true;
+        h.set_first_page(vec![both], vec![d], 50, now());
+        let kinds: Vec<_> = h.rows().iter().filter(|r| r.kind != RowKind::Header).map(|r| (r.shot, r.picture)).collect();
+        assert_eq!(kinds, [(true, true), (false, true)], "the draft has a picture and no screenshot");
+    }
+
     #[test]
     fn a_row_keeps_its_first_lines_markdown() {
         let mut h = History::new();

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, FixedOffset, Local, SecondsFormat};
 use notrino_core::drafts::{Draft, DraftMode, Drafts, Restored};
 use notrino_core::fsutil::is_note_file;
+use notrino_core::note::PictureKinds;
 use notrino_core::index::{AppCount, IndexError, NoteSummary, SearchContext, SearchHit, TagCount};
 use notrino_core::note::{parse_note_lenient, AppContext, NoteRef, ParsedNote};
 use notrino_core::pages::PageUri;
@@ -65,6 +66,9 @@ pub struct NoteSummaryDto {
     pub first_line_md: String,
     pub tags: Vec<String>,
     pub has_attachments: bool,
+    /// Which kinds of picture the note has.
+    #[serde(skip)]
+    pub picture_kinds: PictureKinds,
     /// Listed under its path's id: its front matter claims an id that a file with a shorter path holds.
     pub copy: bool,
     /// Listed from a stand-in's name and dates: its text is still in the cloud (`NoteSummary::downloading`).
@@ -81,6 +85,7 @@ impl From<&NoteSummary> for NoteSummaryDto {
             first_line_md: n.first_line_md.clone(),
             tags: n.tags.clone(),
             has_attachments: n.has_attachments,
+            picture_kinds: n.picture_kinds,
             copy: n.copy,
             downloading: n.downloading,
         }
@@ -99,6 +104,7 @@ impl From<&ParsedNote> for NoteSummaryDto {
             first_line_md: n.first_line_md.clone(),
             tags: tags.into_iter().map(|t| t.display.clone()).collect(),
             has_attachments: !n.attachments.is_empty(),
+            picture_kinds: n.picture_kinds,
             copy: false,
             downloading: n.downloading,
         }
@@ -142,6 +148,8 @@ pub struct DraftDto {
     pub mode: notrino_core::drafts::DraftMode,
     pub base_hash: Option<String>,
     pub has_screenshot: bool,
+    /// It has pictures of its own (`Draft::pictures`).
+    pub has_pictures: bool,
     /// Only set by `take_draft`.
     pub screenshot: Option<ShotDto>,
     /// Only set by `take_draft`: its pictures, in order, pasted ones with their bytes.
@@ -183,6 +191,7 @@ impl From<&Draft> for DraftDto {
             base_hash: d.base_hash.clone(),
             dismissed_at: rfc(&d.dismissed_at),
             has_screenshot: d.has_screenshot,
+            has_pictures: !d.pictures.is_empty(),
             screenshot: None,
             pictures: Vec::new(),
             set_aside: None,
@@ -1972,6 +1981,7 @@ mod tests {
             first_line_md: "a".into(),
             tags: vec![],
             has_attachments: false,
+            picture_kinds: Default::default(),
             copy: false,
             downloading: false,
         };

@@ -353,6 +353,7 @@ mod tests {
             first_line_md: first_line.into(),
             tags: vec![],
             has_attachments: false,
+            picture_kinds: Default::default(),
             copy: false,
             downloading: false,
         }

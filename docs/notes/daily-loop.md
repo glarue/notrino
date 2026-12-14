@@ -101,3 +101,6 @@ Wording and keys follow the app and the other checklists. Where a key isn't sett
 - [ ] Drag the panel up against the menu bar and do the same: both edges glide, each one way, with no pop or spring-back, and Esc glides it back.
 - [ ] In the panel, type lines until the editor needs more room: the card grows at once with each line, no glide.
 - [ ] Turn on Reduce Motion (System Settings ▸ Accessibility ▸ Display) and open the photo note from the list again: the card takes the note's height at once.
+- [ ] In scrollback (⌥↑), a note with a screenshot shows a camera at the end of its row, a note with an attached picture shows a picture glyph, and a note with both shows the camera then the picture, each 12 px and dim.
+- [ ] Dismiss a draft that has an attached picture and no screenshot: its row shows the picture glyph only.
+- [ ] In Browse with thumbnails off, a note whose pictures are all screenshots shows the camera as its row's mark; one with an attached picture shows the picture glyph.
