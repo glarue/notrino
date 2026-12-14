@@ -65,6 +65,7 @@ impl WindowOps for PanelHost {
     fn work_area(&self, _card: Rect) -> Option<Rect> {
         None
     }
+    fn conceal(&self) {}
     fn order_out(&self) {
         unimplemented!()
     }

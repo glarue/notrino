@@ -97,6 +97,9 @@ impl WindowOps for FakeOps {
     fn work_area(&self, _: Rect) -> Option<Rect> {
         Some(WORK)
     }
+    fn conceal(&self) {
+        self.log.borrow_mut().push("conceal");
+    }
     fn order_out(&self) {
         self.log.borrow_mut().push("order_out");
         self.outs.set(self.outs.get() + 1);
@@ -1479,13 +1482,52 @@ fn spell_menu_shows_only_after_growth() {
 
 // ---- hide collapse, moves ----
 
+/// At rest the window leaves the screen at once, still ordered in, and orders out once a frame is drawn after the
+/// hide: what the hide clears is in that frame, so the next show never flashes the text it left with.
 #[test]
-fn collapse_at_rest_hides_at_once() {
+fn collapse_at_rest_vanishes_at_once_and_orders_out_after_one_draw() {
+    let r = rig(Mode::Immediate, natural(500));
+    r.run(16.0);
+    r.ops.log.borrow_mut().clear();
+    r.collapse();
+    assert_eq!(r.log(), ["conceal"], "off the screen at once");
+    assert_eq!(r.ops.outs.get(), 0, "still ordered in, so the cleared panel draws");
+    assert!(r.ops.resizes.borrow().is_empty());
+    r.frame.after_render();
+    assert_eq!(r.log(), ["conceal", "order_out"]);
+    r.frame.after_render();
+    mock(200);
+    assert_eq!(r.ops.outs.get(), 1, "once");
+}
+
+/// Esc or a save with text, at rest: the window orders out only once a frame has been drawn with the editor the hide
+/// cleared, so the next show starts from that frame and never flashes the text the panel left with.
+#[test]
+fn a_hide_with_text_orders_out_after_the_cleared_editor_is_drawn() {
+    let r = rig(Mode::Immediate, natural(500));
+    r.run(16.0);
+    r.ui.set_text("a small note".into());
+    let (ops, ui, seen) = (r.ops.clone(), r.ui.as_weak(), Rc::new(RefCell::new(None)));
+    let s = seen.clone();
+    r.ctl.hidden(move || {
+        *s.borrow_mut() = ui.upgrade().map(|ui| ui.get_text().to_string());
+        ops.order_out();
+    });
+    assert_eq!(r.ops.outs.get(), 0, "not before a frame is drawn");
+    r.run(16.0);
+    assert_eq!(r.ops.outs.get(), 1);
+    assert_eq!(seen.borrow().as_deref(), Some(""), "the last frame drawn shows the cleared editor");
+}
+
+#[test]
+fn collapse_at_rest_falls_back_after_100ms() {
     let r = rig(Mode::Immediate, natural(500));
     r.run(16.0);
     r.collapse();
-    assert_eq!(r.ops.outs.get(), 1, "ordered out synchronously");
-    assert!(r.ops.resizes.borrow().is_empty());
+    mock(99);
+    assert_eq!(r.ops.outs.get(), 0);
+    mock(1);
+    assert_eq!(r.ops.outs.get(), 1);
 }
 
 #[test]
@@ -1495,7 +1537,7 @@ fn collapse_from_open_drawer_shrinks_then_orders_out_after_one_draw() {
     r.open_drawer();
     r.ops.log.borrow_mut().clear();
     r.collapse();
-    assert_eq!(r.log(), ["resize", "size_reported", "after"]);
+    assert_eq!(r.log(), ["conceal", "resize", "size_reported", "after"], "off the screen before the shrink");
     assert_eq!(r.last_resize(), rest);
     assert_eq!(r.ops.outs.get(), 0, "the shrink is drawn first");
     r.frame.after_render();
@@ -1539,12 +1581,12 @@ fn hide_from_open_drawer_orders_out_once_after_the_shrink_lands() {
     r.ctl.history.on_hide();
     r.collapse();
     r.frame.after_render();
-    assert_eq!(r.log(), ["resize"], "one shrink, in flight");
+    assert_eq!(r.log(), ["resize", "conceal"], "one shrink, in flight, and off the screen before it lands");
     assert_eq!(r.ops.outs.get(), 0, "not before the shrink lands");
     r.ops.flush();
     r.frame.before_render();
     r.frame.after_render();
-    assert_eq!(r.log(), ["resize", "size_reported", "after", "order_out"]);
+    assert_eq!(r.log(), ["resize", "conceal", "size_reported", "after", "order_out"]);
     assert_eq!(r.last_resize(), rest);
     mock(200);
     assert_eq!(r.ops.outs.get(), 1);

@@ -67,6 +67,9 @@ pub trait WindowOps {
     fn adopt_frame(&self);
     fn invalidate_shadow(&self);
     fn work_area(&self, card: Rect) -> Option<Rect>;
+    /// Takes the window off the screen at once but leaves it ordered in, so it still draws: a hide's last frame, drawn
+    /// unseen, is what the next show starts from. The next show brings it back.
+    fn conceal(&self);
     fn order_out(&self);
 }
 
@@ -300,8 +303,6 @@ pub struct FrameCtl {
     /// The glide rested on a shrink and the window is letting go: `base-shown` stays on the new height until the
     /// resize lands (content and geometry go out together, `publish(true)`); then the card follows its content.
     glide_landing: Cell<bool>,
-    /// The last rendered frame had the frame last asked for (false from a resize until a frame is drawn after it).
-    drawn: Cell<bool>,
     /// The hide's `done`, waiting for the collapse to be drawn (or the fallback timer).
     collapse: RefCell<Option<Box<dyn FnOnce()>>>,
     collapse_timer: slint::Timer,
@@ -359,7 +360,6 @@ impl FrameCtl {
             settle: Cell::new(cfg.settle.rules()),
             glide_timer: slint::Timer::default(),
             glide_landing: Cell::new(false),
-            drawn: Cell::new(true),
             collapse: RefCell::new(None),
             collapse_timer: slint::Timer::default(),
         })
@@ -649,13 +649,17 @@ impl FrameCtl {
         });
     }
 
-    /// Hides once the window is back at rest: every claim is released (the content has already closed, so this is a
-    /// shrink), and `done` runs once that frame has been drawn, or after `COLLAPSE_FALLBACK`. At once when the window
-    /// is at rest and drawn. A show before then calls `cancel_collapse`.
+    /// Hides: the window leaves the screen at once (`WindowOps::conceal`), every claim is released (the content has
+    /// already closed, so this is a shrink), and `done` runs once a frame has been drawn after it with nothing pending,
+    /// or after `COLLAPSE_FALLBACK`. That frame holds what the hide clears in this turn (the editor), so the next show
+    /// starts from it, never from the text the panel left with. A show before then calls `cancel_collapse`.
     pub fn collapse_then(&self, done: impl FnOnce() + 'static) {
         if !self.sizing() {
             done();
             return;
+        }
+        if let Some(ops) = self.ops() {
+            ops.conceal();
         }
         self.popup_timer.stop();
         self.search_timer.stop();
@@ -674,11 +678,6 @@ impl FrameCtl {
             st.sizer.release_all();
         });
         drop(stale);
-        let landed = self.s.borrow().as_ref().is_none_or(|st| st.pending.is_none());
-        if landed && self.drawn.get() {
-            done();
-            return;
-        }
         crate::dlog!("collapse: done once the rest frame is drawn");
         *self.collapse.borrow_mut() = Some(Box::new(done));
         let me = self.me.clone();
@@ -688,6 +687,10 @@ impl FrameCtl {
                 me.finish_collapse();
             }
         });
+        // At rest nothing else may ask for one.
+        if let Some(ui) = self.ui.upgrade() {
+            ui.window().request_redraw();
+        }
     }
 
     /// A show during the collapse: its `done` never runs.
@@ -1200,7 +1203,6 @@ impl FrameCtl {
                 run(ready);
             }
             Then::Resize(frame, gen) => {
-                self.drawn.set(false);
                 self.publish(false);
                 crate::dlog!("resize {frame:?} (gen {gen})");
                 let me = self.me.clone();
@@ -1328,11 +1330,8 @@ impl FrameCtl {
     /// collapsed frame finishes once it has been drawn.
     pub fn after_render(&self) {
         let Some(ops) = self.ops() else { return };
-        if self.s.borrow().as_ref().is_none_or(|st| st.pending.is_none()) {
-            self.drawn.set(true);
-            if self.collapse.borrow().is_some() {
-                self.finish_collapse();
-            }
+        if self.s.borrow().as_ref().is_none_or(|st| st.pending.is_none()) && self.collapse.borrow().is_some() {
+            self.finish_collapse();
         }
         let Some(ui) = self.ui.upgrade() else { return };
         let grown = self.s.borrow().as_ref().is_some_and(|st| st.sizer.is_grown());

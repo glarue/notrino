@@ -452,6 +452,7 @@ impl PanelHost {
     /// Shows the window as `frame` (placement units): one `setFrame:` while it is still hidden, then to the front.
     pub fn show_at(&self, frame: Rect) {
         set_own_frame(&self.win, ns_rect(frame, main_h(self.mtm)));
+        self.unconceal(); // a show during a hide's last frame (`WindowOps::conceal`)
         // Our app is never activated (non-activating panel, Accessory launch), so a plain makeKeyAndOrderFront
         // orders the window behind the active app's windows. Bring it to the front regardless, then take key.
         self.win.orderFrontRegardless();
@@ -469,8 +470,15 @@ impl PanelHost {
         placement_rect(self.win.frame(), main_h(self.mtm))
     }
 
+    /// Orders the window out, back to opaque and clickable for its next show (`WindowOps::conceal`).
     pub fn hide(&self) {
         self.win.orderOut(None);
+        self.unconceal();
+    }
+
+    fn unconceal(&self) {
+        self.win.setAlphaValue(1.0);
+        self.win.setIgnoresMouseEvents(false);
     }
 
     pub fn set_behavior(&self, b: WindowBehavior) {
@@ -579,8 +587,15 @@ impl WindowOps for PanelHost {
         placement::display_for_rect(&ds, &card).map(|i| ds[i].work)
     }
 
+    /// Fully transparent and click-through: off the screen at once while AppKit still displays it (`show_at` and
+    /// `hide` undo it).
+    fn conceal(&self) {
+        self.win.setAlphaValue(0.0);
+        self.win.setIgnoresMouseEvents(true);
+    }
+
     fn order_out(&self) {
-        self.win.orderOut(None);
+        self.hide();
     }
 }
 

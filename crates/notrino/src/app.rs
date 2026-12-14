@@ -1169,6 +1169,9 @@ impl WindowOps for SeeThroughOps {
     fn work_area(&self, card: Rect) -> Option<Rect> {
         self.0.work_area(card)
     }
+    fn conceal(&self) {
+        self.0.conceal()
+    }
     fn order_out(&self) {
         self.0.order_out()
     }
@@ -2064,6 +2067,9 @@ impl Ctl {
         // drops only the show's own.
         self.st.shots.clear();
         self.st.show_ctx.clear();
+        // The panel as the hide left it, drawn unseen before the window orders out (`FrameCtl::collapse_then`): the next
+        // show starts from that frame, never from the text the panel left with.
+        self.render_all();
     }
 
     /// Before a hide (`Host::release`): writes the panel's own text where the hide can't lose it, and says whether it
