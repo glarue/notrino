@@ -113,17 +113,14 @@ impl Toaster {
     /// notice must be seen with the icon switched off), as does any toast that comes while the icon is held; the hold
     /// ends when the latest toast ends, whatever its kind, unless a line is pinned. The pinned line shows again then.
     ///
-    /// With a pulse, a plain save (`Notice::Saved`) shows no text: it ends the toast showing now, as its time running
-    /// out would, and plays the pulse (again, from its start, if it is playing), leaving a pinned line as it is. It
-    /// never holds the icon on. Any other notice stops the pulse. Without one, a plain save is a success like any other.
+    /// With a pulse, a plain save (`Notice::Saved`) only plays the pulse (again, from its start, if it is playing): it
+    /// sets no text and never holds the icon on, and it leaves a toast showing now to its own time and hold, as it
+    /// leaves a pinned line. (Ending a warning that holds a switched-off icon on would take the icon away, the warning
+    /// mid-read and the pulse with it.) Any other notice stops the pulse. Without one, a plain save is a success like
+    /// any other.
     pub fn show(&self, n: &Notice) {
         let inner = &self.inner;
         if let (Notice::Saved, Some(pulse)) = (n, &inner.pulse) {
-            if inner.toast.get() {
-                // The ended toast's timer is a no-op now.
-                let gen = inner.gens.borrow_mut().show();
-                inner.expire(gen);
-            }
             pulse.play();
             return;
         }
@@ -257,15 +254,22 @@ mod tests {
         assert!(holds.borrow().is_empty(), "a pulse never holds the icon on");
     }
 
+    /// A warning on a switched-off icon holds it on: a save mid-read must not end it (the icon would go, and with it the
+    /// warning and the pulse).
     #[test]
-    fn a_save_ends_a_text_toast() {
-        let (t, holds, _) = toaster();
+    fn a_save_leaves_a_text_toast_to_its_own_time() {
+        let (t, holds, pulses) = toaster();
         t.show(&Notice::Degraded("x".into()));
         assert_eq!((t.text().as_deref(), holds.borrow().clone()), (Some("x"), vec![true]));
+        pulses.borrow_mut().clear();
         t.show(&Notice::Saved);
-        assert_eq!((t.text(), holds.borrow().clone()), (None, vec![true, false]), "the toast and its hold end");
-        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(DEGRADED_MS + 100));
-        assert_eq!((t.text(), holds.borrow().clone()), (None, vec![true, false]), "the ended toast's timer changes nothing");
+        assert_eq!(*pulses.borrow(), ["play"], "the pulse plays");
+        assert_eq!((t.text().as_deref(), holds.borrow().clone()), (Some("x"), vec![true]), "the toast and its hold stay");
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(DEGRADED_MS - 100));
+        assert_eq!((t.text().as_deref(), holds.borrow().clone()), (Some("x"), vec![true]), "for the toast's whole time");
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+        assert_eq!((t.text(), holds.borrow().clone()), (None, vec![true, false]), "then they end on its timer");
+        assert_eq!(*pulses.borrow(), ["play"]);
     }
 
     #[test]
@@ -284,9 +288,10 @@ mod tests {
         t.show(&Notice::Saved);
         t.show(&Notice::Degraded("x".into()));
         assert_eq!(*pulses.borrow(), ["play", "stop"]);
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(DEGRADED_MS + 100)); // the toast ends
         t.show(&Notice::Saved);
         t.pin(Some("w"));
-        assert!(pulses.borrow().ends_with(&["play", "stop"]), "{:?}", pulses.borrow());
+        assert_eq!(*pulses.borrow(), ["play", "stop", "play", "stop"]);
         assert_eq!(t.text().as_deref(), Some("w"), "a pin during a pulse shows at once");
     }
 

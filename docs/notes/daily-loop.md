@@ -99,13 +99,18 @@ Wording and keys follow the app and the other checklists. Where a key isn't sett
 ## 0.1.1 — unreleased
 - [ ] With the panel low on the screen, press ⌥↑ and click a note with a photo: the card glides one way to the note's height as the list closes, with no pop or spring-back. Press Esc: it glides back as the list reopens.
 - [ ] Drag the panel up against the menu bar and do the same: both edges glide, each one way, with no pop or spring-back, and Esc glides it back.
+- [ ] Still against the menu bar, repeat with a short list (a notes folder with two or three notes): the card grows up to the menu bar first and then down, never jumping, and Esc glides it back the same way.
+- [ ] Still against the menu bar, open the photo note from search (⌘F, type, click its row), then press Esc: the card glides each way with no jump, and its top never goes behind the menu bar.
 - [ ] In the panel, type lines until the editor needs more room: the card grows at once with each line, no glide.
 - [ ] Turn on Reduce Motion (System Settings ▸ Accessibility ▸ Display) and open the photo note from the list again: the card takes the note's height at once.
 - [ ] In scrollback (⌥↑), a note with a screenshot shows a camera at the end of its row, a note with an attached picture shows a picture glyph, and a note with both shows the camera then the picture, each 12 px and dim.
 - [ ] Dismiss a draft that has an attached picture and no screenshot: its row shows the picture glyph only.
 - [ ] In Browse with thumbnails off, a note whose pictures are all screenshots shows the camera as its row's mark; one with an attached picture shows the picture glyph.
+- [ ] Update from 0.1.0 with notes that have screenshots and attached pictures: on the first launch, scrollback shows the camera and picture glyphs at once, with no rebuild asked for (the index upgrades itself).
 - [ ] Save a new note (⌘↩) in a light menu bar, then in a dark one: no text shows beside the icon, and a small green dot fades in and out over the mark's bottom dot, in about a second.
 - [ ] Save twice quickly: the pulse starts over with the second save.
 - [ ] Append to a note, and make a save fail (or lose its screenshot): "Added to …" and the error still show as text beside the icon.
+- [ ] Make a save lose its screenshot, and while its line shows beside the icon, save another note: the line stays for its full time and the dot pulses. Again with Show menu-bar icon off (Settings ▸ General): the icon shows for the line, stays through the second save with the pulse, and goes only when the line ends.
 - [ ] With Reduce Motion on (System Settings ▸ Accessibility ▸ Display), save a note: the green dot shows at once for the same time, then goes, without fading.
+- [ ] Do the same with System Settings' Reduce Motion off and the app's own on (Settings ▸ Motion and lists ▸ Reduce motion: On): the dot shows without fading. Set it to Off with the system's on: the dot fades.
 - [ ] With a line pinned on the icon (drafts waiting in memory), save a note: the line stays, and the pulse sits over the mark's dot, not over the text.
