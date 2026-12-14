@@ -3529,7 +3529,7 @@ dependencies = [
 
 [[package]]
 name = "notrino"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3571,7 +3571,7 @@ dependencies = [
 
 [[package]]
 name = "notrino-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",

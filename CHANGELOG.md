@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 — unreleased
+## 0.1.1 — 2026-12-14
 
 - Opening a note with a picture grows the panel smoothly, without a jump.
 - Scrollback shows whether a note has a screenshot, an attached picture, or both.
