@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — unreleased
+## 0.1.0 — 2026-12-13
 
 - The first public release of Nōtrino.
 - Install from the DMG or with Homebrew (`brew install --cask glarue/tap/notrino`).
