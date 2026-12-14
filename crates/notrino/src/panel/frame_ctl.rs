@@ -30,7 +30,9 @@
 //! glides once it has the room; a shrink glides first, and once it rests the window lets go (`glide_cap` is the safety
 //! net), the card holding its old grant until that resize lands. While it glides every height change retargets it; at
 //! rest a change (typing) resizes at once. A drawer covered while it closes keeps the room it had through such a
-//! change, so it never steps down mid-close.
+//! change, so it never steps down mid-close. Near the menu bar R9 moves a taller rest down in one step; the gliding card
+//! sits where a rest of the height it shows would (`rest-shift` bounds its lift), so it takes the room above first and
+//! then moves its bottom, and a shrink the reverse.
 //!
 //! Until `attach`, every method is a no-op and the UI keeps its mode-P defaults. Main thread only.
 use std::cell::{Cell, RefCell};
@@ -221,6 +223,8 @@ impl State {
 /// The window-local values the card binding needs.
 struct Geometry {
     rest_bottom: f64,
+    /// How far R9 moved the rest down from its anchor: a gliding card is lifted by up to this.
+    rest_shift: f64,
     room_above: f64,
     /// Room above the rest inside the window, what the push measures against: the screen room, or less once a drag
     /// moved a pushed window down (the card keeps its place in it).
@@ -1274,6 +1278,7 @@ impl FrameCtl {
             let (above, below) = st.rooms();
             let geo = Geometry {
                 rest_bottom: (st.sizer.rest().bottom - st.requested.y) as f64,
+                rest_shift: (st.sizer.rest().bottom - st.anchor).max(0) as f64,
                 room_above: above as f64,
                 push_room: above.min(st.sizer.rest().top - st.requested.y).max(0) as f64,
                 room_below: below as f64,
@@ -1309,6 +1314,7 @@ impl FrameCtl {
         }
         if let Some(g) = geo {
             ui.set_rest_bottom(g.rest_bottom as f32);
+            ui.set_rest_shift(g.rest_shift as f32);
             ui.set_room_above(g.room_above as f32);
             ui.set_push_room(g.push_room as f32);
             ui.set_room_below(g.room_below as f32);

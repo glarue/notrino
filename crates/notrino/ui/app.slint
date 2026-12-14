@@ -85,6 +85,9 @@ export component PanelWindow inherits Window {
     // card bottom-anchored in a fixed window, nothing pushed.
     // The rest card's bottom edge in the window.
     in property <length> rest-bottom: root.height;
+    // How far the rest sits below its remembered bottom edge (R9: `rest_in_work` moved it down to keep its top on the
+    // screen).
+    in property <length> rest-shift: 0px;
     // Screen space above / below the rest card (its edge to the display's work area). Large = unconstrained.
     in property <length> room-above: 100000px;
     in property <length> room-below: 100000px;
@@ -121,13 +124,17 @@ export component PanelWindow inherits Window {
     // its new content shows empty editor space, the footer at the bottom.
     in property <length> base-shown: -1px;
     out property <length> base-h: root.base-shown < 0px ? min(root.base-want, root.base-granted) : min(root.base-granted, root.base-shown);
-    // The card's top in the window: the rest card stays on the rest, pushed down by what overflows the room above;
-    // what sits above it (the drawer, the results unless they are below) grows upward.
-    out property <length> card-top: root.rest-bottom + root.push - (root.card-h - root.below-h);
+    // While the card glides it sits where a rest of the height it shows would (R9): on the remembered bottom edge,
+    // moved down only as far as its top needs. So the rest's own shift, which comes in one step with the window, never
+    // shows: a growth takes the room above first and then moves the bottom, and a shrink the reverse.
+    property <length> lift: root.base-shown < 0px ? 0px : clamp(root.base-granted - root.base-h, 0px, root.rest-shift);
+    // The card's top in the window: the rest card stays on the rest (lifted while it glides), pushed down by what
+    // overflows the room above; what sits above it (the drawer, the results unless they are below) grows upward.
+    out property <length> card-top: root.rest-bottom - root.lift + root.push - (root.card-h - root.below-h);
     // The ceiling handoff. The Rust twin is `sizer::push_knee`; keep the two identical. `push-room` is the room above
     // the rest, so what overflows it is measured from the rest's height: while the card glides that is `base-granted`
-    // (the rest the window holds), not the shorter card it shows.
-    property <length> over: root.card-h - root.below-h - (root.base-shown < 0px ? root.base-h : root.base-granted) - root.push-room;
+    // (the rest the window holds), not the shorter card it shows, less its lift.
+    property <length> over: root.card-h - root.below-h - (root.base-shown < 0px ? root.base-h : root.base-granted - root.lift) - root.push-room;
     property <length> over-shut: root.over - root.drawer-h;
     property <length> over-open: root.over-shut + root.list-view-h;
     // While the card glides the push is the hard clamp (the twin with `knee` 0): the knee rounds the drawer's own

@@ -122,8 +122,17 @@ fn rig(mode: Mode, rest: impl FnOnce(&PanelWindow) -> Rect) -> Rig {
     rig_with(mode, rest, None)
 }
 
+/// As `rig`, with `notes` notes in the history (a short list, or none).
+fn rig_notes(mode: Mode, rest: impl FnOnce(&PanelWindow) -> Rect, notes: i64) -> Rig {
+    rig_full(mode, rest, None, notes)
+}
+
 /// As `rig`, with a `FrameCtl` built from `cfg` in place of the app's.
 fn rig_with(mode: Mode, rest: impl FnOnce(&PanelWindow) -> Rect, cfg: Option<MotionConfig>) -> Rig {
+    rig_full(mode, rest, cfg, 30)
+}
+
+fn rig_full(mode: Mode, rest: impl FnOnce(&PanelWindow) -> Rect, cfg: Option<MotionConfig>, notes: i64) -> Rig {
     let (d, ui, ctl) = wired();
     let frame = match cfg {
         None => ctl.frame.clone(),
@@ -144,7 +153,7 @@ fn rig_with(mode: Mode, rest: impl FnOnce(&PanelWindow) -> Rect, cfg: Option<Mot
         }
     };
     let base = chrono::Local::now().fixed_offset() - chrono::Duration::seconds(40);
-    for i in 0..30 {
+    for i in 0..notes {
         let r = service::save_logic(&ctl.st, &format!("note {i}"), None, false, &[], base + chrono::Duration::seconds(i)).unwrap();
         service::index_saved(&ctl.st, &r.rel);
     }
@@ -2182,7 +2191,7 @@ fn close_and_watch(r: &Rig, ms: f64) -> (Vec<f32>, Option<usize>) {
 fn closing_the_note_glides_down_then_lets_the_window_go() {
     let r = rig(Mode::Deferred, natural(500));
     r.open_drawer();
-    let open = card_edges(&r);
+    let (open, open_frame) = (card_edges(&r), r.ops.frame());
     r.open_column_note();
     r.edges_over(1500.0);
     let n = r.grown();
@@ -2196,6 +2205,7 @@ fn closing_the_note_glides_down_then_lets_the_window_go() {
     assert!(bases.len() > n, "the window changed");
     assert_eq!(*bases.last().unwrap(), r.ui.get_base_want(), "the last resize came once the glide had rested on the new height: {bases:?}");
     assert_eq!(r.ui.get_base_shown(), -1.0, "and once it landed, the card follows its content");
+    assert_eq!(r.last_resize(), open_frame, "the window as it was with the list open");
 }
 
 /// Near the menu bar the closing note's rest moves (`rest_in_work` shifted it down): the window lets go with a resize
@@ -2215,6 +2225,87 @@ fn closing_the_note_near_the_menu_bar_glides_both_edges_one_way() {
     assert!(step <= 40.0, "no jump: a step of {step} px: {edges:?}");
     assert_eq!(card_edges(&r), open, "note closed, list open: the card as it was");
     assert_eq!(r.ui.get_base_shown(), -1.0, "the card follows its content again");
+}
+
+/// The card's edges on screen after each of `ms` of frames, checking the window holds the card on each.
+fn edges_held(r: &Rig, ms: f64) -> Vec<(f32, f32)> {
+    let end = r.t.get() + ms;
+    let mut seen = vec![];
+    while r.t.get() < end {
+        r.ops.flush();
+        r.frame();
+        let (top, h) = (r.ui.get_card_top(), r.ui.get_card_h());
+        assert!(top >= -0.01 && top + h <= r.window_h() + 0.01, "frame {}: the window holds the card: {top} + {h} in {}", seen.len(), r.window_h());
+        seen.push(card_edges(r));
+    }
+    seen
+}
+
+/// Near the menu bar (room above 100) with `notes` notes, the list open or not: the column note gains more than the
+/// room above, so its rest shifts down (`rest_in_work`). What one open and one Esc show: the card's edges from before
+/// each, and the card and the window before the open.
+struct NearTheBar {
+    opening: Vec<(f32, f32)>,
+    closing: Vec<(f32, f32)>,
+    before: ((f32, f32), Rect),
+    r: Rig,
+}
+
+fn near_the_bar(notes: i64, list: bool) -> NearTheBar {
+    let r = rig_notes(Mode::Deferred, natural(125), notes);
+    if list {
+        r.open_drawer();
+    }
+    let before = (card_edges(&r), r.ops.frame());
+    let mut opening = vec![card_edges(&r)];
+    r.open_column_note();
+    opening.extend(edges_held(&r, 1500.0));
+    let rest = r.frame.rest();
+    assert_eq!((rest.y, r.ui.get_base_h()), (WORK.y, r.ui.get_base_want()), "the rest is on the menu bar, the note's height reached");
+    assert!(rest.y + rest.h > 125 + 240, "the note's rest shifted down: {rest:?}");
+    let mut closing = vec![card_edges(&r)];
+    r.close_note();
+    closing.extend(edges_held(&r, 1500.0));
+    NearTheBar { opening, closing, before, r }
+}
+
+/// Both edges one way, no step past 40 px.
+fn glides_one_way(edges: &[(f32, f32)], what: &str) {
+    let (top, bottom) = (tops(edges), bottoms(edges));
+    let step = one_way(&top, &format!("{what}: the top")).max(one_way(&bottom, &format!("{what}: the bottom")));
+    assert!(step <= 40.0, "{what}: no pop: a step of {step} px: {edges:?}");
+}
+
+/// The rest's shift down used to land in one frame while only the height glided: the bottom popped by it, and the top
+/// popped down and glided back up (a full list's push hid it).
+#[test]
+fn near_the_menu_bar_a_short_list_opens_a_note_one_way() {
+    let n = near_the_bar(3, true);
+    glides_one_way(&n.opening, "opening");
+}
+
+#[test]
+fn near_the_menu_bar_a_short_list_closes_a_note_one_way() {
+    let n = near_the_bar(3, true);
+    glides_one_way(&n.closing, "closing");
+    assert_eq!(n.r.ui.get_view(), 1, "back on the list");
+    assert_eq!((card_edges(&n.r), n.r.ops.frame()), n.before, "the card and the window as they were with the list open");
+    assert_eq!(n.r.ui.get_base_shown(), -1.0, "the card follows its content again");
+}
+
+#[test]
+fn near_the_menu_bar_with_no_list_a_note_opens_one_way() {
+    let n = near_the_bar(30, false);
+    glides_one_way(&n.opening, "opening");
+}
+
+#[test]
+fn near_the_menu_bar_with_no_list_a_note_closes_one_way() {
+    let n = near_the_bar(30, false);
+    glides_one_way(&n.closing, "closing");
+    assert_eq!(n.r.ui.get_view(), 0, "back on Compose");
+    assert_eq!((card_edges(&n.r), n.r.ops.frame()), n.before, "the card and the window as they were");
+    assert_eq!(n.r.ui.get_base_shown(), -1.0, "the card follows its content again");
 }
 
 /// Esc on a note opened over Compose (no list): the card glides down to the compose card, then the window lets go.
