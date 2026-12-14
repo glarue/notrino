@@ -165,6 +165,7 @@ fn add_first_line_md(tx: &Transaction) -> Result<()> {
 /// 9 → 10: `notes.picture_kinds`, made from each row's stored `body` and path (no file is read), in batches.
 fn add_picture_kinds(tx: &Transaction) -> Result<()> {
     tx.execute_batch("ALTER TABLE notes ADD COLUMN picture_kinds INT NOT NULL DEFAULT 0")?;
+    // Kinds are non-empty only when attachments are, so the rest keep 0.
     let mut last = 0_i64;
     loop {
         let rows: Vec<(i64, String, String)> = {
@@ -3771,6 +3772,65 @@ mod tests {
         }
         assert_eq!(first_md(&old), "Real **title**");
         assert_eq!(first_md(&old), first_md(&fresh), "as a fresh index stores it");
+    }
+
+    /// Schema 9's `notes` columns, as they were (`NOTES_5`).
+    const NOTES_9: &str = "
+        id TEXT PRIMARY KEY, rel_path TEXT UNIQUE NOT NULL, created TEXT NOT NULL,
+        created_sort TEXT NOT NULL, updated TEXT, first_line TEXT NOT NULL,
+        has_attachments INT NOT NULL DEFAULT 0, ocr_pending INT NOT NULL DEFAULT 0,
+        copy_of TEXT, mtime_ns INTEGER NOT NULL DEFAULT 0, ctime_ns INTEGER NOT NULL DEFAULT 0,
+        size INTEGER NOT NULL DEFAULT 0,
+        app TEXT, bundle TEXT, window TEXT,
+        proj_key TEXT NOT NULL DEFAULT '', name_key TEXT NOT NULL DEFAULT '',
+        day TEXT NOT NULL DEFAULT '', body TEXT NOT NULL DEFAULT '',
+        conflict_copy INT NOT NULL DEFAULT 0, downloading INT NOT NULL DEFAULT 0,
+        first_line_md TEXT NOT NULL DEFAULT ''";
+
+    /// An index from schema 9 gains `picture_kinds` in place, from each row's stored body and path: every row ends with
+    /// the kinds a fresh index of the same notes stores, the broken-front-matter and stand-in rows among them.
+    #[test]
+    fn an_index_at_nine_upgrades_to_ten_filling_the_picture_kinds() {
+        use crate::note::PictureKinds;
+        let at = dt("2026-11-18T12:00:00-08:00");
+        let lenient = |rel: &str, text: &str| crate::note::parse_note_lenient(Path::new(rel), text, at);
+        let parsed = vec![
+            lenient("shot.md", "a\n\n![screenshot 09:00](shot.assets/s.png)\n"),
+            lenient("pic.md", "b\n\n![](pic.assets/p.png)\n"),
+            lenient("both.md", "c\n\n![screenshot 09:00](both.assets/s.png)\n![](both.assets/p.png)\n"),
+            lenient("none.md", "d\n"),
+            lenient("hand.md", "e\n\n![shot of it](hand.assets/x.png)\n"),
+            lenient("bad.md", "---\nid: [unclosed\n---\nReal\n\n![screenshot 09:00](bad.assets/s.png)\n"),
+            crate::note::stand_in_note(Path::new("0942-grocery-list.md"), at.into()),
+        ];
+        let d = tempfile::tempdir().unwrap();
+        let fill = |p: &Path, version: Option<(i64, &str)>| {
+            let mut ix = Index::open(p).unwrap();
+            for n in &parsed {
+                ix.upsert(n, "").unwrap();
+            }
+            if let Some((v, columns)) = version {
+                as_version(&ix, v, columns);
+            }
+        };
+        let kinds = |p: &Path| -> Vec<(String, PictureKinds)> {
+            let ix = Index::open(p).unwrap();
+            let mut v: Vec<_> = ix.recent(None, 20).unwrap().into_iter().map(|n| (n.rel_path.to_string_lossy().into_owned(), n.picture_kinds)).collect();
+            v.sort_by(|a, b| a.0.cmp(&b.0));
+            v
+        };
+        let (fresh, old) = (d.path().join("fresh.db"), d.path().join("old.db"));
+        fill(&fresh, None);
+        fill(&old, Some((9, NOTES_9)));
+        let up = kinds(&old);
+        assert_eq!(up, kinds(&fresh), "as a fresh index stores them");
+        let of = |rel: &str| up.iter().find(|(p, _)| p == rel).unwrap().1;
+        let (shot, pic) = (PictureKinds { shot: true, picture: false }, PictureKinds { shot: false, picture: true });
+        assert_eq!(
+            [of("shot.md"), of("pic.md"), of("both.md"), of("none.md"), of("hand.md"), of("bad.md")],
+            [shot, pic, PictureKinds { shot: true, picture: true }, PictureKinds::default(), pic, shot]
+        );
+        assert_eq!(of("0942-grocery-list.md"), PictureKinds::default());
     }
 
     #[test]

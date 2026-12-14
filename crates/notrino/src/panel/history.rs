@@ -596,7 +596,6 @@ mod tests {
         assert_eq!(texts, ["other", "same · copy"]);
     }
 
-    /// A row keeps its first line's Markdown beside its plain text: a note's from the index, a draft's from its text.
     /// A row's glyphs follow the note's kinds; a draft's follow its screenshot and its pictures.
     #[test]
     fn a_row_shows_each_kind_of_picture() {
@@ -610,6 +609,7 @@ mod tests {
         assert_eq!(kinds, [(true, true), (false, true)], "the draft has a picture and no screenshot");
     }
 
+    /// A row keeps its first line's Markdown beside its plain text: a note's from the index, a draft's from its text.
     #[test]
     fn a_row_keeps_its_first_lines_markdown() {
         let mut h = History::new();
