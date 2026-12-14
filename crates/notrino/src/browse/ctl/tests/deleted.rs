@@ -603,18 +603,35 @@ fn empty_whose_result_never_comes_back_lets_go() {
     let rx = hopped(&r);
     delete_trip(&r);
     on(&r, Page::Deleted);
-    let (late, promise) = crate::io_worker::Late::promised();
-    r.b.empty_runs(late);
+    let land = r.b.empty_runs();
     click_restore(&r);
     assert!(!root.join("trip.md").exists(), "nothing while it runs");
     // Dropped where the copy thread would drop it.
-    std::thread::spawn(move || drop(promise)).join().unwrap();
+    std::thread::spawn(move || drop(land)).join().unwrap();
     let d = rx.recv_timeout(LAND).expect("let go through the hop");
     d(&r.b);
     settle(&r);
     assert_eq!(line(&r), (String::new(), false, String::new()), "no line: nothing landed");
     click_restore(&r);
     assert!(root.join("trip.md").exists());
+}
+
+/// Empty whose job ends before the window goes on (the copy thread outran it) still lands through the hop, from the
+/// copy thread, as one that ends later does: not here, at once.
+#[test]
+fn empty_that_ends_first_still_lands_through_the_hop() {
+    let (_d, _root, r, hooks) = trash_rig(trip_and_other);
+    let rx = hopped(&r);
+    delete_trip(&r);
+    on(&r, Page::Deleted);
+    r.st.copies.ends_first();
+    empty_yes(&r);
+    assert!(r.b.emptying.get(), "it waits for the hop");
+    let d = rx.recv_timeout(LAND).expect("Empty landed through the hop");
+    d(&r.b);
+    settle(&r);
+    assert!(!r.b.emptying.get());
+    assert_eq!(hooks.in_trash().len(), 1, "moved to the Trash");
 }
 
 /// Empty asked for while a row's Restore is done and the page still lists it leaves that row's entry as it is (here

@@ -120,7 +120,7 @@ impl BrowseCtl {
     /// Rename takes `name` for the tag `key`: the block being edited is finished first (`commit_then`; until it is,
     /// nothing is renamed), and a delete waiting for its Undo commits now (`commit_trash`, as another delete does: a
     /// rename rewriting its note would change its stamp, and the delete would keep it). Then `rename_tag_logic` runs on
-    /// the copy thread (`run_on_copy_thread_as`, as `Op::RenameTag`) once the I/O worker has run that commit
+    /// the copy thread (`copy_run`, as `Op::RenameTag`) once the I/O worker has run that commit
     /// (`wait_for_io_sent`), and nothing waits for it. It counts the notes it
     /// has done, out of the field's count (`touched`) until it counts them itself, and the next tick puts that on the
     /// line (`rename_tick`: a short rename lands first, with no count shown); it lands through the hop
@@ -145,13 +145,13 @@ impl BrowseCtl {
             service::wait_for_io_sent(&st);
             rename_tag_logic(&st, &k, &name, &p)
         };
-        let run = service::run_on_copy_thread_as(&self.st, Op::RenameTag, job);
-        match run {
+        match service::copy_run(&self.st, Op::RenameTag) {
             Err(e) => self.rename_landed(&old, &new_key, Err(e)),
-            Ok(late) => {
+            Ok(copy) => {
                 *self.renaming.borrow_mut() = Some(progress.clone());
                 let hop = self.hop();
-                late.then(move |r| {
+                // Landing from the copy thread however soon it ends (`run_then`).
+                copy.run_then(job, move |r| {
                     hop(Box::new(move |b: &BrowseCtl| {
                         // Its own count: another rename sent after it may still be running.
                         let mut renaming = b.renaming.borrow_mut();

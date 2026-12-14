@@ -44,15 +44,40 @@ type Job = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 pub struct CopyThread {
     tx: Mutex<Option<mpsc::Sender<Job>>>,
+    /// Tests: `send` returns only once its job has run (`ends_first`).
+    #[cfg(test)]
+    ends_first: std::sync::atomic::AtomicBool,
 }
 
 impl CopyThread {
     /// Runs `job` on the thread after the jobs sent before it. A job's panic is logged by the panic hook, and the thread
     /// goes on.
     pub fn send(&self, job: impl FnOnce() + Send + 'static) {
+        #[cfg(test)]
+        if self.ends_first.load(std::sync::atomic::Ordering::Relaxed) {
+            let (ran, done) = mpsc::channel::<()>();
+            self.send_job(Box::new(move || {
+                job();
+                let _ = ran.send(());
+            }));
+            // A job that panicked drops `ran`: this returns then too.
+            let _ = done.recv();
+            return;
+        }
+        self.send_job(Box::new(job));
+    }
+
+    fn send_job(&self, job: Job) {
         let mut tx = self.tx.lock().unwrap_or_else(|e| e.into_inner());
         // Never `Err`: the thread runs as long as its sender, and a job's panic never ends it.
-        let _ = tx.get_or_insert_with(start_copy_thread).send(Box::new(job));
+        let _ = tx.get_or_insert_with(start_copy_thread).send(job);
+    }
+
+    /// Tests: from now on, `send` returns only once its job has run there, as when the copy thread outruns the window
+    /// (whatever the window does next, the job has ended). Only for jobs that end without the test's help.
+    #[cfg(test)]
+    pub(crate) fn ends_first(&self) {
+        self.ends_first.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

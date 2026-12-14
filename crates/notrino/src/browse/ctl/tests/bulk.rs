@@ -386,6 +386,19 @@ fn cmd_z_under_the_bulk_undo_line_undoes_the_change_not_the_delete_under_it() {
     assert_eq!(status(&r).0, "Undone in 1 note");
 }
 
+/// A bulk change whose run ends before the window goes on (the copy thread outran it) still lands through the hop.
+#[test]
+fn a_bulk_change_that_ends_first_still_lands_through_the_hop() {
+    let (_d, root, r) = edit_rig(three);
+    let rx = hops(&r);
+    r.st.copies.ends_first();
+    ran(&r, &rx, Page::Day(nov(17)), "Add tag to all 3…", "zq");
+    r.release();
+    settle(&r);
+    assert_eq!(status(&r), ("Added #zq to 3 notes".to_string(), false));
+    assert!(["a.md", "b.md", "c.md"].into_iter().all(|rel| has(&root, rel, "zq")));
+}
+
 /// `a.md` (9:00), `b.md` (8:00) and `c.md` (7:00) on Nov 17, none tagged.
 fn three(root: &Path) {
     note_fm(root, "a.md", "2026-11-17T09:00", &fm(""), "one\n");

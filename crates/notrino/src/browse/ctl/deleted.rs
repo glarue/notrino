@@ -12,7 +12,7 @@
 //! (`recently_deleted::delete_now_logic`), on the I/O worker as `Op::EmptyDeleted`; as it lands (`sent_to_trash`), the
 //! page and the sidebar load again, and a failure is its red line. The ⋯ menu's "Empty Recently Deleted…" asks first
 //! (`ask_empty`: the window's `TrashConfirm`, Return yes and Esc no), and its yes sends every entry there
-//! (`recently_deleted::empty_logic`) on the copy thread (`service::run_on_copy_thread_as`, as `Op::EmptyDeleted`):
+//! (`recently_deleted::empty_logic`) on the copy thread (`service::copy_run`, as `Op::EmptyDeleted`):
 //! however long it takes, nothing waits for it, and other saves aren't held up. As it lands (`emptied`), the page and
 //! the sidebar load again; some moved and some not, the line says how many of each (`emptied_notice`); none moved, a
 //! failure is its red line.
@@ -33,7 +33,6 @@ use crate::browse::deleted;
 use crate::browse::nav::Page;
 use crate::error::{AppError, Cause, Notice, Op, GONE_FROM_RECENTLY_DELETED};
 use crate::fetch::Why;
-use crate::io_worker::Late;
 use crate::recently_deleted::{self, DeletedItem, Emptied};
 use crate::{service, trash_wait};
 
@@ -82,10 +81,10 @@ impl BrowseCtl {
 
     /// The prompt answered (Return or "Move to Trash": yes; Esc, Cancel or a click outside it: no): it closes, and a
     /// yes, on the page still on show, sends every entry to the Trash on the copy thread
-    /// (`recently_deleted::empty_logic`, `service::run_on_copy_thread_as`), but the entries of the rows taken by a
-    /// Restore (`restoring`): nothing waits for it, and no line shows while it runs (`empty_runs`). It lands through
-    /// the hop, as `emptied`. One that never started (a write the notes folder hasn't answered still runs) says so at
-    /// once.
+    /// (`recently_deleted::empty_logic`, `service::copy_run`), but the entries of the rows taken by a Restore
+    /// (`restoring`): nothing waits for it, and no line shows while it runs (`empty_runs`). It lands through the hop,
+    /// from the copy thread however soon it ends (`CopyRun::run_then`), as `emptied`. One that never started (a write
+    /// the notes folder hasn't answered still runs) says so at once.
     pub(super) fn empty_answered(&self, yes: bool) {
         let Some(w) = self.win.upgrade().filter(|w| w.get_confirm_open()) else { return };
         w.set_confirm_open(false);
@@ -95,19 +94,19 @@ impl BrowseCtl {
         let st = self.st.clone();
         let skip: HashSet<PathBuf> = self.restoring.borrow().values().cloned().collect();
         let empty = move || recently_deleted::empty_logic(&st, &skip);
-        match service::run_on_copy_thread_as(&self.st, Op::EmptyDeleted, empty) {
+        match service::copy_run(&self.st, Op::EmptyDeleted) {
             Err(e) => self.emptied(Err(e)),
-            Ok(late) => self.empty_runs(late),
+            Ok(copy) => copy.run_then(empty, self.empty_runs()),
         }
     }
 
-    /// Empty runs on the copy thread, its result to come as `late`: until it lands, Restore, Delete Now and Empty do
-    /// nothing (`emptying`). It lands through the hop, as `emptied`. A result that never comes (its job dropped unrun)
-    /// still lets them go, through the hop too (`EmptyLanding`).
-    pub(super) fn empty_runs(&self, late: Late<Result<Emptied, AppError>>) {
+    /// Empty runs on the copy thread, its result to go to what this gives: until it lands, Restore, Delete Now and
+    /// Empty do nothing (`emptying`). It lands through the hop, as `emptied`. A result that never comes (its job dropped
+    /// unrun) still lets them go, through the hop too (`EmptyLanding`).
+    pub(super) fn empty_runs(&self) -> impl FnOnce(Result<Emptied, AppError>) + Send + 'static {
         self.emptying.set(true);
         let landing = EmptyLanding { hop: Some(self.hop()) };
-        late.then(move |r| landing.land(r));
+        move |r| landing.land(r)
     }
 
     /// Empty landed with `r`. All that was there moved: no line. Some moved and some not: the line says how many of

@@ -583,6 +583,20 @@ fn editing_after_a_rename_leaves_its_result_line() {
     assert_eq!(status(&r), (String::new(), false), "gone once its time is up");
 }
 
+/// A rename whose run ends before the window goes on (the copy thread outran it) still lands through the hop.
+#[test]
+fn a_rename_that_ends_first_still_lands_through_the_hop() {
+    let (_d, root, r) = edit_rig(|root| note_fm(root, "a.md", "2026-11-18T09:00", &fm(""), "#hobby one"));
+    let rx = hops(&r);
+    rename_from_page(&r, "hobby");
+    r.st.copies.ends_first();
+    typed(&r, "art");
+    r.release();
+    key(&r, &[], K::Return);
+    land(&r, &rx);
+    assert_eq!(body(&root, "a.md"), "#art one");
+}
+
 /// A rename runs on the copy thread and nothing waits for it: the next tick shows its progress on the line, kept
 /// through a reload nobody asked for, until it lands, then its result and the new tag's page. Meanwhile other writes
 /// go on: a note it hasn't reached yet is edited and saved at once, and the rename then renames the tag in that text.
@@ -1194,9 +1208,14 @@ fn work_notes(root: &Path) {
 /// `work_notes` on the Tag page `work`, with the app's real I/O worker (its own thread: nothing lands in place), whose
 /// writes not landed 100 ms after they were sent show their stalled line (`timeouts.save`).
 fn pin_rig() -> (tempfile::TempDir, PathBuf, Rig) {
+    pin_rig_saving(Duration::from_millis(100))
+}
+
+/// `pin_rig`, a write's limit `save`.
+fn pin_rig_saving(save: Duration) -> (tempfile::TempDir, PathBuf, Rig) {
     let (d, root, r) = edit_rig_with(work_notes, |st| {
         st.io = crate::io_worker::IoWorker::new();
-        st.timeouts.save = Duration::from_millis(100);
+        st.timeouts.save = save;
     });
     on(&r, Page::Tag("work".into()));
     (d, root, r)
@@ -1217,11 +1236,12 @@ fn pinned(r: &Rig, rel: &str) -> bool {
 /// nothing changed yet. Let go, it lands through the hop: the page loads again with the note pinned.
 #[test]
 fn a_pin_never_waits_and_lands_through_the_hop() {
-    let (_d, root, r) = pin_rig();
+    // A pin that waited would wait out the limit: well past the bound below, however busy the machine.
+    let (_d, root, r) = pin_rig_saving(Duration::from_secs(2));
     let hold = r.st.io.hold();
     let start = Instant::now();
     pin(&r, "b.md");
-    assert!(start.elapsed() < r.st.timeouts.save, "waited {} ms", start.elapsed().as_millis());
+    assert!(start.elapsed() < crate::stall::time_limit(500), "waited {} ms", start.elapsed().as_millis());
     assert_eq!(r.st.io.queued(), 1, "sent");
     assert_eq!(status(&r), (String::new(), false), "no line");
     assert!(!pinned(&r, "b.md"));

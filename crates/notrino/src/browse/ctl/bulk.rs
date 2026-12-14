@@ -301,7 +301,7 @@ impl BrowseCtl {
         }
     }
 
-    /// Sends `job` to the copy thread as `ran`'s op (`run_on_copy_thread_as`), and nothing waits for it. There it
+    /// Sends `job` to the copy thread as `ran`'s op (`copy_run`), and nothing waits for it. There it
     /// starts once the I/O worker has run what was sent to it before (`wait_for_io_sent`: a delete committed first).
     /// It counts the notes it has done under `word`, out of `total` until it counts them itself (`bulk_tick`: a short
     /// run lands first, with no count shown), the ⋯ menu's bulk items off meanwhile; it lands through the hop
@@ -322,16 +322,17 @@ impl BrowseCtl {
             service::wait_for_io_sent(&st);
             Ok(job(&st, &p))
         };
-        match service::run_on_copy_thread_as(&self.st, ran.op(), run) {
+        match service::copy_run(&self.st, ran.op()) {
             Err(e) => {
                 let r = Err(ran.never_ran(e));
                 self.bulk_landed(ran, r);
             }
-            Ok(late) => {
+            Ok(copy) => {
                 *self.bulk.borrow_mut() = Some(Running { progress: progress.clone(), word });
                 self.put_rows();
                 let hop = self.hop();
-                late.then(move |r| {
+                // Landing from the copy thread however soon it ends (`run_then`).
+                copy.run_then(run, move |r| {
                     hop(Box::new(move |b: &BrowseCtl| {
                         // Its own run: another may have been sent after it.
                         let mut bulk = b.bulk.borrow_mut();

@@ -15,7 +15,7 @@ use notrino_core::store::{NewAttachment, PictureSource, StoreError};
 use crate::capture::PendingShot;
 use crate::error::{AppError, Cause, Notice, Op};
 use crate::health::Area;
-use crate::io_worker::{Arrived, Busy, Late};
+use crate::io_worker::{Arrived, Busy, Late, Promise};
 use crate::platform::CaptureError;
 
 use serde::{Deserialize, Serialize};
@@ -326,22 +326,50 @@ pub struct Saved {
 /// worker does (`send_save`). It never counts toward the worker's `stalled()`. While an earlier write is out past its
 /// limit on the I/O worker, it never starts, as `send_save`'s doesn't: it is `Err`, the stalled error.
 pub fn run_save_on_copy_thread<T: Send + 'static>(st: &AppState, job: impl FnOnce() -> Result<T, AppError> + Send + 'static) -> Result<Sent<T>, AppError> {
-    run_on_copy_thread_as(st, Op::SaveNote, job)
+    Ok(copy_run(st, Op::SaveNote)?.run(job))
 }
 
-/// `run_save_on_copy_thread` for the write `op` names (a tag renamed in every note, `Op::RenameTag`: however long it
-/// takes, the window never waits and other saves aren't held up): one that never starts, or panics, is `op`'s error.
-pub fn run_on_copy_thread_as<T: Send + 'static>(st: &AppState, op: Op, job: impl FnOnce() -> Result<T, AppError> + Send + 'static) -> Result<Sent<T>, AppError> {
+/// The copy thread, for the write `op` names (a tag renamed in every note, `Op::RenameTag`: however long it takes, the
+/// window never waits and other saves aren't held up), as `run_save_on_copy_thread` sends a save there: `Err`, `op`'s
+/// stalled error, while an earlier write is out past its limit on the I/O worker. One that panics is `op`'s error.
+pub fn copy_run(st: &AppState, op: Op) -> Result<CopyRun<'_>, AppError> {
     if st.io.stalled() {
         return Err(stalled(op, st.store.root(), None));
     }
-    let (late, promise) = Late::promised();
-    let at = st.store.root().to_path_buf();
-    st.copies.send(move || {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
-        promise.keep(r.unwrap_or_else(|_| Err(AppError::new(op, Cause::Other).at(at).because("the write panicked"))));
-    });
-    Ok(late)
+    Ok(CopyRun { st, op })
+}
+
+/// A write let onto the copy thread (`copy_run`), to send with `run` or `run_then`.
+pub struct CopyRun<'a> {
+    st: &'a AppState,
+    op: Op,
+}
+
+impl CopyRun<'_> {
+    /// Sends `job`: its result comes through the `Sent` (`Late::then` runs at once, here, for a job already done).
+    pub fn run<T: Send + 'static>(self, job: impl FnOnce() -> Result<T, AppError> + Send + 'static) -> Sent<T> {
+        let (late, promise) = Late::promised();
+        self.keep(job, promise);
+        late
+    }
+
+    /// Sends `job`, its result handed to `land` on the copy thread however soon it ends: `land` is in place before the
+    /// job is sent, so it never runs here. A window that sends its landing on through its hop has it come from the copy
+    /// thread every time. A job dropped unrun drops `land` unrun.
+    pub fn run_then<T: Send + 'static>(self, job: impl FnOnce() -> Result<T, AppError> + Send + 'static, land: impl FnOnce(Result<T, AppError>) + Send + 'static) {
+        let (late, promise) = Late::promised();
+        late.then(land);
+        self.keep(job, promise);
+    }
+
+    /// Sends `job` to the copy thread, its result (`op`'s error if it panics) kept in `promise`.
+    fn keep<T: Send + 'static>(self, job: impl FnOnce() -> Result<T, AppError> + Send + 'static, promise: Promise<Result<T, AppError>>) {
+        let (op, at) = (self.op, self.st.store.root().to_path_buf());
+        self.st.copies.send(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            promise.keep(r.unwrap_or_else(|_| Err(AppError::new(op, Cause::Other).at(at).because("the write panicked"))));
+        });
+    }
 }
 
 /// Waits, on the thread it runs on (the copy thread; never the window's), until the I/O worker has run every job sent
