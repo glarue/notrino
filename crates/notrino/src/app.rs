@@ -5506,6 +5506,8 @@ pub(crate) mod key_tests {
 
     /// The notes folder goes away (renamed, held until then) after the hide: the draft stays, and the icon says so with
     /// the way back.
+    // Unix only: it moves the notes folder with the rig's index open in it, which Windows refuses (a file is open).
+    #[cfg(unix)]
     #[test]
     fn a_failed_save_after_the_hide_leaves_the_draft_and_the_restore_toast() {
         let (d, ui, ctl) = wired();
@@ -5828,6 +5830,8 @@ pub(crate) mod key_tests {
 
     /// I1: a claimed capture whose save fails after the hide comes back with the text: the kept draft has it, nothing is
     /// left pending for the next show, and ⌥⌘Z brings back both.
+    // Unix only: it moves the notes folder with the rig's index open in it, which Windows refuses (a file is open).
+    #[cfg(unix)]
     #[test]
     fn a_claimed_capture_whose_save_fails_after_the_hide_comes_back_with_its_draft() {
         let (d, ui, ctl, shots) = wired_with_shades();
@@ -7124,6 +7128,7 @@ pub(crate) mod key_tests {
     }
 
     /// Lets the held save run with the notes folder away (renamed), so it fails, and lands it; then the folder is back.
+    #[cfg(unix)]
     fn land_with_the_folder_away(ctl: &Ctl, root: &Path, hold: crate::io_worker::Hold) {
         let away = root.with_extension("away");
         std::fs::rename(root, &away).unwrap();
@@ -7134,6 +7139,8 @@ pub(crate) mod key_tests {
 
     /// Final review I2: a screenshot alone (no text), its save failing after the hide: the hide's draft kept the
     /// screenshot the save took, so the icon's way back is true, and ⌥⌘Z brings the screenshot back.
+    // Unix only: it moves the notes folder with the rig's index open in it, which Windows refuses (a file is open).
+    #[cfg(unix)]
     #[test]
     fn a_screenshot_alone_whose_save_fails_after_the_hide_comes_back_with_restore() {
         let (d, ui, ctl) = wired_with_shots();
@@ -7155,6 +7162,8 @@ pub(crate) mod key_tests {
 
     /// As above for an append of a screenshot alone: its kept draft holds the screenshot, and ⌥⌘Z opens the note to
     /// append to with the screenshot attached again.
+    // Unix only: it moves the notes folder with the rig's index open in it, which Windows refuses (a file is open).
+    #[cfg(unix)]
     #[test]
     fn a_screenshot_alone_appended_whose_save_fails_after_the_hide_comes_back_with_restore() {
         let (d, ui, ctl) = wired_with_shots();

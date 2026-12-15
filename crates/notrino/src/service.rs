@@ -2508,6 +2508,8 @@ mod tests {
         assert!(save_logic(&st, "", None, false, &[], now()).is_err());
     }
 
+    // Unix only: it removes the notes folder with the rig's index open in it; Windows can't remove a file still open.
+    #[cfg(unix)]
     #[test]
     fn failed_save_returns_shot() {
         let (_d, st) = shot_state();
