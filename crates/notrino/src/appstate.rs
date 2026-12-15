@@ -1726,9 +1726,12 @@ mod tests {
         let st = AppState::open(Settings { root: d.path().to_path_buf(), ..Default::default() }).unwrap();
         std::fs::write(d.path().join("b.md"), "two").unwrap(); // only a rebuild finds it
         let p = st.index_path.clone().unwrap();
-        // The connections go first, as the reset's own do: Windows can't delete a file still open.
-        *st.reader_slot() = None;
-        *st.index() = Index::open(Path::new(":memory:")).unwrap();
+        // Windows can't delete a file still open: there the connections go first, as the reset's own do. Elsewhere the
+        // reader stays on the deleted file, so a reset that kept it would read from there, not from the rebuilt index.
+        if cfg!(windows) {
+            *st.reader_slot() = None;
+            *st.index() = Index::open(Path::new(":memory:")).unwrap();
+        }
         remove_index_files(&p);
         std::fs::create_dir(&p).unwrap();
         assert!(st.reset_if_corrupt(&corrupt()));
