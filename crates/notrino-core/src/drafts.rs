@@ -404,9 +404,12 @@ impl Drafts {
     }
 
     fn clear_current_locked(&self) -> io::Result<()> {
-        match fs::remove_file(self.current_path()) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        let path = self.current_path();
+        match fs::remove_file(&path) {
+            // Not there: nothing to clear. Unless a file holds the drafts folder's name: Windows says "not found" where
+            // Unix says "not a directory", and either way the clear is refused.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !under_a_file(&path) => Ok(()),
+            r => r,
         }
     }
 
@@ -995,6 +998,11 @@ fn relocate(src: &Path, dst: &Path, copy: bool) -> io::Result<()> {
     remove_source(src, true)
 }
 
+/// True when the folder `path` goes in is a file.
+fn under_a_file(path: &Path) -> bool {
+    path.parent().is_some_and(|d| fs::metadata(d).is_ok_and(|m| !m.is_dir()))
+}
+
 /// Copies folder `src` to `dst` (made here), syncing each file (`fsutil::sync_file`: a volume that rejects the full
 /// flush gets a plain one, never a refused copy).
 fn copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
@@ -1036,6 +1044,19 @@ mod tests {
         assert!(dr.current_path().exists());
         assert!(dr.clear_current_if("typing more\n").unwrap(), "surrounding whitespace aside");
         assert!(!dr.current_path().exists());
+    }
+
+    /// Clearing the current draft with a file in place of the drafts folder is refused on every system (Unix says
+    /// "not a directory", Windows "not found"); with no draft there, there is nothing to clear.
+    #[test]
+    fn clearing_the_draft_under_a_file_is_refused() {
+        let d = TempDir::new().unwrap();
+        let dir = d.path().join("drafts");
+        fs::write(&dir, "in the way").unwrap();
+        assert!(Drafts::new(&dir, 10, 7).clear_current().is_err());
+        assert!(Drafts::new(&d.path().join("none yet"), 10, 7).clear_current().is_ok(), "no folder: nothing to clear");
+        let (_e, dr) = setup(10, 7);
+        assert!(dr.clear_current().is_ok(), "no draft: nothing to clear");
     }
 
     #[test]
