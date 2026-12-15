@@ -2330,6 +2330,8 @@ mod tests {
 
     /// A park the drafts folder refuses changes nothing: the box keeps its text, pictures and screenshot (pending
     /// again), and stays discardable.
+    // Unix only: Unix permission bits make the folder refuse the write; std has no Windows equivalent.
+    #[cfg(unix)]
     #[test]
     fn a_refused_park_keeps_the_box() {
         use std::os::unix::fs::PermissionsExt;
