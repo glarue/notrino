@@ -516,6 +516,7 @@ mod tests {
     use crate::settings::rows::tests::{el, win};
     use crate::settings::SettingsStore;
     use crate::SettingsWindow;
+    #[cfg(target_os = "macos")]
     use i_slint_backend_testing::ElementHandle;
     use slint::ComponentHandle;
     use std::rc::Rc;
@@ -704,6 +705,7 @@ mod tests {
     }
 
     /// Each help wraps to the line count `help_lines` gives its row (never more than two) and is never elided.
+    #[cfg(target_os = "macos")]
     fn helps_fit(rs: &[crate::SettingRow], eds: &[ElementHandle]) {
         let helps: Vec<(&crate::SettingRow, ElementHandle)> = rs
             .iter()
@@ -724,6 +726,8 @@ mod tests {
     /// wider than the Ledger gives it, for every kind and state (help, an overridden color's Revert, an open color
     /// editor, a shortcut's widest glyphs with its Revert or Clear, a shortcut being recorded, a long notes folder with
     /// its relaunch line, a warning on any row).
+    // macOS only: `help_lines` counts each help's lines as macOS's system font wraps it.
+    #[cfg(target_os = "macos")]
     #[test]
     fn every_row_fits_its_slot() {
         use crate::SettingKind;

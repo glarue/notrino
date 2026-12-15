@@ -8533,6 +8533,8 @@ pub(crate) mod key_tests {
         assert!(x > left + 20.0 && x < left + 80.0, "at the caret: {x}; the line's text starts at {left}");
     }
 
+    // macOS only: the popup's place assumes the 18 px caret line of macOS's system font.
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_tag_popup_opens_at_the_focused_runs_caret() {
         let (_d, ui, ctl) = wired();

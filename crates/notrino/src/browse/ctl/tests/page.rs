@@ -4,6 +4,7 @@ use super::actions::fm;
 use super::add::select_note;
 use super::editing::{edit_rig, settle};
 use super::*;
+#[cfg(target_os = "macos")]
 use std::collections::HashMap;
 use notrino_core::RowPictures;
 
@@ -1488,6 +1489,7 @@ fn extreme_shapes_keep_a_minimum_and_never_upscale() {
 /// `tiled` for a page taller than its view (the testing backend finds only the rows on screen, so `tiled` can't match
 /// them to their places): every row starts where the one above ends, and each dense row on screen is drawn where it
 /// says, as tall as it says. The rows' places, and the dense rows on screen by their first line.
+#[cfg(target_os = "macos")]
 fn tiled_in_view(r: &Rig) -> (Vec<(f32, f32)>, HashMap<String, ElementHandle>) {
     settle(r);
     let geo: Vec<(f32, f32)> = r.b.geometry().into_iter().map(|g| g.expect("laid out")).collect();
@@ -1517,6 +1519,8 @@ fn tiled_in_view(r: &Rig) -> (Vec<(f32, f32)>, HashMap<String, ElementHandle>) {
 
 /// Switching the style on a page the window laid out and the user scrolled down: the rows tile the stream in each
 /// style, and the row on top of the view stays where it is on screen.
+// macOS only: the 28 px rows are a 16 px line of macOS's system font between 6 px.
+#[cfg(target_os = "macos")]
 #[test]
 fn switching_the_style_keeps_the_row_on_top_in_place() {
     let (_d, _s, r) = rows_rig(|root| {
@@ -1551,6 +1555,7 @@ fn switching_the_style_keeps_the_row_on_top_in_place() {
 
 /// The rows as the window lays them out, shown at 1040 × 720: each row's element (its accessible label `label`), and
 /// the elements with id `id` inside it.
+#[cfg(target_os = "macos")]
 fn in_row(r: &Rig, label: &str, id: &str) -> (ElementHandle, Vec<ElementHandle>) {
     let _ = ElementHandle::find_by_accessible_label(&r.win, "x").count();
     slint::platform::update_timers_and_animations();
@@ -1568,6 +1573,7 @@ fn in_row(r: &Rig, label: &str, id: &str) -> (ElementHandle, Vec<ElementHandle>)
 }
 
 /// Left, top, right and bottom.
+#[cfg(target_os = "macos")]
 fn edges(e: &ElementHandle) -> (f32, f32, f32, f32) {
     let (p, s) = (e.absolute_position(), e.size());
     (p.x, p.y, p.x + s.width, p.y + s.height)
@@ -1577,6 +1583,8 @@ fn edges(e: &ElementHandle) -> (f32, f32, f32, f32) {
 /// centered in it, between its first line (which elides) and its meta (which never does), overlapping neither. Until it
 /// arrives, and when it can't be read, the glyph shows in its place. Past one picture the count follows, in both
 /// styles, and stays where it is when the thumbnail arrives. The row's accessible label says how many pictures it has.
+// macOS only: the 28 px rows are a 16 px line of macOS's system font between 6 px.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_row_picture_sits_between_the_first_line_and_the_meta() {
     let long = "a first line far too long for one row of the page ".repeat(6);

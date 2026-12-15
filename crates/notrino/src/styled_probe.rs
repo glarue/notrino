@@ -162,6 +162,8 @@ fn a_styled_line_wraps_to_the_height_of_its_plain_text() {
     assert!(styled_h >= plain_h, "a bold line is at least as tall as its plain text ({styled_h} vs {plain_h})");
 }
 
+// macOS only: inline code is set in Menlo, a font only macOS has.
+#[cfg(target_os = "macos")]
 #[test]
 fn inline_code_is_menlo_at_thirteen_fifteenths() {
     crate::app::key_tests::backend();
@@ -172,6 +174,8 @@ fn inline_code_is_menlo_at_thirteen_fifteenths() {
     assert!((styled - menlo).abs() <= 1.0, "inline code is Menlo at 13px in a 15px text ({styled} vs {menlo})");
 }
 
+// macOS only: inline code is set in Menlo, a font only macOS has; another font changes the wrap and line height.
+#[cfg(target_os = "macos")]
 #[test]
 fn inline_code_keeps_the_line_height() {
     crate::app::key_tests::backend();
