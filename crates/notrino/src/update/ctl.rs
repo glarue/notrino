@@ -1045,6 +1045,8 @@ mod tests {
     /// (`mover::move_to_applications`, from the running bundle) and, once the moved copy started, quits, once: a second
     /// press moves nothing again. A move the user cancels, or one that fails, quits nothing and leaves updates paused.
     /// Elsewhere, or with nothing to move it, the move does nothing.
+    // macOS only: it moves the app with the mover's fakes, a macOS file system (`/Applications/…`).
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_action_when_paused_moves_to_applications() {
         use super::super::mover::fakes::{FakeOps, DOWNLOADS, IN_APPLICATIONS, ON_DMG, TRANSLOCATED};
@@ -1101,6 +1103,8 @@ mod tests {
     /// A move that fails says why in the card's line, `Couldn't move Nōtrino: <why>`, while updates stay paused and the
     /// button still offers the move; listeners are told. The next move clears it, whether it moves or is cancelled, and
     /// so does any change of status.
+    // macOS only: it moves the app with the mover's fakes, a macOS file system (`/Applications/…`).
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_failed_move_says_why_until_the_next_move_or_a_change() {
         use super::super::mover::fakes::{FakeOps, IN_APPLICATIONS, ON_DMG};

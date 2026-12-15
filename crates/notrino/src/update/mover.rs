@@ -268,6 +268,8 @@ mod mac {
 }
 
 #[cfg(test)]
+// Off macOS only the settings' and the app's tests use them, not all of them.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) mod fakes {
     use super::MoveOps;
     use std::cell::{Cell, RefCell};
@@ -468,7 +470,8 @@ pub(crate) mod fakes {
     }
 }
 
-#[cfg(test)]
+// macOS only: Move to Applications moves a macOS app bundle, and these fixtures are macOS paths (`/Applications/…`).
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::fakes::{FakeOps, DOWNLOADS, HOME_APPLICATIONS, IN_APPLICATIONS, ON_DMG, TRANSLOCATED};
     use super::*;
