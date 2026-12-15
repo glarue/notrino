@@ -11,7 +11,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Windows comes back with the Windows work; its build hasn't been kept up.
         os: [macos-latest]
     runs-on: ${{ matrix.os }}
     env:
@@ -26,5 +25,22 @@ jobs:
       - run: bash scripts/tests/release-prep-test.sh
       - run: bash scripts/tests/cask-test.sh
       - run: bash scripts/tests/bundle-test.sh
+      - run: cargo test -p notrino-core
+      - run: cargo test -p notrino
+  cross:
+    # Windows and Linux: build and unit tests only. Never for a release: release.yml calls this workflow for a tag.
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      NOTRINO_TIME_SCALE: "3"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libfontconfig1-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libx11-dev
       - run: cargo test -p notrino-core
       - run: cargo test -p notrino
