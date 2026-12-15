@@ -1006,21 +1006,10 @@ fn copy_dir(src: &Path, dst: &Path) -> io::Result<()> {
             copy_dir(&from, &to)?;
         } else {
             fs::copy(&from, &to)?;
-            crate::fsutil::sync_file(&open_to_flush(&to)?)?;
+            crate::fsutil::sync_file(&crate::fsutil::open_to_flush(&to)?)?;
         }
     }
     Ok(())
-}
-
-/// Opens the file `path` to flush it: read-only, except on Windows, which flushes only through a handle that may write.
-fn open_to_flush(path: &Path) -> io::Result<fs::File> {
-    let mut o = fs::OpenOptions::new();
-    if cfg!(windows) {
-        o.write(true);
-    } else {
-        o.read(true);
-    }
-    o.open(path)
 }
 
 #[cfg(test)]

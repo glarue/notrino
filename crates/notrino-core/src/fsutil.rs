@@ -186,6 +186,17 @@ pub fn full_sync_unsupported(errno: i32) -> bool {
     matches!(errno, libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOTTY | libc::ENOSYS)
 }
 
+/// Opens the file `path` to flush it: read-only, except on Windows, which flushes only through a handle that may write.
+pub(crate) fn open_to_flush(path: &Path) -> io::Result<File> {
+    let mut o = fs::OpenOptions::new();
+    if cfg!(windows) {
+        o.write(true);
+    } else {
+        o.read(true);
+    }
+    o.open(path)
+}
+
 /// Records the renames and new entries in `dir` on disk, best effort: errors are ignored. A plain
 /// fsync is enough there; the files themselves had the full flush before (`sync_file`: F_FULLFSYNC
 /// on macOS, a plain fsync on a volume that rejects it).

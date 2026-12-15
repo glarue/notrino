@@ -832,7 +832,7 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// Copies the file `from` to `to` (contents and permissions) and fsyncs it.
 fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::copy(from, to)?;
-    std::fs::File::open(to)?.sync_all()
+    crate::fsutil::open_to_flush(to)?.sync_all()
 }
 
 #[cfg(test)]
