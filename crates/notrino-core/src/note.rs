@@ -1881,8 +1881,8 @@ mod attach_tests {
     fn a_wikilink_embed_in_the_assets_folder_is_an_attachment_without_its_subpath() {
         let body = "![[n.assets/screen-1.png]]\n![[n.assets/screen-2.png#page=2]] ![[n.assets/screen-3.png|300]]\n![[n.assets/screen-4.png#x|y]] ![[n.assets/screen-1.png#again]]";
         let r = reconcile_attachments(Path::new("a/n.md"), body, &[], |_| None);
-        let files: Vec<_> = r.iter().map(|a| a.file.to_string_lossy().into_owned()).collect();
-        assert_eq!(files, ["n.assets/screen-1.png", "n.assets/screen-2.png", "n.assets/screen-3.png", "n.assets/screen-4.png"]);
+        let files: Vec<_> = r.iter().map(|a| a.file.as_path()).collect();
+        assert_eq!(files, ["n.assets/screen-1.png", "n.assets/screen-2.png", "n.assets/screen-3.png", "n.assets/screen-4.png"].map(Path::new));
         assert_eq!(r[1].ocr, Some("n.assets/screen-2.ocr.txt".into()));
     }
 
@@ -1897,8 +1897,8 @@ mod attach_tests {
     fn reconcile_order_and_code_skip() {
         let body = "![a](n.assets/screen-2.png)\n\n`![b](n.assets/screen-5.png)`\n\n![c](n.assets/screen-1.png)\n![d](n.assets/screen-2.png)";
         let r = reconcile_attachments(Path::new("a/n.md"), body, &[], |_| None);
-        let files: Vec<_> = r.iter().map(|a| a.file.to_string_lossy().into_owned()).collect();
-        assert_eq!(files, ["n.assets/screen-2.png", "n.assets/screen-1.png"]);
+        let files: Vec<_> = r.iter().map(|a| a.file.as_path()).collect();
+        assert_eq!(files, ["n.assets/screen-2.png", "n.assets/screen-1.png"].map(Path::new));
         assert_eq!(r[0].ocr, Some("n.assets/screen-2.ocr.txt".into()));
     }
 }

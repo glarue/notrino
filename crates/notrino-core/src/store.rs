@@ -2803,7 +2803,9 @@ mod attach_tests {
         let (r, assets) = hi(&d, &s);
         let odd = ["IMG 1 (2).heic", "a%20b.png", "x#y.png", "café.jpg", "🙂.png", "a<b>.png", "x&amp;y.png", "a&b.png", "c&#35;d.png"];
         let renamed = [("a\\b.png", "a_b.png")];
-        for (name, copy) in odd.iter().map(|n| (*n, *n)).chain(renamed) {
+        // No Windows file name holds `<` or `>`, and `\` is a separator there: those sources can't be made.
+        let makeable = |name: &str| !cfg!(windows) || !name.contains(['<', '>', '\\']);
+        for (name, copy) in odd.iter().map(|n| (*n, *n)).chain(renamed).filter(|(n, _)| makeable(n)) {
             let out = s.attach_pictures(&r.rel_path, &[source(&src, name, name.as_bytes())]).unwrap();
             let [line] = &out.lines[..] else { panic!("{name}: {out:?}") };
             let pic = crate::pictures::parse_picture_line(line).unwrap_or_else(|| panic!("{name}: {line} isn't a picture line"));

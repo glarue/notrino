@@ -862,7 +862,9 @@ mod tests {
 
     #[test]
     fn a_missing_root_changes_nothing() {
-        let (d, s, ix) = setup();
+        let (d, s, _) = setup();
+        // An index the move doesn't take with it: Windows can't move a folder with a file open in it.
+        let ix = Mutex::new(Index::open(Path::new(":memory:")).unwrap());
         w(&d, "n.md", "x");
         reconcile(&ix, &s, Scope::All).unwrap();
         let gone = d.path().with_file_name(format!("{}-gone", d.path().file_name().unwrap().to_string_lossy()));
@@ -1176,14 +1178,15 @@ mod tests {
         let rows = || ix.lock().unwrap().recent(None, 5).unwrap().into_iter().map(|n| n.rel_path).collect::<Vec<_>>();
         let mv = |a: &str, b: &str| fs::rename(d.path().join(a), d.path().join(b)).unwrap();
         mv("Daily/old.md", "Daily/Old.md");
-        let paths = [PathBuf::from("Daily/old.md"), PathBuf::from("Daily/Old.md")];
+        // As the watcher reports them: OS paths (`\` on Windows), the form the index keeps.
+        let paths = [Path::new("Daily").join("old.md"), Path::new("Daily").join("Old.md")];
         reconcile(&ix, &s, Scope::Paths(&paths)).unwrap();
         assert_eq!(rows(), [PathBuf::from("Daily/Old.md")], "the watcher's paths");
         mv("Daily/Old.md", "Daily/oLD.md");
         reconcile(&ix, &s, Scope::All).unwrap();
         assert_eq!(rows(), [PathBuf::from("Daily/oLD.md")], "a catch-up");
         mv("Daily", "daily");
-        let paths = [PathBuf::from("Daily/oLD.md"), PathBuf::from("daily/oLD.md")];
+        let paths = [Path::new("Daily").join("oLD.md"), Path::new("daily").join("oLD.md")];
         reconcile(&ix, &s, Scope::Paths(&paths)).unwrap();
         assert_eq!(rows(), [PathBuf::from("daily/oLD.md")], "a folder renamed by case");
         let mut b = Index::open(Path::new(":memory:")).unwrap();
