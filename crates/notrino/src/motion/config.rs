@@ -1290,9 +1290,10 @@ mod tests {
 
     #[test]
     fn shipped_file_equals_defaults() {
-        let shipped = include_str!("../../motion.toml");
+        // A Windows checkout may give the file CRLF line ends; the file in the repository has LF, as `render` writes.
+        let shipped = &include_str!("../../motion.toml").replace("\r\n", "\n");
         assert_eq!(MotionConfig::parse(shipped).unwrap(), MotionConfig::default());
-        assert_eq!(shipped, MotionConfig::default().render());
+        assert_eq!(shipped, &MotionConfig::default().render());
     }
 
     #[test]

@@ -982,8 +982,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("settings.toml");
         std::fs::write(&f, "= = broken").unwrap();
-        let (s, unreadable) = settings_or_last_good(Settings::load(&f), Some(Path::new("/Users/g/Notes")));
-        assert_eq!((s.root, unreadable), (PathBuf::from("/Users/g/Notes"), true));
+        let good = d.path().join("Notes"); // absolute on every system (`/Users/g/Notes` isn't on Windows)
+        let (s, unreadable) = settings_or_last_good(Settings::load(&f), Some(good.as_path()));
+        assert_eq!((s.root, unreadable), (good, true));
     }
 
     #[test]
@@ -1725,6 +1726,9 @@ mod tests {
         let st = AppState::open(Settings { root: d.path().to_path_buf(), ..Default::default() }).unwrap();
         std::fs::write(d.path().join("b.md"), "two").unwrap(); // only a rebuild finds it
         let p = st.index_path.clone().unwrap();
+        // The connections go first, as the reset's own do: Windows can't delete a file still open.
+        *st.reader_slot() = None;
+        *st.index() = Index::open(Path::new(":memory:")).unwrap();
         remove_index_files(&p);
         std::fs::create_dir(&p).unwrap();
         assert!(st.reset_if_corrupt(&corrupt()));
