@@ -530,7 +530,8 @@ pub fn launch_hooks(trash: Option<&Path>, os: impl FnOnce() -> Arc<dyn SyncHooks
     }
 }
 
-#[cfg(all(test, unix))]
+// macOS only: the guard's temp roots are macOS's (/private/var/folders, /private/tmp), so off the Mac it refuses every sandbox.
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use std::fs;

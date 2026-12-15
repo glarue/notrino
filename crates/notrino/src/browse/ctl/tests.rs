@@ -987,6 +987,8 @@ fn a_suggestion_row_opens_its_preview_and_the_permission_row_opens_settings() {
 
 /// A suggestion's name elides in the sidebar's width; " · suggested · N notes" after it is drawn whole, as wide as on a
 /// short name's row and inside its own. Read whole, the row is as the spec pins it.
+// macOS only: the name widths are measured in macOS's system font.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_long_suggestion_name_elides_and_its_count_stays_whole() {
     let long = "a-project-name-much-too-long-for-the-sidebar";
