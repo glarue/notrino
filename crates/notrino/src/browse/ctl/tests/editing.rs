@@ -2630,8 +2630,11 @@ fn follow_disk_applies_when_the_edit_is_as_it_was() {
     let (_d, root, r) = stall_rig();
     enter(&r, "n.md");
     changed_outside(&root);
+    // Held: a read done before `follow_disk` gives it its `then` would land in place, here, at once.
+    let hold = r.st.io.hold();
     r.b.follow_disk();
     assert_eq!(r.b.column().joined(), "first\nsecond\nthird", "nothing until the read lands");
+    drop(hold);
     r.deliver();
     settle(&r);
     assert_eq!(r.b.column().joined(), "first, theirs\nsecond\nthird");

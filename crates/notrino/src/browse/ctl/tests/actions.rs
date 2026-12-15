@@ -1307,12 +1307,14 @@ fn the_stalled_line_shows_after_the_limit_and_clears_when_the_write_lands() {
     let hold = r.st.io.hold();
     let (before, limit) = (Instant::now(), r.st.timeouts.save);
     pin(&r, "b.md");
+    // Sent inside `pin`, so by now: its line is due by `sent_by` plus the limit, however long `pin` took.
+    let sent_by = Instant::now();
     crate::service::poll_stalled();
     // A busy machine can take longer than the limit to get here.
     if before.elapsed() < limit {
         assert_eq!(status(&r), (String::new(), false), "not past its limit yet");
     }
-    std::thread::sleep((limit + Duration::from_millis(50)).saturating_sub(before.elapsed()));
+    std::thread::sleep((limit + Duration::from_millis(50)).saturating_sub(sent_by.elapsed()));
     crate::service::poll_stalled();
     assert_eq!(status(&r), ("Notes folder isn't responding · note not pinned".to_string(), true));
     drop(hold);
