@@ -1287,11 +1287,22 @@ fn take(tx: &Transaction, rel: &str) -> Result<Option<String>> {
     Ok(Some(copy_of.unwrap_or(id)))
 }
 
+/// `rel` as a row's `rel_path` holds it: its OS path, as `to_string_lossy` gives it. Windows takes `/` as a separator
+/// too (`Path` holds `a/b.md` and `a\b.md` equal), so there a `/` is written `\`: both name the one row. Elsewhere it
+/// is unchanged.
+fn rel_key(rel: &Path) -> std::borrow::Cow<'_, str> {
+    let s = rel.to_string_lossy();
+    if cfg!(windows) && s.contains('/') {
+        return std::borrow::Cow::Owned(s.replace('/', "\\"));
+    }
+    s
+}
+
 /// Indexes `n` under a placeholder id, as a claimant of its id; `settle` then lists it, and the files its
 /// claim and its path reach, by the holder rule.
 fn insert(tx: &Transaction, n: &ParsedNote, ocr: &str, pending: usize) -> Result<()> {
     let claim = n.id.to_string();
-    let rel = n.rel_path.to_string_lossy().into_owned();
+    let rel = rel_key(&n.rel_path).into_owned();
     let old = take(tx, &rel)?;
     let (id, copy_of) = (format!("~{rel}"), Some(claim.clone()));
     let ctx = n.app_context.as_ref();
@@ -1595,7 +1606,7 @@ impl Index {
 
     pub fn remove(&mut self, rel: &Path) -> Result<()> {
         let tx = self.conn.transaction()?;
-        delete(&tx, &rel.to_string_lossy())?;
+        delete(&tx, &rel_key(rel))?;
         tx.commit()?;
         Ok(())
     }
@@ -1620,7 +1631,7 @@ impl Index {
     /// Whether the row at `rel` holds its note's text: there is one, and it was read from the file (not `downloading`).
     pub fn holds_text(&self, rel: &Path) -> Result<bool> {
         let mut st = self.conn.prepare_cached("SELECT 1 FROM notes WHERE rel_path = ?1 AND downloading = 0")?;
-        Ok(st.exists([rel.to_string_lossy()])?)
+        Ok(st.exists([rel_key(rel)])?)
     }
 
     /// The OCR text the row at `rel` holds, as search reads it; `None` when there is no row.
@@ -1628,7 +1639,7 @@ impl Index {
         let mut st = self.conn.prepare_cached(
             "SELECT f.ocr FROM notes n JOIN notes_fts f ON f.rowid = n.rowid WHERE n.rel_path = ?1",
         )?;
-        Ok(st.query_row([rel.to_string_lossy()], |r| r.get::<_, Option<String>>(0)).optional()?.map(Option::unwrap_or_default))
+        Ok(st.query_row([rel_key(rel)], |r| r.get::<_, Option<String>>(0)).optional()?.map(Option::unwrap_or_default))
     }
 
     /// Upserts (each note with its OCR text and pending count) and removals, in one transaction,
@@ -1639,7 +1650,7 @@ impl Index {
             insert(&tx, n, ocr, *pending)?;
         }
         for rel in removes {
-            delete(&tx, &rel.to_string_lossy())?;
+            delete(&tx, &rel_key(rel))?;
         }
         tx.commit()?;
         Ok(())
@@ -1798,14 +1809,14 @@ impl Index {
              SELECT {PAGE_COLUMNS} FROM p JOIN notes n ON n.rowid = p.note WHERE n.rel_path = ?2 ORDER BY p.k LIMIT 1",
             page_rows(q)
         );
-        let rel = rel.to_string_lossy();
+        let rel = rel_key(rel);
         Ok(self.read_page(&sql, params![page_key(q), rel.as_ref()])?.pop())
     }
 
     /// The notes at `rels`, in that order, each `Created` under its own day; a path the index doesn't
     /// list, a conflict copy's included, is skipped.
     pub fn page_notes(&self, rels: &[PathBuf]) -> Result<Vec<PageNote>> {
-        let rels: Vec<String> = rels.iter().map(|r| r.to_string_lossy().into_owned()).collect();
+        let rels: Vec<String> = rels.iter().map(|r| rel_key(r).into_owned()).collect();
         let sql = format!(
             "WITH p(note, day, k, at) AS
                (SELECT n.rowid, n.day, 0, w.key FROM json_each(?1) w JOIN notes n ON n.rel_path = w.value
@@ -2252,13 +2263,13 @@ impl Index {
     /// claims an id that a file with a shorter path holds). `None` for a holder or an unknown file.
     pub fn copy_of(&self, id: Ulid, rel: &Path) -> Result<Option<Ulid>> {
         let mut st = self.conn.prepare_cached("SELECT copy_of FROM notes WHERE id = ?1 AND rel_path = ?2 AND copy_of IS NOT NULL")?;
-        let claim: Option<String> = st.query_row(params![id.to_string(), rel.to_string_lossy()], |r| r.get(0)).optional()?;
+        let claim: Option<String> = st.query_row(params![id.to_string(), rel_key(rel)], |r| r.get(0)).optional()?;
         claim.map(|c| Ulid::from_string(&c).map_err(|_| IndexError::Corrupt(c.clone()))).transpose()
     }
 
     pub fn id_for_path(&self, rel: &Path) -> Result<Option<Ulid>> {
         let mut st = self.conn.prepare_cached("SELECT id FROM notes WHERE rel_path = ?1")?;
-        let mut rows = st.query([rel.to_string_lossy()])?;
+        let mut rows = st.query([rel_key(rel)])?;
         match rows.next()? {
             Some(r) => {
                 let id: String = r.get(0)?;
@@ -2660,13 +2671,13 @@ impl Index {
     pub fn record_picture(&self, row: &PictureRow) -> Result<()> {
         self.conn
             .prepare_cached("INSERT OR REPLACE INTO pictures(rel_path, size, mtime_ns, hash) VALUES (?1, ?2, ?3, ?4)")?
-            .execute(params![row.rel_path.to_string_lossy(), row.size as i64, row.mtime_ns, &row.hash[..]])?;
+            .execute(params![rel_key(&row.rel_path), row.size as i64, row.mtime_ns, &row.hash[..]])?;
         Ok(())
     }
 
     /// Drops the row for the picture at `rel_path`, if any.
     pub fn forget_picture(&self, rel_path: &Path) -> Result<()> {
-        self.conn.prepare_cached("DELETE FROM pictures WHERE rel_path = ?1")?.execute([rel_path.to_string_lossy()])?;
+        self.conn.prepare_cached("DELETE FROM pictures WHERE rel_path = ?1")?.execute([rel_key(rel_path)])?;
         Ok(())
     }
 
@@ -3573,6 +3584,30 @@ mod tests {
         assert_eq!(ix.id_for_path(&r.rel_path).unwrap(), None);
         assert_eq!(ix.path_for_id(r.id).unwrap(), None);
         assert!(ix.search("hi", 10).unwrap().is_empty());
+    }
+
+    /// A note's path written with `/` and the same path joined (`\` on Windows) name one row: it is found, and
+    /// removed, under either, and a save under the other updates it. Off Windows a `\` is part of a name, and stays.
+    #[test]
+    fn a_path_names_its_row_whichever_separator_it_has() {
+        let (_d, s, mut ix) = setup();
+        let r = s.create("okapi", &[], None, dt("2026-11-08T09:00:00-08:00")).unwrap();
+        let slashed = PathBuf::from(r.rel_path.to_string_lossy().replace('\\', "/"));
+        let joined: PathBuf = slashed.components().collect();
+        assert!(slashed.components().count() > 1, "{slashed:?}: in a day's folder");
+        let mut n = s.read(&slashed).unwrap();
+        ix.upsert(&n, "").unwrap();
+        assert_eq!((ix.id_for_path(&slashed).unwrap(), ix.id_for_path(&joined).unwrap()), (Some(r.id), Some(r.id)));
+        n.rel_path = joined.clone();
+        n.body = "walrus".into();
+        ix.upsert(&n, "").unwrap();
+        assert_eq!(ix.recent(None, 5).unwrap().len(), 1, "one row");
+        assert_eq!((ix.search("okapi", 5).unwrap().len(), ix.search("walrus", 5).unwrap().len()), (0, 1));
+        ix.remove(&slashed).unwrap();
+        assert_eq!(ix.id_for_path(&joined).unwrap(), None);
+        assert!(ix.recent(None, 5).unwrap().is_empty());
+        assert_eq!(rel_key(Path::new("back\\slash.md")), "back\\slash.md", "a `\\` is kept");
+        assert_eq!(rel_key(Path::new("a/b.md")), if cfg!(windows) { "a\\b.md" } else { "a/b.md" });
     }
 
     /// Twenty tagged notes, and notes with links, an append marker, a pin and app contexts. Returns
