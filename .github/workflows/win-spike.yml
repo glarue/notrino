@@ -1,0 +1,51 @@
+name: Windows panel spike
+# Throwaway: builds spikes/win-panel and runs its --selftest per renderer. See spikes/win-panel/SPIKE.md.
+on:
+  push:
+    branches: [spike/windows-panel]
+  workflow_dispatch:
+jobs:
+  spike:
+    runs-on: windows-latest
+    env:
+      # Runners have no GPU: let Slint take a CPU wgpu adapter (DX12 WARP) instead of refusing wgpu.
+      SLINT_WGPU_CPU: "1"
+      EXE: ./target/x86_64-pc-windows-msvc/release/win-panel-spike.exe
+    defaults:
+      run:
+        working-directory: spikes/win-panel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: selftest --wgpu
+        continue-on-error: true
+        timeout-minutes: 2
+        run: '& $env:EXE --selftest --wgpu'
+      - name: selftest --dx12
+        continue-on-error: true
+        timeout-minutes: 2
+        run: '& $env:EXE --selftest --dx12'
+      - name: selftest --dx12-hwnd
+        continue-on-error: true
+        timeout-minutes: 2
+        run: '& $env:EXE --selftest --dx12-hwnd'
+      - name: selftest --dx12 --acrylic
+        continue-on-error: true
+        timeout-minutes: 2
+        run: '& $env:EXE --selftest --dx12 --acrylic'
+      - name: selftest --gl
+        continue-on-error: true
+        timeout-minutes: 2
+        run: '& $env:EXE --selftest --gl'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: win-panel-spike
+          if-no-files-found: warn
+          path: |
+            spikes/win-panel/target/x86_64-pc-windows-msvc/release/win-panel-spike.exe
+            spikes/win-panel/target/x86_64-pc-windows-msvc/release/selftest-*.png
+            spikes/win-panel/target/x86_64-pc-windows-msvc/release/win-panel-spike.log
