@@ -629,9 +629,18 @@ mod tests {
         assert!(late.arrived().get(), "landed before send returned");
         assert_eq!(late.wait(), here);
         let hold = w.hold();
-        let first = w.send(LONG, || std::thread::current().id()).unwrap();
+        // `first` stays out until `second` is sent: once released, the worker could otherwise finish it first, and
+        // `second` would then run in place.
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let first = w
+            .send(LONG, move || {
+                let _ = gate.recv_timeout(LONG);
+                std::thread::current().id()
+            })
+            .unwrap();
         drop(hold);
         let second = w.send(LONG, || std::thread::current().id()).unwrap();
+        go.send(()).unwrap();
         let (a, b) = (first.wait(), second.wait());
         assert_ne!(a, here, "held: on the worker");
         assert_eq!(b, a, "behind a job out: on the worker too");
