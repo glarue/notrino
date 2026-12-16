@@ -5,6 +5,9 @@
 //!
 //! Nothing decoded outlives a call: ImageIO is told not to cache, and pixels are converted by vImage rather than drawn by
 //! CoreGraphics, which keeps a full-size copy of what it draws after the picture is released.
+//!
+//! A full-size decode peaks at two copies of the picture, not three: ImageIO's hardware decoders hold it twice while
+//! decoding, so the buffer is filled only after they finish (see `upright`).
 
 use std::ffi::c_void;
 use std::fs::{self, File};
@@ -262,24 +265,34 @@ fn flip(px: &mut [Rgba8Pixel], w: u32) {
 }
 
 /// `image`, stored turned or mirrored as the EXIF orientation `turn` (1 to 8) says, converted by `convert` and set upright
-/// at `(w, h)`, its size as shown. One mirrored or turned a half is set upright in place. One turned a quarter is
-/// converted into memory of its own first, unmapped once turned into the buffer. `None` when it can't be.
+/// at `(w, h)`, its size as shown. Always converted into memory of its own first, which is unmapped once its pixels are
+/// in the buffer. The order matters: ImageIO's hardware decoders hold the picture twice while decoding, so a buffer filled
+/// before they run makes three full-size copies at once; converting into scratch nobody has touched keeps it at two. One
+/// mirrored or turned a half is then set upright in place; one turned a quarter is turned into the buffer. `None` when it
+/// can't be.
 fn upright(image: &CGImage, turn: u8, (w, h): (u32, u32)) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
-    if turn <= 4 {
-        let mut buf = SharedPixelBuffer::new(w, h);
-        if !convert(image, buf.make_mut_bytes(), (w, h)) {
-            return None;
-        }
-        let px = buf.make_mut_slice();
-        match turn {
-            2 => mirror(px, w),
-            3 => px.reverse(),
-            4 => flip(px, w),
-            _ => {}
-        }
-        return Some(buf);
+    if turn > 4 {
+        return upright_quarter(image, turn, (w, h));
     }
-    // Stored `h` wide and `w` tall.
+    let mut stored = Scratch::new(w as usize * h as usize * 4)?;
+    if !convert(image, stored.bytes(), (w, h)) {
+        return None;
+    }
+    let mut buf = SharedPixelBuffer::clone_from_slice(stored.bytes(), w, h);
+    drop(stored);
+    let px = buf.make_mut_slice();
+    match turn {
+        2 => mirror(px, w),
+        3 => px.reverse(),
+        4 => flip(px, w),
+        _ => {}
+    }
+    Some(buf)
+}
+
+/// `upright` for an image stored turned a quarter (`turn` 5 to 8): stored `h` wide and `w` tall, converted into scratch,
+/// then turned into the buffer.
+fn upright_quarter(image: &CGImage, turn: u8, (w, h): (u32, u32)) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     let mut stored = Scratch::new(w as usize * h as usize * 4)?;
     if !convert(image, stored.bytes(), (h, w)) {
         return None;

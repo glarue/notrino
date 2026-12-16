@@ -252,7 +252,7 @@ impl Cost {
     fn line(&self) -> String {
         let mb = |b: u64| b as f64 / MB;
         format!(
-            "{:<26} peak +{:>5.1} MB ({:.2} copies)  settled +{:>5.1} MB ({:.2} copies)  kept {:>5.1} MB ({:.2} copies) per opening",
+            "{:<44} peak +{:>5.1} MB ({:.2} copies)  settled +{:>5.1} MB ({:.2} copies)  kept {:>5.1} MB ({:.2} copies) per opening",
             self.name,
             mb(self.peak),
             self.copies(self.peak),
@@ -280,6 +280,20 @@ fn measure(name: &'static str, copy: u64, peak_limit: u64, kept_limit: u64, peak
 
 #[test]
 fn opening_a_large_picture_holds_few_full_size_copies_and_keeps_none() {
+    // The app runs with `MallocLargeCache=0` (set by `scripts/lib/bundle.sh`): freed large blocks go back to the system
+    // at once instead of being cached. libmalloc reads it only at process start, so run this test again in a process
+    // that has it, and measure there.
+    if std::env::var_os("MallocLargeCache").is_none() {
+        let name = "opening_a_large_picture_holds_few_full_size_copies_and_keeps_none";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env("MallocLargeCache", "0")
+            .output()
+            .unwrap();
+        eprint!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "the measuring run failed");
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let plain = dir.path().join("plain.png");
     let p3 = dir.path().join("p3.png");
@@ -291,6 +305,8 @@ fn opening_a_large_picture_holds_few_full_size_copies_and_keeps_none() {
     write_png(&plain, W, H, None);
     write_png(&p3, W, H, Some(display_p3_icc()));
     write_jpeg(&turned, W, H, 6);
+    let half = dir.path().join("half.jpg");
+    write_jpeg(&half, W, H, 3);
     write_png(&small, 64, 48, Some(display_p3_icc()));
     write_jpeg(&small_turned, 64, 48, 6);
     let pano = dir.path().join("pano.jpg");
@@ -326,8 +342,10 @@ fn opening_a_large_picture_holds_few_full_size_copies_and_keeps_none() {
         measure("thumbnail 1792, Display P3", COPY, COPY * 5 / 2, COPY / 2, &peak, || thumb_once(&thumbs, &p3, 1792)),
         // The thumbnail ImageIO makes at the fit size leaves one copy of that size in the purgeable zone.
         measure("viewer open, panorama", fit_copy, OPEN_PEAK, fit_copy * 3 / 2, &peak, || view_pano(None)),
-        // A full decode of a JPEG this size peaks at about three copies.
-        measure("viewer zoom, panorama", full_copy, full_copy * 7 / 2, full_copy / 2, &peak, || view_pano(Some(PANO))),
+        // A full decode holds the picture twice: ImageIO's hardware decoder and the buffer, not a third.
+        measure("viewer zoom, panorama", full_copy, full_copy * 5 / 2, full_copy / 2, &peak, || view_pano(Some(PANO))),
+        measure("picture_decode::full, JPEG turned a half", COPY, COPY * 5 / 2, COPY / 2, &peak, || drop(picture_decode::full(&half, 16_384).unwrap())),
+        measure("picture_decode::full, JPEG turned a quarter", COPY, COPY * 5 / 2, COPY / 2, &peak, || drop(picture_decode::full(&turned, 16_384).unwrap())),
     ];
     let table = costs.iter().map(Cost::line).collect::<Vec<_>>().join("\n");
     eprintln!("{table}");
