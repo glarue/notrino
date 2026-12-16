@@ -8,9 +8,7 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -20,6 +18,10 @@ use notrino::picture_decode;
 use notrino::thumbs::{ThumbCache, THUMB_CACHE_BYTES};
 use notrino::viewer::decode::{Decoded, Decoder};
 use objc2_core_graphics::CGColorSpace;
+
+#[path = "common/footprint.rs"]
+mod footprint;
+use footprint::{footprint, Peak};
 
 const W: u32 = 3000;
 const H: u32 = 2000;
@@ -37,22 +39,6 @@ const PANO_FIT: (u32, u32) = (2570, 1101);
 const OPEN_PEAK: u64 = 128 * 1024 * 1024;
 const MB: f64 = 1024.0 * 1024.0;
 
-/// `task_vm_info` up to its rev 3 ledgers.
-#[repr(C)]
-#[derive(Default)]
-struct TaskVmInfo {
-    virtual_size: u64,
-    region_count: i32,
-    page_size: i32,
-    /// `resident_size` to `compressed_lifetime`.
-    sizes: [u64; 16],
-    phys_footprint: u64,
-    min_address: u64,
-    max_address: u64,
-    ledger_phys_footprint_peak: i64,
-    ledgers: [i64; 20],
-}
-
 #[repr(C)]
 #[derive(Default)]
 struct MallocStatistics {
@@ -63,22 +49,8 @@ struct MallocStatistics {
 }
 
 extern "C" {
-    static mach_task_self_: u32;
-    fn task_info(task: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
     fn malloc_default_purgeable_zone() -> *mut c_void;
     fn malloc_zone_statistics(zone: *mut c_void, stats: *mut MallocStatistics);
-}
-
-const TASK_VM_INFO: i32 = 22;
-
-/// The process's physical footprint, bytes.
-fn footprint() -> u64 {
-    let mut info = TaskVmInfo::default();
-    let mut count = (std::mem::size_of::<TaskVmInfo>() / 4) as u32;
-    // SAFETY: `info` is `count` natural_t long, laid out as the kernel's rev 3 `task_vm_info`.
-    let kr = unsafe { task_info(mach_task_self_, TASK_VM_INFO, (&mut info as *mut TaskVmInfo).cast(), &mut count) };
-    assert_eq!(kr, 0, "task_info");
-    info.phys_footprint
 }
 
 /// Bytes in use in the default purgeable malloc zone, where ImageIO and CoreGraphics keep decoded pictures.
@@ -87,40 +59,6 @@ fn purgeable_in_use() -> u64 {
     // SAFETY: the zone is the system's; the statistics are written into `s`.
     unsafe { malloc_zone_statistics(malloc_default_purgeable_zone(), &mut s) };
     s.size_in_use as u64
-}
-
-/// Samples the footprint every 200 µs on a thread of its own, keeping the highest since `reset`.
-struct Peak {
-    max: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-}
-
-impl Peak {
-    fn start() -> Peak {
-        let (max, stop) = (Arc::new(AtomicU64::new(footprint())), Arc::new(AtomicBool::new(false)));
-        let (m, s) = (max.clone(), stop.clone());
-        thread::spawn(move || {
-            while !s.load(Ordering::SeqCst) {
-                m.fetch_max(footprint(), Ordering::SeqCst);
-                thread::sleep(Duration::from_micros(200));
-            }
-        });
-        Peak { max, stop }
-    }
-
-    fn reset(&self) {
-        self.max.store(footprint(), Ordering::SeqCst);
-    }
-
-    fn get(&self) -> u64 {
-        self.max.load(Ordering::SeqCst).max(footprint())
-    }
-}
-
-impl Drop for Peak {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-    }
 }
 
 /// Writes a `w` × `h` RGBA PNG to `path` a row at a time, so no full-size copy of it is ever in memory, its colors
@@ -280,16 +218,10 @@ fn measure(name: &'static str, copy: u64, peak_limit: u64, kept_limit: u64, peak
 
 #[test]
 fn opening_a_large_picture_holds_few_full_size_copies_and_keeps_none() {
-    // The app runs with `MallocLargeCache=0` (set by `scripts/lib/bundle.sh`): freed large blocks go back to the system
-    // at once instead of being cached. libmalloc reads it only at process start, so run this test again in a process
-    // that has it, and measure there.
-    if std::env::var_os("MallocLargeCache").is_none() {
+    // Measured as the app runs, under `MallocLargeCache=0`: this test again, in a process that has it.
+    if let Some(mut run) = footprint::measuring_run() {
         let name = "opening_a_large_picture_holds_few_full_size_copies_and_keeps_none";
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--nocapture", "--test-threads=1"])
-            .env("MallocLargeCache", "0")
-            .output()
-            .unwrap();
+        let out = run.args(["--exact", name, "--nocapture", "--test-threads=1"]).output().unwrap();
         eprint!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert!(out.status.success(), "the measuring run failed");
         return;
