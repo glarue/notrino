@@ -5,6 +5,7 @@ use std::path::PathBuf;
 pub mod ctl;
 pub mod decode;
 pub mod geometry;
+pub mod gpu;
 pub mod zoom;
 
 /// One of a note's pictures, as the viewer steps through them: its file and its accessible label.

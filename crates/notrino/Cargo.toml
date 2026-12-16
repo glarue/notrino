@@ -13,6 +13,12 @@ path = "src/lib.rs"
 name = "notrino"
 path = "src/main.rs"
 
+# The viewer's GPU upload on a real window, run by hand (`NOTRINO_GPU_PROBE=1`): its event loop needs the main thread.
+[[test]]
+name = "gpu_probe"
+path = "tests/gpu_probe.rs"
+harness = false
+
 [features]
 skia = ["slint/renderer-skia"]
 
@@ -38,7 +44,8 @@ i-slint-core = { version = "1.18.1", default-features = false, features = ["std"
 velopack = "=1.2.161"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-slint = { version = "1.18.1", default-features = false, features = ["renderer-femtovg-wgpu"] }
+# `unstable-wgpu-30`: the viewer uploads a big picture into a texture on its window's device (`viewer::gpu`).
+slint = { version = "1.18.1", default-features = false, features = ["renderer-femtovg-wgpu", "unstable-wgpu-30"] }
 tempfile = "3"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSEvent", "NSPanel", "NSWindow", "NSResponder", "NSView", "NSScreen", "NSApplication", "NSAlert", "NSButton", "NSControl", "NSRunningApplication", "NSWorkspace", "NSColor", "NSHapticFeedback", "block2", "NSSpellChecker", "NSMenu", "NSPasteboard", "NSPasteboardItem", "NSVisualEffectView", "NSImage", "NSBezierPath", "NSGraphics"] }
