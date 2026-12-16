@@ -350,8 +350,9 @@ fn unpremultiply(bytes: &mut [u8]) {
 }
 
 /// `source`'s first image, shown as `shown` says, at `size` (its size as shown, or smaller in proportion), in 8-bit sRGB
-/// RGBA, not premultiplied. One at its own size is decoded once, straight into the buffer, and set upright there; one
-/// smaller is first made by ImageIO at that size and orientation. `Damaged` when ImageIO can't decode it.
+/// RGBA, not premultiplied. One at its own size is decoded once, into scratch memory, copied into the buffer and set
+/// upright there (see `upright` for why the buffer isn't filled first); one smaller is first made by ImageIO at that size
+/// and orientation. `Damaged` when ImageIO can't decode it.
 fn decode(source: &CGImageSource, size: (u32, u32), shown: Shown) -> Result<SharedPixelBuffer<Rgba8Pixel>, DecodeError> {
     if size == shown.size {
         if let Some(buf) = shown.turn.zip(stored(source)).and_then(|(turn, image)| upright(&image, turn, size)) {
