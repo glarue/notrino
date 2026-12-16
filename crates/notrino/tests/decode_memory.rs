@@ -223,8 +223,11 @@ fn opening_a_large_picture_holds_few_full_size_copies_and_keeps_none() {
     if let Some(mut run) = footprint::measuring_run() {
         let name = "opening_a_large_picture_holds_few_full_size_copies_and_keeps_none";
         let out = run.args(["--exact", name, "--nocapture", "--test-threads=1"]).output().unwrap();
-        eprint!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        eprint!("{stdout}{stderr}");
         assert!(out.status.success(), "the measuring run failed");
+        // A renamed test would run none and pass.
+        assert!(stdout.contains("1 passed"), "the measuring run ran not exactly this one test");
         return;
     }
     let dir = tempfile::tempdir().unwrap();

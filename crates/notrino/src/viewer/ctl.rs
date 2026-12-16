@@ -393,7 +393,12 @@ impl ViewerCtl {
     /// (`frame`) and keeps its handle while `wants_gpu`; `After` asks for the frames still due (`rendered`).
     pub fn rendering(&self, r: Rendering) {
         match r {
-            Rendering::Setup => self.next_generation(),
+            Rendering::Setup => {
+                self.next_generation();
+                if self.full.get() == Full::Texture {
+                    self.take_full_out();
+                }
+            }
             Rendering::Before(h) => {
                 if let Some(h) = h.filter(|h| self.wants_gpu() && h.generation() == self.generation.get()) {
                     *self.gpu.borrow_mut() = Some(h);
@@ -1721,8 +1726,8 @@ mod tests {
         assert_eq!(v.win.get_error(), "");
     }
 
-    /// A reopen after the 30 s release: the window's device went and a new one came while the texture was on its way.
-    /// Slint won't wrap the texture: the GPU path goes off for the session, and the zoom gets the buffer at once, with no
+    /// Slint refuses the texture on its format or usage; a changed device never gets this far, the generation check
+    /// catches it before `into_image`. Slint won't wrap the texture: the GPU path goes off for the session, and the zoom gets the buffer at once, with no
     /// error line.
     #[test]
     fn a_texture_slint_refuses_falls_back_to_the_buffer() {
@@ -1789,6 +1794,22 @@ mod tests {
         assert_eq!(v.ctl.full.get(), Full::None);
         assert_eq!(v.ctl.generation.get(), generation + 1);
         assert!(let_go(&alive), "the controller let go, and the worker once idle");
+    }
+
+    #[test]
+    fn a_setup_clears_a_shown_texture() {
+        let v = rig();
+        open_big(&v);
+        let (_, alive) = give_gpu(&v, false);
+        assert!(alive.strong_count() > 0, "the controller holds it");
+        v.key(&[Key::Control], "=");
+        assert_eq!(pump(&v), format!("FullTexture {}", v.id()));
+        assert_eq!(images(&v.win)[0], (1360, 1020));
+        let generation = v.ctl.generation.get();
+        v.ctl.rendering(Rendering::Setup);
+        assert_eq!(images(&v.win)[0], (0, 0));
+        assert_eq!(v.ctl.full.get(), Full::None);
+        assert_eq!(v.ctl.generation.get(), generation + 1);
     }
 
     #[test]

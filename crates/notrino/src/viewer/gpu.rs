@@ -59,7 +59,7 @@ enum Backend {
 }
 
 impl GpuHandle {
-    /// The window's device and queue, as its `RenderingSetup` hands them out, in device generation `generation`.
+    /// The window's device and queue, as the rendering notifier's `BeforeRendering` hands them out, in device generation `generation`.
     #[cfg(target_os = "macos")]
     pub fn wgpu(device: wgpu::Device, queue: wgpu::Queue, generation: u64) -> GpuHandle {
         GpuHandle { generation, backend: Arc::new(Backend::Wgpu { device, queue }) }
@@ -202,10 +202,12 @@ mod texture {
         let written = write(device, queue, &texture, buf);
         let caught = [popped(internal), popped(validation), popped(out_of_memory)];
         written?;
-        match caught.into_iter().flatten().next() {
-            Some(e) => Err(UploadError::Device(e.to_string())),
-            None => Ok(texture),
+        for c in caught {
+            if let Some(e) = c? {
+                return Err(UploadError::Device(e.to_string()));
+            }
         }
+        Ok(texture)
     }
 
     fn write(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, buf: &SharedPixelBuffer<Rgba8Pixel>) -> Result<(), UploadError> {
@@ -228,11 +230,11 @@ mod texture {
         Ok(())
     }
 
-    /// The error `scope` caught, if any. wgpu-core resolves a pop at once.
-    fn popped(scope: wgpu::ErrorScopeGuard) -> Option<wgpu::Error> {
+    /// The error `scope` caught, if any. wgpu-core resolves a pop at once; one left unresolved fails the upload.
+    fn popped(scope: wgpu::ErrorScopeGuard) -> Result<Option<wgpu::Error>, UploadError> {
         match pin!(scope.pop()).poll(&mut Context::from_waker(Waker::noop())) {
-            Poll::Ready(e) => e,
-            Poll::Pending => None,
+            Poll::Ready(e) => Ok(e),
+            Poll::Pending => Err(UploadError::Device("error scope unresolved".into())),
         }
     }
 }
