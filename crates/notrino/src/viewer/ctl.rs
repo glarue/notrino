@@ -112,7 +112,7 @@ pub struct ViewerCtl {
     generation: Cell<u64>,
     /// The GPU path is off for the session: Slint wouldn't wrap a texture.
     gpu_off: Cell<bool>,
-    /// A full copy of at least this many bytes goes to the GPU; a smaller one stays a buffer.
+    /// A full copy over this many bytes goes to the GPU; one no bigger stays a buffer.
     gpu_min_bytes: Cell<usize>,
     me: Weak<ViewerCtl>,
 }
@@ -256,7 +256,8 @@ impl ViewerCtl {
     /// Puts what the decoder delivered for the picture on screen in the window; a delivery for any other picture, or
     /// after `close`, changes nothing. A full picture is taken only while asked for, and dropped on arrival when the zoom
     /// already rests at fit again; one that can't be decoded leaves the fit copy up, and the next zoom asks again. So
-    /// does a texture from an older device generation, which is dropped unwrapped.
+    /// does a texture from an older device generation, which is dropped unwrapped. A texture Slint won't wrap turns the
+    /// GPU path off and asks for the buffer at once.
     pub fn on_decoded(&self, d: Decoded) {
         let id = match &d {
             Decoded::Placeholder { id, .. }
@@ -313,6 +314,8 @@ impl ViewerCtl {
                         self.gpu_off.set(true);
                         self.gpu.take();
                         self.full.set(Full::None);
+                        // Not resting at fit (above): the buffer, at once. With the GPU path off, it asks with no handle.
+                        self.want_full();
                     }
                 }
             }
@@ -411,7 +414,7 @@ impl ViewerCtl {
         self.is_open() && self.gpu.borrow().is_none() && !self.gpu_off.get()
     }
 
-    /// The least full copy, in bytes, that goes to the GPU. Default `GPU_MIN_BYTES`.
+    /// A full copy over `n` bytes goes to the GPU. Default `GPU_MIN_BYTES`.
     #[cfg(test)]
     pub fn set_gpu_min_bytes(&self, n: usize) {
         self.gpu_min_bytes.set(n);
@@ -578,7 +581,7 @@ impl ViewerCtl {
         let path = self.pics.borrow()[self.index.get()].path.clone();
         let (w, h) = decode::capped(self.px.get());
         let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
-        let gpu = if bytes >= self.gpu_min_bytes.get() { self.gpu.borrow().clone() } else { None };
+        let gpu = if bytes > self.gpu_min_bytes.get() { self.gpu.borrow().clone() } else { None };
         self.decoder.full(self.id.get(), path, gpu);
     }
 
@@ -1674,8 +1677,8 @@ mod tests {
         v.key(&[Key::Control], "=");
         assert_eq!(pump(&v), format!("Full {}", v.id()));
         assert_eq!(images(&v.win)[0], (1360, 1020));
-        // The line falls at the full copy's own size: 1360 × 1020 px, 4 bytes each.
-        for (min, came) in [(1360 * 1020 * 4, "FullTexture"), (1360 * 1020 * 4 + 1, "Full")] {
+        // Only a full copy over the line goes: 1360 × 1020 px, 4 bytes each.
+        for (min, came) in [(1360 * 1020 * 4 - 1, "FullTexture"), (1360 * 1020 * 4, "Full")] {
             v.key(&[Key::Control], "0");
             v.ctl.set_gpu_min_bytes(min);
             v.key(&[Key::Control], "=");
@@ -1719,6 +1722,33 @@ mod tests {
     }
 
     /// A reopen after the 30 s release: the window's device went and a new one came while the texture was on its way.
+    /// Slint won't wrap the texture: the GPU path goes off for the session, and the zoom gets the buffer at once, with no
+    /// error line.
+    #[test]
+    fn a_texture_slint_refuses_falls_back_to_the_buffer() {
+        let v = rig();
+        open_big(&v);
+        let (h, alive) = GpuHandle::fake_refused(v.ctl.generation.get());
+        v.ctl.set_gpu_min_bytes(0);
+        v.ctl.rendering(Rendering::Before(Some(h)));
+        assert!(!v.ctl.wants_gpu(), "it holds one");
+        assert!(alive.strong_count() > 0, "the controller holds it");
+        v.key(&[Key::Control], "=");
+        let asked = v.dec.fulls_asked();
+        assert_eq!(pump(&v), format!("FullTexture {}", v.id()), "refused as it's wrapped");
+        assert!(!v.ctl.wants_gpu(), "the GPU path is off");
+        assert_eq!(v.dec.fulls_asked(), asked + 1, "asked again at once");
+        // The fake's uploads succeed: a job with the handle would come as a texture again.
+        assert_eq!(pump(&v), format!("Full {}", v.id()));
+        assert_eq!(images(&v.win), [(1360, 1020), (680, 510), (0, 0)]);
+        assert_eq!(v.win.get_error(), "");
+        assert!(let_go(&alive), "the controller and the worker let go");
+        // Off for the session: a frame's handle isn't kept.
+        let (h, alive) = GpuHandle::fake(v.ctl.generation.get(), false);
+        v.ctl.rendering(Rendering::Before(Some(h)));
+        assert_eq!(alive.strong_count(), 0);
+    }
+
     #[test]
     fn a_texture_from_an_older_device_is_dropped() {
         let v = rig();

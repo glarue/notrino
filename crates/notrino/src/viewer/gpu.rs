@@ -55,7 +55,7 @@ enum Backend {
     #[cfg(target_os = "macos")]
     Wgpu { device: wgpu::Device, queue: wgpu::Queue },
     #[cfg(test)]
-    Fake { fails: bool, _alive: Arc<()> },
+    Fake { fails: bool, refused: bool, _alive: Arc<()> },
 }
 
 impl GpuHandle {
@@ -69,9 +69,20 @@ impl GpuHandle {
     /// as some clone of the handle does.
     #[cfg(test)]
     pub fn fake(generation: u64, fails: bool) -> (GpuHandle, std::sync::Weak<()>) {
+        Self::fake_with(generation, fails, false)
+    }
+
+    /// A fake handle whose uploads succeed, but whose pictures Slint won't wrap: `into_image` is an `Import` error.
+    #[cfg(test)]
+    pub fn fake_refused(generation: u64) -> (GpuHandle, std::sync::Weak<()>) {
+        Self::fake_with(generation, false, true)
+    }
+
+    #[cfg(test)]
+    fn fake_with(generation: u64, fails: bool, refused: bool) -> (GpuHandle, std::sync::Weak<()>) {
         let alive = Arc::new(());
         let weak = Arc::downgrade(&alive);
-        (GpuHandle { generation, backend: Arc::new(Backend::Fake { fails, _alive: alive }) }, weak)
+        (GpuHandle { generation, backend: Arc::new(Backend::Fake { fails, refused, _alive: alive }) }, weak)
     }
 
     /// The device generation the handle's device and queue belong to.
@@ -92,7 +103,9 @@ impl GpuHandle {
             #[cfg(test)]
             Backend::Fake { fails: true, .. } => Err(UploadError::Device("fake failure".into())),
             #[cfg(test)]
-            Backend::Fake { fails: false, .. } => {
+            Backend::Fake { fails: false, refused: true, .. } => Ok(GpuPicture(Picture::Refused(buf.width(), buf.height()))),
+            #[cfg(test)]
+            Backend::Fake { fails: false, refused: false, .. } => {
                 Ok(GpuPicture(Picture::Fake(SharedPixelBuffer::clone_from_slice(buf.as_bytes(), buf.width(), buf.height()))))
             }
         }
@@ -108,6 +121,9 @@ enum Picture {
     Texture(wgpu::Texture),
     #[cfg(test)]
     Fake(SharedPixelBuffer<Rgba8Pixel>),
+    /// A fake picture of this size that Slint won't wrap.
+    #[cfg(test)]
+    Refused(u32, u32),
 }
 
 impl GpuPicture {
@@ -118,6 +134,8 @@ impl GpuPicture {
             Picture::Texture(ref t) => (t.width(), t.height()),
             #[cfg(test)]
             Picture::Fake(ref buf) => (buf.width(), buf.height()),
+            #[cfg(test)]
+            Picture::Refused(w, h) => (w, h),
         }
     }
 
@@ -129,6 +147,8 @@ impl GpuPicture {
             Picture::Texture(t) => Image::try_from(t).map_err(|e| UploadError::Import(e.to_string())),
             #[cfg(test)]
             Picture::Fake(buf) => Ok(Image::from_rgba8(buf)),
+            #[cfg(test)]
+            Picture::Refused(..) => Err(UploadError::Import("fake refusal".into())),
         }
     }
 }
@@ -269,6 +289,14 @@ mod tests {
         assert_eq!(pic.size(), (3, 2));
         let img = pic.into_image().unwrap();
         assert_eq!(img.to_rgba8().unwrap().as_bytes(), buf.as_bytes());
+    }
+
+    #[test]
+    fn a_refused_fake_picture_uploads_but_wont_wrap() {
+        let (handle, _alive) = GpuHandle::fake_refused(1);
+        let pic = handle.upload(&SharedPixelBuffer::<Rgba8Pixel>::new(3, 2)).unwrap();
+        assert_eq!(pic.size(), (3, 2));
+        assert!(matches!(pic.into_image(), Err(UploadError::Import(_))));
     }
 
     #[test]
