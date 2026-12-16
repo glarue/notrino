@@ -124,6 +124,7 @@ fn viewer() -> (Decoder, Receiver<String>) {
         let s = match got {
             Decoded::Fit { buf, .. } => format!("fit {}x{}", buf.width(), buf.height()),
             Decoded::Full { buf, .. } => format!("full {}x{}", buf.width(), buf.height()),
+            Decoded::FullTexture { pic, .. } => format!("full texture {}x{}", pic.size().0, pic.size().1),
             Decoded::FullFailed { .. } => "full failed".into(),
             Decoded::Failed { why, .. } => format!("failed {why:?}"),
             Decoded::Placeholder { .. } => "placeholder".into(),
@@ -150,7 +151,7 @@ fn view_in_box(d: &Decoder, rx: &Receiver<String>, id: u64, (path, shown): (&Pat
     d.open(id, path.to_path_buf(), shown);
     assert_eq!(rx.recv_timeout(WAIT).unwrap(), format!("fit {}x{}", fit.0, fit.1));
     if let Some(full) = full {
-        d.full(id, path.to_path_buf());
+        d.full(id, path.to_path_buf(), None);
         assert_eq!(rx.recv_timeout(WAIT).unwrap(), format!("full {}x{}", full.0, full.1));
     }
     d.release();

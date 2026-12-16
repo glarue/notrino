@@ -1,6 +1,6 @@
 //! Decoding the viewer's pictures on a worker thread of its own, apart from the thumbnail queue: the largest cached
-//! thumbnail first, then the copy shown at fit, and the full picture on request. The worker holds nothing between jobs;
-//! work for a picture already left delivers nothing.
+//! thumbnail first, then the copy shown at fit, and the full picture on request, uploaded to the window's GPU when the
+//! request carries a handle. The worker holds nothing between jobs; work for a picture already left delivers nothing.
 
 use std::cell::Cell;
 use std::panic::{catch_unwind, AssertUnwindSafe, UnwindSafe};
@@ -12,6 +12,7 @@ use std::sync::Arc;
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 
 use super::geometry::MAX_TEXTURE;
+use super::gpu::{GpuHandle, GpuPicture, UploadError};
 use crate::picture_decode::{self, DecodeError};
 use crate::thumbs;
 
@@ -59,6 +60,9 @@ pub enum Decoded {
     Fit { id: u64, buf: SharedPixelBuffer<Rgba8Pixel> },
     /// The full picture, as `full` asked: its own size (EXIF applied), or smaller for one longer than a texture.
     Full { id: u64, buf: SharedPixelBuffer<Rgba8Pixel> },
+    /// The full picture, as `full` asked with a handle: uploaded on that handle's device, of device generation
+    /// `generation`. Only a window still on that generation may draw it.
+    FullTexture { id: u64, generation: u64, pic: GpuPicture },
     /// The full picture `full` asked for can't be decoded (its file changed or went since it opened).
     FullFailed { id: u64 },
     /// The picture can't be shown, and why.
@@ -98,9 +102,14 @@ fn full(path: &Path) -> Result<SharedPixelBuffer<Rgba8Pixel>, Fail> {
     decoded(path, || picture_decode::full(path, MAX_TEXTURE).map(|(buf, _)| buf))
 }
 
+/// `buf` uploaded on `gpu`'s device. An upload that panics costs that texture, not the worker: it is an error.
+fn uploaded(gpu: &GpuHandle, buf: &SharedPixelBuffer<Rgba8Pixel>) -> Result<GpuPicture, UploadError> {
+    catch_unwind(AssertUnwindSafe(|| gpu.upload(buf))).unwrap_or_else(|_| Err(UploadError::Device("the upload panicked".into())))
+}
+
 enum Job {
     Open(u64, PathBuf, (u32, u32)),
-    Full(u64, PathBuf),
+    Full(u64, PathBuf, Option<GpuHandle>),
 }
 
 /// The worker's side of a `Decoder`.
@@ -115,7 +124,7 @@ impl<F: Fn(Decoded)> Worker<F> {
         for job in rx {
             match job {
                 Job::Open(id, path, size) => self.open(id, &path, size),
-                Job::Full(id, path) => self.full_picture(id, &path),
+                Job::Full(id, path, gpu) => self.full_picture(id, &path, gpu),
             }
         }
     }
@@ -151,14 +160,34 @@ impl<F: Fn(Decoded)> Worker<F> {
         }
     }
 
-    /// The full picture, or word that it can't be decoded.
-    fn full_picture(&self, id: u64, path: &Path) {
+    /// The full picture, or word that it can't be decoded. With `gpu`, it goes to the GPU and comes as a texture, or as
+    /// the buffer when the upload fails. The buffer and `gpu` go when the job ends, after the delivery.
+    fn full_picture(&self, id: u64, path: &Path, gpu: Option<GpuHandle>) {
         if !self.is_current(id) {
             return;
         }
-        match full(path) {
-            Ok(buf) => self.send(id, Decoded::Full { id, buf }),
-            Err(_) => self.send(id, Decoded::FullFailed { id }),
+        let buf = match full(path) {
+            Ok(buf) => buf,
+            Err(_) => {
+                self.send(id, Decoded::FullFailed { id });
+                return;
+            }
+        };
+        let Some(gpu) = gpu else {
+            self.send(id, Decoded::Full { id, buf });
+            return;
+        };
+        // Left while it decoded: no upload.
+        if !self.is_current(id) {
+            return;
+        }
+        match uploaded(&gpu, &buf) {
+            // Left during the upload: `send` drops the texture.
+            Ok(pic) => self.send(id, Decoded::FullTexture { id, generation: gpu.generation(), pic }),
+            Err(e) => {
+                log::debug!("viewer: picture {id} stays a buffer, its upload failed: {e:?}");
+                self.send(id, Decoded::Full { id, buf });
+            }
         }
     }
 }
@@ -189,10 +218,12 @@ impl Decoder {
         let _ = self.tx.send(Job::Open(id, path, size));
     }
 
-    /// Picture `id` at full size. Nothing for an id that is stale by the time the worker comes to it.
-    pub fn full(&self, id: u64, path: PathBuf) {
+    /// Picture `id` at full size: uploaded on `gpu`'s device when given (`FullTexture`, or `Full` if the upload fails),
+    /// else a buffer (`Full`). Nothing for an id that is stale by the time the worker comes to it. The worker holds `gpu`
+    /// only until that job ends.
+    pub fn full(&self, id: u64, path: PathBuf, gpu: Option<GpuHandle>) {
         self.fulls.set(self.fulls.get() + 1);
-        let _ = self.tx.send(Job::Full(id, path));
+        let _ = self.tx.send(Job::Full(id, path, gpu));
     }
 
     /// The viewer closed: every picture is stale from this call on (ids start at 1).
@@ -210,6 +241,7 @@ impl Decoder {
 mod tests {
     use super::*;
     use crate::thumbs::{self, ThumbCache, THUMB_CACHE_BYTES};
+    use crate::viewer::gpu::GpuHandle;
     use std::fs;
     use std::path::Path;
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -258,6 +290,7 @@ mod tests {
             Decoded::Placeholder { id, .. }
             | Decoded::Fit { id, .. }
             | Decoded::Full { id, .. }
+            | Decoded::FullTexture { id, .. }
             | Decoded::FullFailed { id }
             | Decoded::Failed { id, .. } => id,
         }
@@ -270,6 +303,9 @@ mod tests {
             Decoded::Placeholder { id, buf } => format!("Placeholder {id} buf {}", wh(buf)),
             Decoded::Fit { id, buf } => format!("Fit {id} buf {}", wh(buf)),
             Decoded::Full { id, buf } => format!("Full {id} buf {}", wh(buf)),
+            Decoded::FullTexture { id, generation, pic } => {
+                format!("FullTexture {id} generation {generation} {}x{}", pic.size().0, pic.size().1)
+            }
             Decoded::FullFailed { id } => format!("FullFailed {id}"),
             Decoded::Failed { id, why } => format!("Failed {id} {why:?}"),
         }
@@ -303,7 +339,7 @@ mod tests {
         d.open(1, p.clone(), (150, 100));
         assert_eq!(what(&next(&rx).0), "Fit 1 buf 150x100");
         assert_eq!(d.fulls_asked(), 0);
-        d.full(1, p);
+        d.full(1, p, None);
         assert_eq!(what(&next(&rx).0), "Full 1 buf 300x200");
         assert_eq!(d.fulls_asked(), 1);
     }
@@ -316,7 +352,7 @@ mod tests {
         d.open(1, p.clone(), (15, 10));
         assert_eq!(what(&next(&rx).0), "Fit 1 buf 15x10");
         std::fs::remove_file(&p).unwrap();
-        d.full(1, p);
+        d.full(1, p, None);
         assert_eq!(what(&next(&rx).0), "FullFailed 1");
         assert!(rest(d, &rx).is_empty());
     }
@@ -329,7 +365,7 @@ mod tests {
         let (d, rx) = rig(None);
         d.open(1, p.clone(), (20, 40));
         assert_eq!(what(&next(&rx).0), "Fit 1 buf 20x40");
-        d.full(1, p);
+        d.full(1, p, None);
         assert_eq!(what(&next(&rx).0), "Full 1 buf 20x40");
     }
 
@@ -342,7 +378,7 @@ mod tests {
         let (d, rx) = rig(None);
         d.open(1, long.clone(), (100, 1));
         assert_eq!(what(&next(&rx).0), "Fit 1 buf 100x1");
-        d.full(1, long);
+        d.full(1, long, None);
         assert_eq!(what(&next(&rx).0), "Full 1 buf 16384x1");
     }
 
@@ -420,7 +456,7 @@ mod tests {
         d.open(1, a.clone(), (30, 20));
         // The worker is held inside the delivery for 1 while its full picture is asked for, then 2 and 3 are opened.
         assert_eq!(what(&next(&rx).0), "Fit 1 buf 30x20");
-        d.full(1, a);
+        d.full(1, a, None);
         d.open(2, b, (30, 20));
         d.open(3, c, (30, 20));
         go.send(()).unwrap();
@@ -439,10 +475,57 @@ mod tests {
         });
         d.open(1, p.clone(), (30, 20));
         assert_eq!(what(&next(&rx).0), "Fit 1 buf 30x20"); // the worker now waits inside that delivery
-        d.full(1, p);
+        d.full(1, p, None);
         d.release();
         go.send(()).unwrap();
         assert!(rest(d, &rx).is_empty(), "nothing for the picture closed");
+    }
+
+    /// A full picture asked for with a handle comes as a texture on its device, in its generation; one the handle can't
+    /// upload comes as the buffer. The worker lets go of each handle as its job ends.
+    #[test]
+    fn a_full_with_a_handle_comes_as_a_texture_and_the_job_lets_go_of_it() {
+        let t = tempfile::tempdir().unwrap();
+        let p = picture(t.path(), "a.png", 300, 200);
+        let missing = t.path().join("missing.png");
+        let (d, rx) = rig(None);
+        d.open(1, p.clone(), (150, 100));
+        assert_eq!(what(&next(&rx).0), "Fit 1 buf 150x100");
+        let (h, alive) = GpuHandle::fake(7, false);
+        d.full(1, p.clone(), Some(h));
+        assert_eq!(what(&next(&rx).0), "FullTexture 1 generation 7 300x200");
+        let (h, failing) = GpuHandle::fake(7, true);
+        assert!(failing.strong_count() > 0);
+        d.full(1, p, Some(h));
+        assert_eq!(what(&next(&rx).0), "Full 1 buf 300x200", "a failed upload sends the buffer");
+        // A round trip: once a later job is answered, the ones before it are over.
+        d.open(2, missing, (1, 1));
+        assert_eq!(what(&next(&rx).0), "Failed 2 Gone");
+        assert_eq!((alive.strong_count(), failing.strong_count()), (0, 0));
+    }
+
+    /// A full picture asked for with a handle, for a picture left before the worker came to it: nothing, no upload, and
+    /// the handle let go of.
+    #[test]
+    fn a_stale_full_with_a_handle_delivers_nothing_and_lets_go_of_it() {
+        let t = tempfile::tempdir().unwrap();
+        let p = picture(t.path(), "a.png", 30, 20);
+        let (go, gate) = mpsc::channel::<()>();
+        let (d, rx) = rig_with(None, move |id| {
+            if id == 1 {
+                let _ = gate.recv();
+            }
+        });
+        d.open(1, p.clone(), (30, 20));
+        assert_eq!(what(&next(&rx).0), "Fit 1 buf 30x20"); // the worker now waits inside that delivery
+        let (h, alive) = GpuHandle::fake(1, false);
+        d.full(1, p.clone(), Some(h));
+        d.open(2, p, (30, 20));
+        assert!(alive.strong_count() > 0, "the job holds it");
+        go.send(()).unwrap();
+        assert_eq!(what(&next(&rx).0), "Fit 2 buf 30x20");
+        assert_eq!(alive.strong_count(), 0);
+        assert!(rest(d, &rx).is_empty());
     }
 
     #[test]

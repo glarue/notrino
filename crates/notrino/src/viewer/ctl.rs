@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use slint::{ComponentHandle, Image};
 
-use super::decode::{Decoded, Decoder};
+use super::decode::{self, Decoded, Decoder};
 use super::geometry::{Step, View};
+use super::gpu::{GpuHandle, GPU_MIN_BYTES};
 use super::zoom::ZoomAnim;
 use super::ViewPicture;
 use crate::motion::config::ViewerCfg;
@@ -24,6 +25,8 @@ const NO_DISPLAY: (Rect, f64) = (Rect { x: 0, y: 0, w: 1280, h: 800 }, 1.0);
 const EPS: f64 = 1e-9;
 /// How long a close waits for its cleared frame to be drawn before its `done` runs anyway.
 const CLOSE_FALLBACK: Duration = Duration::from_millis(100);
+/// Frames asked for after a texture leaves the window: wgpu frees it 2–5 frames later.
+const SETTLE_TEXTURE: u32 = 5;
 
 /// What the graphics hook (`ViewerCtl::set_graphics_hook`) does with the window's GPU memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,12 +38,26 @@ pub enum Graphics {
     Release,
 }
 
-/// Where the full picture of the one on screen is: not wanted, asked of the decoder, or in the window.
+/// Where the full picture of the one on screen is: not wanted, asked of the decoder, or in the window as a buffer or as
+/// a texture on the window's device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Full {
     None,
     Asked,
     Here,
+    Texture,
+}
+
+/// What the window's rendering notifier says, as `ViewerCtl::rendering` takes it.
+pub enum Rendering {
+    /// The window's graphics were set up: a new device.
+    Setup,
+    /// A frame is about to be drawn; with the window's device and queue when `ViewerCtl::wants_gpu` said so.
+    Before(Option<GpuHandle>),
+    /// A frame was drawn.
+    After,
+    /// The window's graphics are let go of: its device goes.
+    Teardown,
 }
 
 /// "<label>, picture <n> of <of>": what VoiceOver reads for the picture.
@@ -81,9 +98,22 @@ pub struct ViewerCtl {
     /// A close's `done`, waiting for the cleared frame to be drawn (or the fallback timer).
     closing: RefCell<Option<Box<dyn FnOnce()>>>,
     closing_timer: slint::Timer,
-    /// A picture went into or out of the window: the frame after the one that draws it is asked for too. wgpu frees an
-    /// upload's staging copy and a dropped texture only at a later frame's submit.
-    settle: Cell<bool>,
+    /// Frames still to ask for once one is drawn. A picture went into or out of the window: wgpu frees an upload's
+    /// staging copy and a dropped buffer's texture only at a later frame's submit (one frame), a dropped texture of ours
+    /// 2–5 frames later (`SETTLE_TEXTURE`).
+    settle: Cell<u32>,
+    /// The size of the picture on screen, px, as read at its load: what its full copy costs.
+    px: Cell<(u32, u32)>,
+    /// The window's device and queue while open, from a frame's `BeforeRendering`, for the decoder's uploads. Let go of at
+    /// close and with its device generation.
+    gpu: RefCell<Option<GpuHandle>>,
+    /// The window's device generation: one up at every `RenderingSetup` and `RenderingTeardown`. A texture made in an
+    /// older one is dropped on arrival: drawing it aborts the app.
+    generation: Cell<u64>,
+    /// The GPU path is off for the session: Slint wouldn't wrap a texture.
+    gpu_off: Cell<bool>,
+    /// A full copy of at least this many bytes goes to the GPU; a smaller one stays a buffer.
+    gpu_min_bytes: Cell<usize>,
     me: Weak<ViewerCtl>,
 }
 
@@ -110,7 +140,12 @@ impl ViewerCtl {
             graphics_hook: RefCell::new(Box::new(|_| true)),
             closing: RefCell::new(None),
             closing_timer: slint::Timer::default(),
-            settle: Cell::new(false),
+            settle: Cell::new(0),
+            px: Cell::new((1, 1)),
+            gpu: RefCell::new(None),
+            generation: Cell::new(0),
+            gpu_off: Cell::new(false),
+            gpu_min_bytes: Cell::new(GPU_MIN_BYTES),
             me: me.clone(),
         });
         let w = Rc::downgrade(&c);
@@ -134,10 +169,17 @@ impl ViewerCtl {
         let w = Rc::downgrade(&c);
         win.on_pinch_ended(move || with(&w, |c| c.pinch_ended()));
         let w = Rc::downgrade(&c);
-        let notified = win.window().set_rendering_notifier(move |state, _| match state {
-            slint::RenderingState::BeforeRendering => with(&w, |c| c.frame()),
-            slint::RenderingState::AfterRendering => with(&w, |c| c.rendered()),
-            _ => {}
+        let notified = win.window().set_rendering_notifier(move |state, api| {
+            with(&w, |c| match state {
+                slint::RenderingState::RenderingSetup => c.rendering(Rendering::Setup),
+                // The device and queue are cloned only when wanted, not every frame.
+                slint::RenderingState::BeforeRendering => {
+                    c.rendering(Rendering::Before(if c.wants_gpu() { gpu_handle(api, c.generation.get()) } else { None }))
+                }
+                slint::RenderingState::AfterRendering => c.rendering(Rendering::After),
+                slint::RenderingState::RenderingTeardown => c.rendering(Rendering::Teardown),
+                _ => {}
+            })
         });
         match notified {
             Ok(()) => c.ticked.set(true),
@@ -171,11 +213,13 @@ impl ViewerCtl {
         Some(self.load(self.index.get()))
     }
 
-    /// Drops the pictures, the buffers and a running zoom; whatever the decoder still has on its way for them is stale.
+    /// Drops the pictures, the buffers and a running zoom, and lets go of the window's device; whatever the decoder still
+    /// has on its way for them is stale.
     pub fn close(&self) {
         self.forget();
+        self.gpu.take();
         // The cleared frame is the close's last; the window is about to be ordered out.
-        self.settle.set(false);
+        self.settle.set(0);
         *self.view.borrow_mut() = None;
         self.pics.borrow_mut().clear();
         self.index.set(0);
@@ -211,12 +255,14 @@ impl ViewerCtl {
 
     /// Puts what the decoder delivered for the picture on screen in the window; a delivery for any other picture, or
     /// after `close`, changes nothing. A full picture is taken only while asked for, and dropped on arrival when the zoom
-    /// already rests at fit again; one that can't be decoded leaves the fit copy up, and the next zoom asks again.
+    /// already rests at fit again; one that can't be decoded leaves the fit copy up, and the next zoom asks again. So
+    /// does a texture from an older device generation, which is dropped unwrapped.
     pub fn on_decoded(&self, d: Decoded) {
         let id = match &d {
             Decoded::Placeholder { id, .. }
             | Decoded::Fit { id, .. }
             | Decoded::Full { id, .. }
+            | Decoded::FullTexture { id, .. }
             | Decoded::FullFailed { id }
             | Decoded::Failed { id, .. } => *id,
         };
@@ -232,7 +278,7 @@ impl ViewerCtl {
             }
             Decoded::Fit { buf, .. } => {
                 w.set_fit_copy(Image::from_rgba8(buf));
-                self.settle.set(true);
+                self.settle_for(1);
                 w.set_placeholder(Image::default());
             }
             Decoded::Full { buf, .. } => {
@@ -243,8 +289,31 @@ impl ViewerCtl {
                     self.full.set(Full::None);
                 } else {
                     w.set_full(Image::from_rgba8(buf));
-                    self.settle.set(true);
+                    self.settle_for(1);
                     self.full.set(Full::Here);
+                }
+            }
+            Decoded::FullTexture { generation, pic, .. } => {
+                if self.full.get() != Full::Asked {
+                    return;
+                }
+                // Its device is gone: drawing it would abort the app.
+                if self.resting_at_fit() || generation != self.generation.get() {
+                    self.full.set(Full::None);
+                    return;
+                }
+                match pic.into_image() {
+                    Ok(img) => {
+                        w.set_full(img);
+                        self.settle_for(1);
+                        self.full.set(Full::Texture);
+                    }
+                    Err(e) => {
+                        log::warn!("viewer: a texture couldn't be shown ({e:?}); full pictures stay buffers from now on");
+                        self.gpu_off.set(true);
+                        self.gpu.take();
+                        self.full.set(Full::None);
+                    }
                 }
             }
             Decoded::FullFailed { .. } => {
@@ -315,6 +384,39 @@ impl ViewerCtl {
         }
     }
 
+    /// What the window's rendering notifier says (tests call it directly). `Setup` and `Teardown` each start a device
+    /// generation and let go of the handle, whose device is the last one; `Teardown` also takes the full picture out of
+    /// the window, since drawing a texture from a device that's gone aborts the app. `Before` ticks a running zoom
+    /// (`frame`) and keeps its handle while `wants_gpu`; `After` asks for the frames still due (`rendered`).
+    pub fn rendering(&self, r: Rendering) {
+        match r {
+            Rendering::Setup => self.next_generation(),
+            Rendering::Before(h) => {
+                if let Some(h) = h.filter(|h| self.wants_gpu() && h.generation() == self.generation.get()) {
+                    *self.gpu.borrow_mut() = Some(h);
+                }
+                self.frame();
+            }
+            Rendering::After => self.rendered(),
+            Rendering::Teardown => {
+                self.next_generation();
+                self.take_full_out();
+            }
+        }
+    }
+
+    /// The window's device and queue are wanted for a frame's `Before`: the viewer is open, holds none, and the GPU
+    /// path is on.
+    pub fn wants_gpu(&self) -> bool {
+        self.is_open() && self.gpu.borrow().is_none() && !self.gpu_off.get()
+    }
+
+    /// The least full copy, in bytes, that goes to the GPU. Default `GPU_MIN_BYTES`.
+    #[cfg(test)]
+    pub fn set_gpu_min_bytes(&self, n: usize) {
+        self.gpu_min_bytes.set(n);
+    }
+
     /// The window wears `k` (the app gives it Browse's colors: opaque, whatever the panel's opacity).
     pub fn apply_theme(&self, k: &Tokens) {
         if let Some(w) = self.win.upgrade() {
@@ -330,7 +432,9 @@ impl ViewerCtl {
     /// event loop's next turn. Not here, inside the render: its release would drop what the renderer still uses. A show
     /// before then keeps the viewer up (`cancel_close` stops the timer).
     fn rendered(&self) {
-        if self.settle.take() {
+        let n = self.settle.get();
+        if n > 0 {
+            self.settle.set(n - 1);
             if let Some(w) = self.win.upgrade() {
                 w.window().request_redraw();
             }
@@ -371,11 +475,12 @@ impl ViewerCtl {
         self.id.set(id);
         self.index.set(i);
         self.forget();
-        // A failed open sets no `Fit` to ask later; the dropped full texture still needs a frame to go.
-        self.settle.set(true);
+        // A failed open sets no `Fit` to ask later; the dropped fit copy still needs a frame to go.
+        self.settle_for(1);
         let (work, scale) = self.work.get();
         // A size that can't be read counts as 1×1 (the minimum window); the decoder's `Failed` says why.
-        let view = View::new(thumbs::image_size(&pic.path).unwrap_or((1, 1)), work, scale);
+        self.px.set(thumbs::image_size(&pic.path).unwrap_or((1, 1)));
+        let view = View::new(self.px.get(), work, scale);
         let (frame, fit) = (view.frame(), view.fit_px());
         *self.view.borrow_mut() = Some(view);
         if let Some(w) = self.win.upgrade() {
@@ -393,6 +498,7 @@ impl ViewerCtl {
         a.cancel();
         self.anim.set(a);
         self.pinch.set(None);
+        self.take_full_out();
         self.full.set(Full::None);
         if let Some(w) = self.win.upgrade() {
             w.set_full(Image::default());
@@ -427,13 +533,35 @@ impl ViewerCtl {
     /// copy. One still on its way stays asked for: it is dropped as it lands if the zoom is at fit then.
     fn rest(&self) {
         self.put();
-        if self.full.get() == Full::Here && self.resting_at_fit() {
-            if let Some(w) = self.win.upgrade() {
-                w.set_full(Image::default());
-            }
-            self.settle.set(true);
-            self.full.set(Full::None);
+        if self.resting_at_fit() {
+            self.take_full_out();
         }
+    }
+
+    /// Takes the full picture out of the window, if it's there, and asks for the frames that free it: `SETTLE_TEXTURE`
+    /// for a texture, one for a buffer.
+    fn take_full_out(&self) {
+        let frames = match self.full.get() {
+            Full::Texture => SETTLE_TEXTURE,
+            Full::Here => 1,
+            Full::None | Full::Asked => return,
+        };
+        if let Some(w) = self.win.upgrade() {
+            w.set_full(Image::default());
+        }
+        self.settle_for(frames);
+        self.full.set(Full::None);
+    }
+
+    /// At least `frames` more are asked for once one is drawn.
+    fn settle_for(&self, frames: u32) {
+        self.settle.set(self.settle.get().max(frames));
+    }
+
+    /// A new device generation (`RenderingSetup`, `RenderingTeardown`): the handle held is the old device's, so it goes.
+    fn next_generation(&self) {
+        self.generation.set(self.generation.get() + 1);
+        self.gpu.take();
     }
 
     /// A zoom past fit is starting: asks for the full picture, unless the fit copy already is the whole picture, it is
@@ -448,7 +576,10 @@ impl ViewerCtl {
         }
         self.full.set(Full::Asked);
         let path = self.pics.borrow()[self.index.get()].path.clone();
-        self.decoder.full(self.id.get(), path);
+        let (w, h) = decode::capped(self.px.get());
+        let bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        let gpu = if bytes >= self.gpu_min_bytes.get() { self.gpu.borrow().clone() } else { None };
+        self.decoder.full(self.id.get(), path, gpu);
     }
 
     /// ← or →: the previous or next picture, refitted on the same display, its frame sent to the hook. Nothing past
@@ -579,12 +710,28 @@ fn with(w: &Weak<ViewerCtl>, f: impl FnOnce(&ViewerCtl)) {
     }
 }
 
+/// The window's device and queue, as the rendering notifier hands them out, in device generation `generation`. macOS
+/// only (wgpu on Metal); elsewhere, and on another renderer, none.
+#[cfg(target_os = "macos")]
+fn gpu_handle(api: &slint::GraphicsAPI<'_>, generation: u64) -> Option<GpuHandle> {
+    match api {
+        slint::GraphicsAPI::WGPU30 { device, queue, .. } => Some(GpuHandle::wgpu(device.clone(), queue.clone(), generation)),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn gpu_handle(_: &slint::GraphicsAPI<'_>, _: u64) -> Option<GpuHandle> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::key_tests::{backend, chord};
     use crate::thumbs::{ThumbCache, THUMB_CACHE_BYTES};
     use crate::viewer::decode::Fail;
+    use crate::viewer::gpu::GpuHandle;
     use i_slint_backend_testing::{AccessibleRole, ElementHandle};
     use slint::platform::Key;
     use slint::{Rgba8Pixel, SharedPixelBuffer, SharedString};
@@ -689,6 +836,7 @@ mod tests {
             Decoded::Placeholder { id, .. } => format!("Placeholder {id}"),
             Decoded::Fit { id, .. } => format!("Fit {id}"),
             Decoded::Full { id, .. } => format!("Full {id}"),
+            Decoded::FullTexture { id, .. } => format!("FullTexture {id}"),
             Decoded::FullFailed { id } => format!("FullFailed {id}"),
             Decoded::Failed { id, why } => format!("Failed {id} {why:?}"),
         };
@@ -1207,9 +1355,9 @@ mod tests {
         v.key(&[Key::Control], "=");
         assert_eq!(pump(&v), format!("Full {}", v.id()));
         v.ctl.rendered();
-        assert!(!v.ctl.settle.get());
+        assert_eq!(v.ctl.settle.get(), 0);
         v.key(&[], Key::RightArrow);
-        assert!(v.ctl.settle.get());
+        assert_eq!(v.ctl.settle.get(), 1);
     }
 
     #[test]
@@ -1218,9 +1366,9 @@ mod tests {
         open_big(&v);
         v.key(&[Key::Control], "=");
         assert_eq!(pump(&v), format!("Full {}", v.id()));
-        assert!(v.ctl.settle.get(), "the full picture went in");
+        assert_eq!(v.ctl.settle.get(), 1, "the full picture went in");
         v.ctl.close();
-        assert!(!v.ctl.settle.get());
+        assert_eq!(v.ctl.settle.get(), 0);
     }
 
     #[test]
@@ -1394,17 +1542,17 @@ mod tests {
         let v = rig();
         v.open(&["big.png"], 0).unwrap();
         assert_eq!(pump(&v), format!("Fit {}", v.id()));
-        assert!(v.ctl.settle.get(), "the fit copy went in");
+        assert_eq!(v.ctl.settle.get(), 1, "the fit copy went in");
         v.ctl.rendered();
-        assert!(!v.ctl.settle.get());
+        assert_eq!(v.ctl.settle.get(), 0);
         v.ctl.rendered();
-        assert!(!v.ctl.settle.get(), "once, not every frame");
+        assert_eq!(v.ctl.settle.get(), 0, "once, not every frame");
         v.key(&[Key::Control], "=");
         assert_eq!(pump(&v), format!("Full {}", v.id()));
-        assert!(v.ctl.settle.get(), "the full picture went in");
+        assert_eq!(v.ctl.settle.get(), 1, "the full picture went in");
         v.ctl.rendered();
         v.key(&[Key::Control], "0");
-        assert!(v.ctl.settle.get(), "the full picture went out");
+        assert_eq!(v.ctl.settle.get(), 1, "the full picture went out");
     }
 
     #[test]
@@ -1482,5 +1630,193 @@ mod tests {
         let card = v.win.global::<crate::Theme>().get_card();
         assert_eq!(card, browse.global::<crate::Theme>().get_card());
         assert_eq!(card.alpha(), 255);
+    }
+
+    /// Hands the open viewer a fake GPU handle on the current device generation, as a frame's `BeforeRendering` does,
+    /// and sends every full picture to the GPU (`gpu_min_bytes` 0). Returns a clone of the handle, and a `Weak` that
+    /// dies once no clone is left.
+    fn give_gpu(v: &Rig, fails: bool) -> (GpuHandle, std::sync::Weak<()>) {
+        let (h, alive) = GpuHandle::fake(v.ctl.generation.get(), fails);
+        v.ctl.set_gpu_min_bytes(0);
+        assert!(v.ctl.wants_gpu(), "open, and holding none");
+        v.ctl.rendering(Rendering::Before(Some(h.clone())));
+        assert!(!v.ctl.wants_gpu(), "it holds one now");
+        (h, alive)
+    }
+
+    /// No clone of a fake handle is left within 10 s: whoever held one let go.
+    fn let_go(alive: &std::sync::Weak<()>) -> bool {
+        let until = std::time::Instant::now() + WAIT;
+        while alive.strong_count() > 0 {
+            if std::time::Instant::now() > until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    /// Hands deliveries to the controller (`pump`) until `want`.
+    fn pump_until(v: &Rig, want: &str) {
+        while pump(v) != want {}
+    }
+
+    #[test]
+    fn a_big_pictures_zoom_asks_for_a_texture_and_a_small_one_a_buffer() {
+        let v = rig();
+        open_big(&v);
+        let (_h, _alive) = give_gpu(&v, false);
+        v.key(&[Key::Control], "=");
+        assert_eq!(pump(&v), format!("FullTexture {}", v.id()));
+        assert_eq!(images(&v.win)[0], (1360, 1020));
+        v.key(&[Key::Control], "0");
+        v.ctl.set_gpu_min_bytes(usize::MAX);
+        v.key(&[Key::Control], "=");
+        assert_eq!(pump(&v), format!("Full {}", v.id()));
+        assert_eq!(images(&v.win)[0], (1360, 1020));
+        // The line falls at the full copy's own size: 1360 × 1020 px, 4 bytes each.
+        for (min, came) in [(1360 * 1020 * 4, "FullTexture"), (1360 * 1020 * 4 + 1, "Full")] {
+            v.key(&[Key::Control], "0");
+            v.ctl.set_gpu_min_bytes(min);
+            v.key(&[Key::Control], "=");
+            assert_eq!(pump(&v), format!("{came} {}", v.id()), "at {min} bytes");
+        }
+    }
+
+    #[test]
+    fn the_texture_shows_until_the_zoom_rests_at_fit() {
+        let v = rig();
+        open_big(&v);
+        let (_h, _alive) = give_gpu(&v, false);
+        v.ctl.rendering(Rendering::After);
+        assert_eq!(v.ctl.settle.get(), 0, "the fit copy's frame is drawn");
+        v.key(&[Key::Control], "=");
+        assert_eq!(pump(&v), format!("FullTexture {}", v.id()));
+        assert_eq!(images(&v.win), [(1360, 1020), (680, 510), (0, 0)]);
+        assert_eq!(v.ctl.settle.get(), 1, "the texture went in");
+        v.ctl.rendering(Rendering::After);
+        assert_eq!(v.ctl.settle.get(), 0);
+        v.key(&[Key::Control], "0");
+        assert_eq!(images(&v.win), [(0, 0), (680, 510), (0, 0)]);
+        for left in (0..5).rev() {
+            assert!(v.ctl.settle.get() > 0, "this frame asks for a redraw");
+            v.ctl.rendering(Rendering::After);
+            assert_eq!(v.ctl.settle.get(), left);
+        }
+        v.ctl.rendering(Rendering::After);
+        assert_eq!(v.ctl.settle.get(), 0, "five frames, no more");
+    }
+
+    #[test]
+    fn a_failed_upload_falls_back_to_the_buffer() {
+        let v = rig();
+        open_big(&v);
+        let (_h, _alive) = give_gpu(&v, true);
+        v.key(&[Key::Control], "=");
+        assert_eq!(pump(&v), format!("Full {}", v.id()));
+        assert_eq!(images(&v.win), [(1360, 1020), (680, 510), (0, 0)]);
+        assert_eq!(v.win.get_error(), "");
+    }
+
+    /// A reopen after the 30 s release: the window's device went and a new one came while the texture was on its way.
+    #[test]
+    fn a_texture_from_an_older_device_is_dropped() {
+        let v = rig();
+        open_big(&v);
+        let (_, old_alive) = give_gpu(&v, false);
+        assert!(old_alive.strong_count() > 0, "the controller holds it");
+        v.key(&[Key::Control], "=");
+        let generation = v.ctl.generation.get();
+        v.ctl.rendering(Rendering::Setup);
+        assert_eq!(v.ctl.generation.get(), generation + 1);
+        // The worker's texture, made on the old device, handed over now.
+        assert_eq!(pump(&v), format!("FullTexture {}", v.id()));
+        assert_eq!(images(&v.win)[0], (0, 0));
+        assert_eq!(v.ctl.full.get(), Full::None);
+        assert!(let_go(&old_alive), "nothing holds the old device");
+        // The next zoom asks again, on the new device.
+        let (new, _new_alive) = give_gpu(&v, false);
+        assert_eq!(new.generation(), generation + 1);
+        let asked = v.dec.fulls_asked();
+        v.key(&[Key::Control], "+");
+        assert_eq!(v.dec.fulls_asked(), asked + 1);
+        assert_eq!(pump(&v), format!("FullTexture {}", v.id()));
+        assert_eq!(images(&v.win)[0], (1360, 1020));
+    }
+
+    #[test]
+    fn a_teardown_clears_a_shown_texture() {
+        let v = rig();
+        open_big(&v);
+        let (_, alive) = give_gpu(&v, false);
+        assert!(alive.strong_count() > 0, "the controller holds it");
+        v.key(&[Key::Control], "=");
+        assert_eq!(pump(&v), format!("FullTexture {}", v.id()));
+        assert_eq!(images(&v.win)[0], (1360, 1020));
+        let generation = v.ctl.generation.get();
+        v.ctl.rendering(Rendering::Teardown);
+        assert_eq!(images(&v.win)[0], (0, 0));
+        assert_eq!(v.ctl.full.get(), Full::None);
+        assert_eq!(v.ctl.generation.get(), generation + 1);
+        assert!(let_go(&alive), "the controller let go, and the worker once idle");
+    }
+
+    #[test]
+    fn a_close_during_an_upload_lets_go_of_the_gpu() {
+        let v = rig();
+        open_big(&v);
+        let (_, alive) = give_gpu(&v, false);
+        assert!(alive.strong_count() > 0, "the controller holds it");
+        v.key(&[Key::Control], "=");
+        v.ctl.close_then(|| {});
+        while let Ok(d) = v.rx.recv_timeout(Duration::from_secs(1)) {
+            v.ctl.on_decoded(d);
+        }
+        assert_eq!(images(&v.win), [(0, 0); 3]);
+        assert!(let_go(&alive), "the controller and the worker let go");
+        // The next open works.
+        open_big(&v);
+        let (_, _alive) = give_gpu(&v, false);
+        v.key(&[Key::Control], "=");
+        assert_eq!(pump(&v), format!("FullTexture {}", v.id()));
+        assert_eq!(images(&v.win)[0], (1360, 1020));
+    }
+
+    #[test]
+    fn a_step_during_an_upload_drops_the_old_texture() {
+        let v = rig();
+        std::fs::write(v.dir.path().join("big2.png"), thumbs::test_png(1360, 1020)).unwrap();
+        v.open(&["big.png", "big2.png"], 0).unwrap();
+        let old = v.id();
+        assert_eq!(pump(&v), format!("Fit {old}"));
+        let (h, _alive) = give_gpu(&v, false);
+        v.key(&[Key::Control], "=");
+        v.key(&[], Key::RightArrow);
+        let new = v.id();
+        assert_ne!(new, old);
+        let pic = h.upload(&buf(1360, 1020)).unwrap();
+        v.ctl.on_decoded(Decoded::FullTexture { id: old, generation: h.generation(), pic });
+        assert_eq!(images(&v.win)[0], (0, 0));
+        let asked = v.dec.fulls_asked();
+        v.key(&[Key::Control], "=");
+        assert_eq!(v.dec.fulls_asked(), asked + 1, "the new picture asks for its own");
+        pump_until(&v, &format!("FullTexture {new}"));
+        assert_eq!(images(&v.win)[0], (1360, 1020));
+    }
+
+    #[test]
+    fn no_handle_is_kept_while_closed() {
+        let v = rig();
+        open_big(&v);
+        let (_, alive) = give_gpu(&v, false);
+        assert!(alive.strong_count() > 0, "the controller holds it");
+        v.ctl.close();
+        assert!(!v.ctl.wants_gpu());
+        assert_eq!(alive.strong_count(), 0, "close let go");
+        let (h, alive) = GpuHandle::fake(v.ctl.generation.get(), false);
+        assert!(alive.strong_count() > 0);
+        v.ctl.rendering(Rendering::Before(Some(h)));
+        assert_eq!(alive.strong_count(), 0, "nothing kept");
+        assert!(!v.ctl.wants_gpu());
     }
 }

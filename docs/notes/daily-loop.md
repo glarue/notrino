@@ -114,3 +114,9 @@ Wording and keys follow the app and the other checklists. Where a key isn't sett
 - [ ] With Reduce Motion on (System Settings ▸ Accessibility ▸ Display), save a note: the green dot shows at once for the same time, then goes, without fading.
 - [ ] Do the same with System Settings' Reduce Motion off and the app's own on (Settings ▸ Motion and lists ▸ Reduce motion: On): the dot shows without fading. Set it to Off with the system's on: the dot fades.
 - [ ] With a line pinned on the icon (drafts waiting in memory), save a note: the line stays, and the pulse sits over the mark's dot, not over the text.
+
+## Viewer memory (step 2)
+- [ ] Zoom into the panorama and other large pictures from Browse and from the panel. Detail lands with no hitch, and the picture is upright, a turned photo included.
+- [ ] Zoom back to fit, then step ←/→ while zoomed; each picture shows its own detail.
+- [ ] Close and reopen within 30 s, then after 30 s, and zoom again each time. Nothing is blank or stale, and the app doesn't crash.
+- [ ] Run `swift scripts/memwatch.swift` through a session like the 0.1.1 one. The spec's expected costs: about +215 MB settled and about +455 MB peak over the viewer at fit, +290 / +535 the first time after launch or a 30 s release.
