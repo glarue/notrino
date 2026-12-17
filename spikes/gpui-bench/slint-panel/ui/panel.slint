@@ -1,0 +1,53 @@
+// The benchmark panel: a transparent 640x220 window holding an opaque dark card (12 px corners) with a multi-line
+// text field inset 16 px. The GPUI panel draws the same thing (../gpui-panel/src/main.rs).
+export component Panel inherits Window {
+    no-frame: true;
+    background: transparent;
+    width: 640px;
+    height: 220px;
+    title: "notrino-bench slint";
+
+    in-out property <string> text <=> editor.text;
+    out property <bool> editor-focused: editor.has-focus;
+    callback escape();
+    callback focused();
+    callback edited(string);
+    public function focus-editor() {
+        editor.focus();
+    }
+
+    changed editor-focused => {
+        if (self.editor-focused) {
+            root.focused();
+        }
+    }
+
+    FocusScope {
+        capture-key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.escape();
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            background: #1e1f24;
+            border-radius: 12px;
+            editor := TextInput {
+                x: 16px;
+                y: 16px;
+                width: parent.width - 32px;
+                height: parent.height - 32px;
+                single-line: false;
+                wrap: word-wrap;
+                font-size: 15px;
+                color: #e6e6e6;
+                text-cursor-width: 2px;
+                selection-background-color: #3a5b8c;
+                edited => {
+                    root.edited(self.text);
+                }
+            }
+        }
+    }
+}

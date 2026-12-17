@@ -1,0 +1,6 @@
+# gpui 0.3.0 needs a newer rustc than the 1.92 stable on this Mac (`slice_as_array`, stabilized after 1.92).
+# Pinned here so all three crates build with the same compiler without moving the global stable.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy"]
+profile = "minimal"

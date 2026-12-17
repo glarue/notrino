@@ -1,0 +1,15 @@
+[package]
+name = "harness"
+version = "0.1.0"
+edition = "2021"
+description = "Throwaway benchmark spike: drives the Slint and GPUI panels the same way and measures them (see ../README.md)."
+publish = false
+
+[dependencies]
+# elcapitan: CGEventPostToPid.
+core-graphics = { version = "0.23", features = ["elcapitan"] }
+serde_json = "1"
+libc = "0.2"
+
+# Standalone: not a member of the repo workspace.
+[workspace]

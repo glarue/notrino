@@ -1,0 +1,35 @@
+[package]
+name = "slint-panel"
+version = "0.1.0"
+edition = "2021"
+description = "Throwaway benchmark spike: a Slint quick-capture panel set up as Notrino sets up Slint (see ../README.md)."
+publish = false
+
+[dependencies]
+# The features of crates/notrino/Cargo.toml.
+slint = { version = "=1.18.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "unstable-winit-030", "renderer-femtovg", "raw-window-handle-06", "accessibility"] }
+global-hotkey = "0.9"
+raw-window-handle = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+slint = { version = "=1.18.1", default-features = false, features = ["renderer-femtovg-wgpu", "unstable-wgpu-30"] }
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSColor", "NSGraphics", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSUserDefaults", "NSString", "NSGeometry", "objc2-core-foundation"] }
+
+[build-dependencies]
+slint-build = "=1.18.1"
+
+# Standalone: not a member of the repo workspace.
+[workspace]
+
+# Notrino's own copies of two Slint crates (the repo root's [patch.crates-io]): the winit backend stops retrying frames
+# at the display rate for a hidden window, among other fixes (vendor/i-slint-backend-winit/NOTRINO-PATCH.md). Without
+# this the hidden panel can cost ~1% CPU, which Notrino as shipped does not.
+[patch.crates-io]
+i-slint-backend-winit = { path = "../../../vendor/i-slint-backend-winit" }
+i-slint-core = { path = "../../../vendor/i-slint-core" }
+
+[profile.release.build-override]
+# As in the repo root: on the macOS 27 toolchain a stripped proc-macro dylib can be rejected by dyld.
+strip = false

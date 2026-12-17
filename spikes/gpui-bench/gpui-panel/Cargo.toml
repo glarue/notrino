@@ -1,0 +1,27 @@
+[package]
+name = "gpui-panel"
+version = "0.1.0"
+edition = "2021"
+description = "Throwaway benchmark spike: a GPUI quick-capture panel (see ../README.md)."
+publish = false
+
+[dependencies]
+gpui = "0.3.0"
+# font-kit: the macOS text system (CoreText); without it gpui_platform_macos falls back to a no-op text system and
+# draws no text. runtime_shaders: this Mac has Xcode but not its Metal Toolchain component, so the shaders cannot be
+# precompiled; they are compiled from source when the renderer starts (once, at launch).
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }
+global-hotkey = "0.9"
+futures = "0.3"
+unicode-segmentation = "1.10"
+raw-window-handle = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSPanel", "NSResponder", "NSScreen", "NSView", "NSWindow", "NSColor", "NSGraphics", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSUserDefaults", "NSString", "NSGeometry", "objc2-core-foundation"] }
+
+# Standalone: not a member of the repo workspace.
+[workspace]
+
+[profile.release.build-override]
+# As in the repo root: on the macOS 27 toolchain a stripped proc-macro dylib can be rejected by dyld.
+strip = false
