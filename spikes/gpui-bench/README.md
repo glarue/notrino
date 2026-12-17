@@ -13,7 +13,11 @@ spikes/gpui-bench/
   harness/       Rust CLI: posts the hotkey and keys, reads the panels' logs, samples CPU and memory
   run.sh         builds all three (release), runs interleaved rounds, prints the summary
   results.jsonl  one JSON line per round (appended by the harness)
+  common/        win_panel.rs: the Windows panel host both panels include
 ```
+
+**Windows:** the same benchmark builds and runs on Windows 11 (CI: `.github/workflows/gpui-bench-win.yml`, artifact
+`gpui-bench-win`; run `.\harness.exe --run`). See [README-WINDOWS.md](README-WINDOWS.md).
 
 Each crate is standalone (an empty `[workspace]`), and `rust-toolchain.toml` pins all three to Rust 1.100.1: gpui 0.3.0
 needs a newer rustc than the Mac's 1.92 stable (`slice_as_array`). The pin applies to this directory only, so the global

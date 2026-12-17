@@ -1,2 +1,4 @@
 target/
 last-run.log
+dist/
+logs/

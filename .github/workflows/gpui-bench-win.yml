@@ -1,0 +1,54 @@
+name: GPUI bench (Windows)
+# Throwaway: builds spikes/gpui-bench (the Slint and GPUI panels and the harness) for Windows, smoke-runs the harness,
+# and uploads the exes. See spikes/gpui-bench/README-WINDOWS.md.
+on:
+  push:
+    branches: [spike/gpui-bench]
+  workflow_dispatch:
+jobs:
+  bench:
+    runs-on: windows-latest
+    env:
+      # Runners have no GPU: let Slint take a CPU wgpu adapter (DX12 WARP) instead of refusing wgpu.
+      SLINT_WGPU_CPU: "1"
+      TARGET: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: spikes/gpui-bench
+    steps:
+      - uses: actions/checkout@v4
+      # The crates pin Rust 1.100.1 in spikes/gpui-bench/rust-toolchain.toml (gpui 0.3.0 needs it); install that one.
+      - name: Rust 1.100.1
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --target $env:TARGET
+          rustup show active-toolchain
+          rustc -V
+      - name: build slint-panel
+        working-directory: spikes/gpui-bench/slint-panel
+        run: cargo build --release --locked --target $env:TARGET
+      - name: build gpui-panel
+        working-directory: spikes/gpui-bench/gpui-panel
+        run: cargo build --release --locked --target $env:TARGET
+      - name: build harness
+        working-directory: spikes/gpui-bench/harness
+        run: cargo build --release --locked --target $env:TARGET
+      - name: assemble dist
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          foreach ($c in 'slint-panel', 'gpui-panel', 'harness') {
+            Copy-Item "$c/target/$env:TARGET/release/$c.exe" dist/
+          }
+          Copy-Item README-WINDOWS.md dist/
+          Get-ChildItem dist
+      # WARP / Basic Render Driver and maybe no interactive desktop: the numbers mean nothing; this proves plumbing.
+      - name: smoke run
+        continue-on-error: true
+        timeout-minutes: 5
+        run: ./dist/harness.exe --run --rounds 1 --cycles 3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gpui-bench-win
+          if-no-files-found: warn
+          path: spikes/gpui-bench/dist/

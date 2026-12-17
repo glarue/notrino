@@ -1,8 +1,11 @@
 //! Benchmark spike: the GPUI quick-capture panel, drawing and doing what ../slint-panel does. The text field is
 //! adapted from gpui's `examples/input.rs` (made multi-line, with Slint's caret blink). See ../README.md for the log
-//! contract and for what differs from the Slint panel.
+//! contract and for what differs from the Slint panel. On Windows: GPUI's own Windows platform (D3D11 presenting through
+//! DirectComposition) and the Win32 panel host in ../common/win_panel.rs (../README-WINDOWS.md).
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+#[cfg(target_os = "macos")]
+use std::cell::RefCell;
 use std::io::Write;
 use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -15,15 +18,26 @@ use gpui::{
     ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, PaintQuad, Pixels, Point, SharedString, Style, Subscription, Task, TextAlign,
     TextRun, UTF16Selection, UnderlineStyle, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, WindowingRequest, WrappedLine,
+    WindowOptions, WrappedLine,
 };
+#[cfg(target_os = "macos")]
+use gpui::WindowingRequest;
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2::runtime::{AnyObject, Bool};
+#[cfg(target_os = "macos")]
 use objc2::{sel, MainThreadMarker};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{NSScreen, NSView, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSPoint, NSString, NSUserDefaults};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use unicode_segmentation::UnicodeSegmentation;
+
+#[cfg(windows)]
+#[path = "../../common/win_panel.rs"]
+mod win_panel;
 
 const STACK: &str = "gpui";
 /// The card's text: 15 px system font, light on dark, lines 18 px apart (about the natural line height of 15 px SF Pro,
@@ -37,10 +51,18 @@ fn now_us() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros()
 }
 
-/// Appends one JSON line to ~/Library/Logs/notrino-bench/gpui.jsonl (`extra` starts with a comma, or is empty).
+/// ~/Library/Logs/notrino-bench on macOS, `logs` next to the exe on Windows.
+fn log_dir() -> std::path::PathBuf {
+    #[cfg(windows)]
+    return win_panel::logs_dir();
+    #[cfg(not(windows))]
+    std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("Library/Logs/notrino-bench")
+}
+
+/// Appends one JSON line to <log dir>/gpui.jsonl (`extra` starts with a comma, or is empty).
 fn log(ev: &str, extra: &str) {
     let line = format!("{{\"stack\":\"{STACK}\",\"ev\":\"{ev}\",\"t_us\":{}{extra}}}\n", now_us());
-    let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("Library/Logs/notrino-bench");
+    let dir = log_dir();
     let _ = std::fs::create_dir_all(&dir);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{STACK}.jsonl"))) {
         let _ = f.write_all(line.as_bytes());
@@ -48,6 +70,7 @@ fn log(ev: &str, extra: &str) {
 }
 
 thread_local! {
+    #[cfg(target_os = "macos")]
     static WIN: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
     static VISIBLE: Cell<bool> = const { Cell::new(false) };
     /// Set by `focused`: the next drawn frame logs `frame`.
@@ -61,6 +84,7 @@ thread_local! {
 /// The caret's whole visible-hidden cycle, by Slint 1.18.1's rule on macOS (`cursor_flash_cycle` in
 /// i-slint-backend-winit): none when Accessibility asks for a non-blinking caret, else `NSTextInsertionPointBlinkPeriod`
 /// from the user defaults, else 1000 ms. GPUI has no caret of its own; this one toggles every half cycle, as Slint's.
+#[cfg(target_os = "macos")]
 fn cursor_flash_cycle() -> Duration {
     extern "C" {
         fn dlopen(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> *mut std::ffi::c_void;
@@ -82,6 +106,13 @@ fn cursor_flash_cycle() -> Duration {
     }
 }
 
+/// Windows: Slint's rule there (`GetCaretBlinkTime`), the same as the Slint panel's.
+#[cfg(windows)]
+fn cursor_flash_cycle() -> Duration {
+    win_panel::caret_blink_cycle()
+}
+
+#[cfg(target_os = "macos")]
 /// GPUI's `WindowKind::PopUp` already makes an NSPanel (its `GPUIPanel` class) with NonactivatingPanel and
 /// CanJoinAllSpaces | FullScreenAuxiliary, but Titled | FullSizeContentView, at the pop-up level (101), and with
 /// NSPanel's hidesOnDeactivate. This brings it to the treatment the Slint panel gets (Notrino's): Borderless |
@@ -105,6 +136,7 @@ fn make_panel(ns: &NSWindow) {
     ns.setHasShadow(true);
 }
 
+#[cfg(target_os = "macos")]
 fn center_on_main_screen(win: &NSWindow) {
     let mtm = MainThreadMarker::new().unwrap();
     if let Some(s) = NSScreen::mainScreen(mtm) {
@@ -116,6 +148,7 @@ fn center_on_main_screen(win: &NSWindow) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn ns_window() -> Option<Retained<NSWindow>> {
     WIN.with(|w| w.borrow().clone())
 }
@@ -129,6 +162,7 @@ fn note_focused() {
 
 /// Orders the same window front and makes it key, as the Slint panel does. Runs from the hotkey task, outside any
 /// GPUI update: `makeKeyWindow` lets GPUI draw synchronously (its `windowDidBecomeKey:` handler), which needs the app.
+#[cfg(target_os = "macos")]
 fn show_panel(cx: &mut AsyncApp, handle: WindowHandle<Root>) {
     let Some(win) = ns_window() else { return };
     FOCUS_LOGGED.set(false);
@@ -149,12 +183,55 @@ fn show_panel(cx: &mut AsyncApp, handle: WindowHandle<Root>) {
     });
 }
 
+#[cfg(target_os = "macos")]
 fn hide_panel() {
     let Some(win) = ns_window() else { return };
     win.orderOut(None);
     VISIBLE.set(false);
     AWAIT_FRAME.set(false);
     log("hidden", "");
+}
+
+/// Windows: the shared Win32 show (topmost, centered, then foreground and focused), then GPUI's focus as on macOS.
+/// Runs from the hotkey task, outside any GPUI update: the Win32 calls send messages to GPUI's window procedure
+/// synchronously (activation, move), and its handlers need the app.
+#[cfg(windows)]
+fn show_panel(cx: &mut AsyncApp, handle: WindowHandle<Root>) {
+    let hwnd = win_panel::hwnd();
+    if hwnd.is_null() {
+        return;
+    }
+    FOCUS_LOGGED.set(false);
+    AWAIT_FRAME.set(false);
+    let shown = win_panel::show(hwnd);
+    VISIBLE.set(true);
+    log("shown", &shown.json());
+    let _ = handle.update(cx, |root, window, cx| {
+        let fh = root.input.read(cx).focus_handle.clone();
+        window.focus(&fh, cx);
+        if window.is_window_active() && fh.is_focused(window) {
+            note_focused();
+        }
+        window.refresh();
+    });
+}
+
+/// Windows: the foreground goes back to the window that had it, then `SW_HIDE`.
+#[cfg(windows)]
+fn hide_panel() {
+    let hwnd = win_panel::hwnd();
+    if hwnd.is_null() {
+        return;
+    }
+    win_panel::hide(hwnd);
+    VISIBLE.set(false);
+    AWAIT_FRAME.set(false);
+    log("hidden", "");
+}
+
+/// Hand check (`--show` or BENCH_SHOW_AT_LAUNCH=1): show once at launch, as the hotkey would.
+fn show_at_launch() -> bool {
+    std::env::var_os("BENCH_SHOW_AT_LAUNCH").is_some() || std::env::args().any(|a| a == "--show")
 }
 
 actions!(bench_panel, [Backspace, Delete, Left, Right, Newline, HidePanel]);
@@ -741,41 +818,45 @@ impl Render for Root {
 }
 
 fn main() {
-    gpui_platform::application()
-        // On macOS, "headless" is GPUI's name for the Accessory activation policy (no Dock icon), applied before the
-        // run loop starts, as winit's ActivationPolicy::Accessory is for the Slint panel. Windows still draw.
-        .with_windowing(WindowingRequest::Headless)
-        .run(|cx: &mut App| {
-            cx.bind_keys([
-                KeyBinding::new("backspace", Backspace, None),
-                KeyBinding::new("delete", Delete, None),
-                KeyBinding::new("left", Left, None),
-                KeyBinding::new("right", Right, None),
-                KeyBinding::new("enter", Newline, None),
-                KeyBinding::new("escape", HidePanel, None),
-            ]);
-            let bounds = Bounds::centered(None, size(px(640.), px(220.)), cx);
-            // Created hidden at startup and never destroyed: the hotkey orders this same window in and out.
-            let opening = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: None,
-                    focus: false,
-                    show: false,
-                    kind: WindowKind::PopUp,
-                    is_movable: false,
-                    is_resizable: false,
-                    is_minimizable: false,
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let input = cx.new(|cx| TextInput::new(window, cx));
-                    cx.new(|_| Root { input })
-                },
-            );
-            cx.spawn(async move |cx: &mut AsyncApp| {
-                let handle = opening.await.expect("open the panel window");
+    let app = gpui_platform::application();
+    // On macOS, "headless" is GPUI's name for the Accessory activation policy (no Dock icon), applied before the
+    // run loop starts, as winit's ActivationPolicy::Accessory is for the Slint panel. Windows still draw.
+    // (Not on Windows: there "headless" means no graphics at all, and opening a window fails.)
+    #[cfg(target_os = "macos")]
+    let app = app.with_windowing(WindowingRequest::Headless);
+    app.run(|cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("backspace", Backspace, None),
+            KeyBinding::new("delete", Delete, None),
+            KeyBinding::new("left", Left, None),
+            KeyBinding::new("right", Right, None),
+            KeyBinding::new("enter", Newline, None),
+            KeyBinding::new("escape", HidePanel, None),
+        ]);
+        let bounds = Bounds::centered(None, size(px(640.), px(220.)), cx);
+        // Created hidden at startup and never destroyed: the hotkey orders this same window in and out.
+        let opening = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            },
+            |window, cx| {
+                let input = cx.new(|cx| TextInput::new(window, cx));
+                cx.new(|_| Root { input })
+            },
+        );
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let handle = opening.await.expect("open the panel window");
+            #[cfg(target_os = "macos")]
+            let ready_extra = {
                 let win = handle
                     .update(cx, |root, window, cx| {
                         // The field keeps GPUI's focus from now on; the window's key status comes and goes.
@@ -797,36 +878,83 @@ fn main() {
                 let _: Bool = unsafe { objc2::msg_send![&*win, makeFirstResponder: view as *mut AnyObject] };
                 win.orderOut(None);
                 WIN.with(|w| *w.borrow_mut() = Some(win));
+                String::new()
+            };
+            // Windows: GPUI's `PopUp` is already a topmost tool window (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, no
+            // WS_EX_APPWINDOW) presenting through DirectComposition with premultiplied alpha. The shared restyle
+            // only turns DWM's corner rounding off (GPUI already hides the DWM border of a pop-up) and leaves the
+            // window style and keyboard focus alone. A window created hidden keeps Windows' default size until GPUI
+            // places it on its first `activate`, which this panel never calls, so it is sized here.
+            #[cfg(windows)]
+            let ready_extra = {
+                let (hwnd, renderer) = handle
+                    .update(cx, |root, window, cx| {
+                        // The field keeps GPUI's focus from now on; the window's activation comes and goes.
+                        let fh = root.input.read(cx).focus_handle.clone();
+                        window.focus(&fh, cx);
+                        let hwnd = match HasWindowHandle::window_handle(window).expect("window handle").as_raw() {
+                            RawWindowHandle::Win32(h) => h.hwnd.get() as windows_sys::Win32::Foundation::HWND,
+                            _ => panic!("not a Win32 window"),
+                        };
+                        let dcomp = std::env::var_os("GPUI_DISABLE_DIRECT_COMPOSITION").is_none();
+                        let api = if dcomp { "d3d11 (DirectComposition)" } else { "d3d11 (HWND swapchain)" };
+                        let renderer = match window.gpu_specs() {
+                            Some(g) => format!(
+                                "{api}: {} ({}; driver {}){}",
+                                g.device_name,
+                                g.driver_name,
+                                g.driver_info,
+                                if g.is_software_emulated { " software" } else { "" }
+                            ),
+                            None => api.to_string(),
+                        };
+                        (hwnd, renderer)
+                    })
+                    .expect("the panel's HWND");
+                // Outside the update: these Win32 calls send messages to GPUI's window procedure synchronously.
+                win_panel::restyle(hwnd);
+                win_panel::set_client_size(hwnd, 640, 220);
+                format!(",\"renderer\":{}{}", win_panel::json_str(&renderer), win_panel::ready_json(hwnd))
+            };
 
-                let mgr = GlobalHotKeyManager::new().expect("hotkey manager");
-                // Ctrl+Opt+Cmd+F19: unused by Notrino (Cmd+Shift+Space) and by macOS.
-                let hk = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META), Code::F19);
-                mgr.register(hk).expect("register Ctrl+Opt+Cmd+F19 (is another process holding it?)");
-                std::mem::forget(mgr);
-                let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
-                // Hand check (BENCH_SHOW_AT_LAUNCH=1): show once at launch, as the hotkey would, for typing by hand.
-                let show_at_launch = std::env::var_os("BENCH_SHOW_AT_LAUNCH").is_some().then(|| tx.clone());
-                GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-                    if e.id == hk.id() && e.state == HotKeyState::Pressed {
-                        log("hotkey", "");
-                        let _ = tx.unbounded_send(());
-                    }
-                }));
-                log("ready", &format!(",\"pid\":{},\"blink_cycle_ms\":{}", std::process::id(), cursor_flash_cycle().as_millis()));
-                if let Some(tx) = show_at_launch {
+            let mgr = GlobalHotKeyManager::new().expect("hotkey manager");
+            // macOS: Ctrl+Opt+Cmd+F19, unused by Notrino (Cmd+Shift+Space) and by macOS.
+            #[cfg(target_os = "macos")]
+            let (mods, name) = (Modifiers::CONTROL | Modifiers::ALT | Modifiers::META, "Ctrl+Opt+Cmd+F19");
+            // Windows: Ctrl+Alt+Shift+F19, unused by Windows and by Notrino.
+            #[cfg(windows)]
+            let (mods, name) = (Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT, "Ctrl+Alt+Shift+F19");
+            let hk = HotKey::new(Some(mods), Code::F19);
+            mgr.register(hk).unwrap_or_else(|e| panic!("register {name} (is another process holding it?): {e}"));
+            std::mem::forget(mgr);
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+            // Hand check (`--show` or BENCH_SHOW_AT_LAUNCH=1): show once at launch, as the hotkey would, for typing
+            // by hand.
+            let show_at_launch = show_at_launch().then(|| tx.clone());
+            GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+                if e.id == hk.id() && e.state == HotKeyState::Pressed {
+                    log("hotkey", "");
                     let _ = tx.unbounded_send(());
                 }
+            }));
+            log(
+                "ready",
+                &format!(",\"pid\":{},\"blink_cycle_ms\":{}{ready_extra}", std::process::id(), cursor_flash_cycle().as_millis()),
+            );
+            if let Some(tx) = show_at_launch {
+                let _ = tx.unbounded_send(());
+            }
 
-                // The hotkey's hop to the main thread: the handler wakes this task, which GPUI's executor runs on the
-                // main queue (the Slint panel hops through `slint::invoke_from_event_loop`).
-                while rx.next().await.is_some() {
-                    if VISIBLE.get() {
-                        hide_panel();
-                    } else {
-                        show_panel(cx, handle);
-                    }
+            // The hotkey's hop to the main thread: the handler wakes this task, which GPUI's executor runs on the
+            // main queue (the Slint panel hops through `slint::invoke_from_event_loop`).
+            while rx.next().await.is_some() {
+                if VISIBLE.get() {
+                    hide_panel();
+                } else {
+                    show_panel(cx, handle);
                 }
-            })
-            .detach();
-        });
+            }
+        })
+        .detach();
+    });
 }

@@ -1580,6 +1580,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "raw-window-handle",
  "unicode-segmentation",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
