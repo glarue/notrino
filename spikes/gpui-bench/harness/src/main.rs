@@ -145,7 +145,11 @@ fn wait_ready(path: &Path, pid: Option<u32>, timeout: Duration) -> Option<Value>
 
 /// The hotkey, posted globally (HID tap): a global hotkey only sees it there. Key down, 5 ms, key up.
 fn press_hotkey() {
-    let flags = CGEventFlags::CGEventFlagControl | CGEventFlags::CGEventFlagAlternate | CGEventFlags::CGEventFlagCommand;
+    // A real F-key carries the fn flag; a synthetic F19 without it never fires a Carbon hotkey.
+    let flags = CGEventFlags::CGEventFlagControl
+        | CGEventFlags::CGEventFlagAlternate
+        | CGEventFlags::CGEventFlagCommand
+        | CGEventFlags::CGEventFlagSecondaryFn;
     for down in [true, false] {
         let src = CGEventSource::new(CGEventSourceStateID::HIDSystemState).expect("event source");
         let ev = CGEvent::new_keyboard_event(src, KVK_F19, down).expect("key event");
