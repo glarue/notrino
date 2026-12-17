@@ -198,10 +198,35 @@ Every known place where the two panels, or their measurement points, differ:
     thermal pressure. The panel is key whenever it's shown, so only Low Power Mode and thermal pressure could matter.
     Slint has no such caps.
 
+15. **How GPUI's typed keys get in.** The harness's keys (posted to the panel's pid) reach GPUI as key-downs, but GPUI's
+    normal route, `NSTextInputContext handleEvent:` → `insertText:`, drops them; winit falls back to the event's
+    characters, so Slint takes them. `run.sh` therefore starts the GPUI panel with `BENCH_KEYDOWN_INSERT=1`: a printable
+    key with no Ctrl/Cmd/Opt/fn is inserted from the root view's `on_key_down`, through the same
+    `replace_text_in_range` the input context would call. This skips the system's text-input step, which is small but
+    nonzero. Whether *physical* typing reaches GPUI's field in a non-activating panel is unverified (a hand check).
+    `BENCH_DEBUG_KEYS=1` prints every key-down to `gpui.out.log`.
+16. **Third stack, `slint-gl`.** The same Slint panel on femtovg's OpenGL renderer (`BENCH_SLINT_RENDERER=femtovg`,
+    `BENCH_STACK=slint-gl`), as `NOTRINO_RENDERER=femtovg` does in Nōtrino. It shows how much of Slint's memory is its
+    wgpu/Metal renderer rather than Slint itself.
+
 ## Status
 
-Built and linted only: `cargo build --release` and `cargo clippy --release` are clean for all three crates. Nothing has
-run yet: no panel, no harness, no `run.sh`. Things to check on the first run:
-- Both panels appear centered, take the keys and hide on Esc.
-- `CGEventPostToPid` keys reach the key panel of the inactive app.
-- The GPUI text and caret render (font-kit is enabled).
+Run on 2026-12-17 (M5 Pro, macOS 27.0.1). Lessons from the first runs:
+- The Mac must be unlocked: a locked screen gets no synthetic keys. `run.sh` should be run under `caffeinate -dimsu`.
+- A synthetic F19 fires a Carbon hotkey only with the fn flag (`CGEventFlagSecondaryFn`), which real F-keys carry.
+- GPUI's input context drops posted keys (item 15).
+
+## Results, run 20261217-100534 (median of 3 rounds; full table in `last-run.log`, rows in `results.jsonl`)
+
+| | Slint (wgpu/Metal, as Nōtrino ships) | Slint (OpenGL) | GPUI |
+|---|---|---|---|
+| Hidden memory | 36.7 MB | 41.3 MB | **25.1 MB** |
+| Shown memory | 190 MB | 138 MB | **117 MB** |
+| Shown idle CPU | 0.50% | **0.14%** | **0.13%** |
+| Hotkey → frame p50 / p95, warm | 24.2 / 30.6 ms | **11.0 / 12.9 ms** | 27.3 / 32.3 ms |
+| Hotkey → frame, cold | 83 ms | **69 ms** | 82 ms |
+| Key → frame p50 / p95 | 9.9 / 14.5 ms | 8.7 / 12.6 ms | **0.9 / 10.5 ms** (see items 2 and 15) |
+| Release binary | 16.2 MB | 16.2 MB | **10.6 MB** |
+
+GPUI's key → frame p50 is the end of a draw it does synchronously right after the key; the Slint numbers wait for the
+next display tick. The pixels reach the screen at a display tick in both, so the real gap is smaller than the p50s.

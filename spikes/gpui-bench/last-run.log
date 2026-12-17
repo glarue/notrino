@@ -1,0 +1,449 @@
+run 20261217-100534: 3 rounds x (slint, slint-gl, gpui), 20 cycles each; macOS 27.0.1; Apple M5 Pro
+Now drawing from 'AC Power'
+
+== round 1/3: slint
+stack=slint pid=88126 blink_cycle_ms=1000 log=~/Library/Logs/notrino-bench/slint.jsonl
+cycle  1: hotkey 55.6 shown 65.7 focused 68.8 frame 83.2 ms | keys 10/10 typed_frame p50 13.6 ms
+cycle  2: hotkey 0.6 shown 5.2 focused 5.8 frame 21.8 ms | keys 10/10 typed_frame p50 11.3 ms
+cycle  3: hotkey 0.5 shown 5.3 focused 5.5 frame 23.4 ms | keys 10/10 typed_frame p50 11.6 ms
+cycle  4: hotkey 0.6 shown 3.2 focused 3.4 frame 25.9 ms | keys 10/10 typed_frame p50 10.7 ms
+cycle  5: hotkey 4.1 shown 6.1 focused 6.4 frame 29.5 ms | keys 10/10 typed_frame p50 11.7 ms
+cycle  6: hotkey 3.9 shown 6.1 focused 6.4 frame 27.4 ms | keys 10/10 typed_frame p50 12.1 ms
+cycle  7: hotkey 0.5 shown 4.8 focused 5.1 frame 24.6 ms | keys 10/10 typed_frame p50 12.1 ms
+cycle  8: hotkey 0.5 shown 1.7 focused 2.0 frame 12.5 ms | keys 10/10 typed_frame p50 10.4 ms
+cycle  9: hotkey 0.5 shown 1.7 focused 1.9 frame 18.6 ms | keys 10/10 typed_frame p50 11.9 ms
+cycle 10: hotkey 0.6 shown 2.5 focused 2.7 frame 24.2 ms | keys 10/10 typed_frame p50 11.3 ms
+cycle 11: hotkey 0.8 shown 3.2 focused 3.4 frame 26.1 ms | keys 10/10 typed_frame p50 11.0 ms
+cycle 12: hotkey 4.8 shown 7.2 focused 7.4 frame 29.5 ms | keys 10/10 typed_frame p50 11.5 ms
+cycle 13: hotkey 0.6 shown 3.0 focused 3.2 frame 20.6 ms | keys 10/10 typed_frame p50 8.8 ms
+cycle 14: hotkey 0.6 shown 3.0 focused 3.5 frame 21.2 ms | keys 10/10 typed_frame p50 10.2 ms
+cycle 15: hotkey 0.7 shown 3.0 focused 3.2 frame 23.9 ms | keys 10/10 typed_frame p50 10.3 ms
+cycle 16: hotkey 0.6 shown 6.9 focused 7.1 frame 31.9 ms | keys 10/10 typed_frame p50 11.2 ms
+cycle 17: hotkey 0.6 shown 6.2 focused 6.4 frame 23.9 ms | keys 10/10 typed_frame p50 11.7 ms
+cycle 18: hotkey 0.6 shown 3.1 focused 3.3 frame 30.6 ms | keys 10/10 typed_frame p50 12.5 ms
+cycle 19: hotkey 1.7 shown 4.2 focused 4.4 frame 26.9 ms | keys 10/10 typed_frame p50 9.6 ms
+cycle 20: hotkey 0.5 shown 2.6 focused 2.8 frame 21.3 ms | keys 10/10 typed_frame p50 10.2 ms
+
+show, cycle 1 (cold) (1 cycles)  [ms from injection]
+  inject->hotkey             n=1    p50=   55.58  p95=   55.58  max=   55.58
+  inject->shown              n=1    p50=   65.73  p95=   65.73  max=   65.73
+  inject->focused            n=1    p50=   68.84  p95=   68.84  max=   68.84
+  inject->frame              n=1    p50=   83.23  p95=   83.23  max=   83.23
+show, cycles 2..N (19 cycles)  [ms from injection]
+  inject->hotkey             n=19   p50=    0.60  p95=    4.07  max=    4.78
+  inject->shown              n=19   p50=    3.20  p95=    6.86  max=    7.19
+  inject->focused            n=19   p50=    3.54  p95=    7.12  max=    7.43
+  inject->frame              n=19   p50=   24.24  p95=   30.58  max=   31.93
+keystrokes, cycle 1 (10 keystrokes)  [ms from injection]
+  key inject->text           n=10   p50=    3.08  p95=   12.06  max=   12.06
+  key inject->typed_frame    n=10   p50=   13.61  p95=   16.53  max=   16.53
+keystrokes, cycles 2..N (190 keystrokes)  [ms from injection]
+  key inject->text           n=190  p50=    0.86  p95=    4.64  max=    5.27
+  key inject->typed_frame    n=190  p50=   10.85  p95=   15.42  max=   15.92
+
+hidden: idling 30 s...
+hidden idle 30.0 s: CPU 0.002%  wakeups 0.5/s  context switches 1.0/s  footprint 36.6 MB (footprint CLI 37.0 MB)
+shown: hotkey, then 3 s, then idling 10 s...
+shown idle 10.0 s: CPU 0.495%  wakeups 14.0/s  context switches 123.5/s  footprint 190.0 MB (footprint CLI 190.0 MB)
+binary: ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/slint-panel/target/release/slint-panel 16.17 MB
+appended the summary to ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/harness/../results.jsonl
+
+== round 1/3: slint-gl
+stack=slint-gl pid=88726 blink_cycle_ms=1000 log=~/Library/Logs/notrino-bench/slint-gl.jsonl
+cycle  1: hotkey 49.3 shown 59.9 focused 63.1 frame 69.3 ms | keys 10/10 typed_frame p50 11.4 ms
+cycle  2: hotkey 0.8 shown 3.2 focused 3.5 frame 8.4 ms | keys 10/10 typed_frame p50 10.0 ms
+cycle  3: hotkey 0.6 shown 2.8 focused 3.3 frame 11.1 ms | keys 10/10 typed_frame p50 9.7 ms
+cycle  4: hotkey 4.2 shown 6.7 focused 6.9 frame 12.7 ms | keys 10/10 typed_frame p50 9.7 ms
+cycle  5: hotkey 0.6 shown 2.9 focused 3.1 frame 8.6 ms | keys 10/10 typed_frame p50 11.0 ms
+cycle  6: hotkey 0.6 shown 2.7 focused 2.9 frame 12.6 ms | keys 10/10 typed_frame p50 11.9 ms
+cycle  7: hotkey 0.7 shown 3.1 focused 3.3 frame 8.7 ms | keys 10/10 typed_frame p50 8.9 ms
+cycle  8: hotkey 0.6 shown 2.8 focused 3.0 frame 14.5 ms | keys 10/10 typed_frame p50 10.5 ms
+cycle  9: hotkey 0.7 shown 3.1 focused 3.4 frame 13.6 ms | keys 10/10 typed_frame p50 9.8 ms
+cycle 10: hotkey 0.6 shown 3.0 focused 3.2 frame 11.8 ms | keys 10/10 typed_frame p50 7.8 ms
+cycle 11: hotkey 0.7 shown 3.0 focused 3.3 frame 9.2 ms | keys 10/10 typed_frame p50 9.3 ms
+cycle 12: hotkey 0.6 shown 3.0 focused 3.3 frame 13.6 ms | keys 10/10 typed_frame p50 7.9 ms
+cycle 13: hotkey 1.0 shown 3.6 focused 3.8 frame 9.5 ms | keys 10/10 typed_frame p50 10.2 ms
+cycle 14: hotkey 5.0 shown 7.4 focused 7.6 frame 12.8 ms | keys 10/10 typed_frame p50 10.4 ms
+cycle 15: hotkey 0.7 shown 3.1 focused 3.3 frame 8.6 ms | keys 10/10 typed_frame p50 9.3 ms
+cycle 16: hotkey 0.6 shown 2.5 focused 2.7 frame 8.7 ms | keys 10/10 typed_frame p50 10.9 ms
+cycle 17: hotkey 0.6 shown 2.8 focused 3.0 frame 12.0 ms | keys 10/10 typed_frame p50 10.1 ms
+cycle 18: hotkey 0.6 shown 2.8 focused 3.0 frame 8.2 ms | keys 10/10 typed_frame p50 9.4 ms
+cycle 19: hotkey 2.4 shown 4.6 focused 4.8 frame 10.9 ms | keys 10/10 typed_frame p50 10.7 ms
+cycle 20: hotkey 0.6 shown 2.9 focused 3.1 frame 13.8 ms | keys 10/10 typed_frame p50 8.5 ms
+
+show, cycle 1 (cold) (1 cycles)  [ms from injection]
+  inject->hotkey             n=1    p50=   49.29  p95=   49.29  max=   49.29
+  inject->shown              n=1    p50=   59.91  p95=   59.91  max=   59.91
+  inject->focused            n=1    p50=   63.08  p95=   63.08  max=   63.08
+  inject->frame              n=1    p50=   69.29  p95=   69.29  max=   69.29
+show, cycles 2..N (19 cycles)  [ms from injection]
+  inject->hotkey             n=19   p50=    0.64  p95=    4.23  max=    4.99
+  inject->shown              n=19   p50=    3.03  p95=    6.69  max=    7.39
+  inject->focused            n=19   p50=    3.27  p95=    6.94  max=    7.61
+  inject->frame              n=19   p50=   11.05  p95=   13.78  max=   14.50
+keystrokes, cycle 1 (10 keystrokes)  [ms from injection]
+  key inject->text           n=10   p50=    1.33  p95=   16.51  max=   16.51
+  key inject->typed_frame    n=10   p50=   11.40  p95=   17.64  max=   17.64
+keystrokes, cycles 2..N (190 keystrokes)  [ms from injection]
+  key inject->text           n=190  p50=    0.70  p95=    7.92  max=   11.37
+  key inject->typed_frame    n=190  p50=    9.44  p95=   13.61  max=   16.88
+
+hidden: idling 30 s...
+hidden idle 30.0 s: CPU 0.003%  wakeups 0.5/s  context switches 1.2/s  footprint 41.3 MB (footprint CLI 41.0 MB)
+shown: hotkey, then 3 s, then idling 10 s...
+shown idle 10.0 s: CPU 0.134%  wakeups 13.3/s  context switches 35.1/s  footprint 137.9 MB (footprint CLI 138.0 MB)
+binary: ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/slint-panel/target/release/slint-panel 16.17 MB
+appended the summary to ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/harness/../results.jsonl
+
+== round 1/3: gpui
+stack=gpui pid=89211 blink_cycle_ms=1000 log=~/Library/Logs/notrino-bench/gpui.jsonl
+cycle  1: hotkey 50.4 shown 60.6 focused 60.8 frame 82.3 ms | keys 10/10 typed_frame p50 0.9 ms
+cycle  2: hotkey 0.6 shown 5.9 focused 6.0 frame 23.5 ms | keys 10/10 typed_frame p50 1.0 ms
+cycle  3: hotkey 0.6 shown 5.3 focused 5.4 frame 27.3 ms | keys 10/10 typed_frame p50 0.9 ms
+cycle  4: hotkey 0.5 shown 3.9 focused 4.2 frame 27.5 ms | keys 10/10 typed_frame p50 1.0 ms
+cycle  5: hotkey 5.8 shown 8.6 focused 8.7 frame 33.4 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle  6: hotkey 0.4 shown 1.9 focused 2.0 frame 25.9 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle  7: hotkey 3.3 shown 10.5 focused 10.7 frame 31.6 ms | keys 10/10 typed_frame p50 1.2 ms
+cycle  8: hotkey 0.5 shown 2.9 focused 3.0 frame 25.1 ms | keys 10/10 typed_frame p50 2.3 ms
+cycle  9: hotkey 3.6 shown 5.7 focused 5.8 frame 24.0 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle 10: hotkey 3.8 shown 7.4 focused 7.5 frame 32.5 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle 11: hotkey 0.6 shown 2.8 focused 3.1 frame 23.0 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle 12: hotkey 0.6 shown 2.9 focused 3.0 frame 23.7 ms | keys 10/10 typed_frame p50 0.9 ms
+cycle 13: hotkey 0.5 shown 5.4 focused 5.5 frame 34.7 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle 14: hotkey 0.8 shown 3.2 focused 3.3 frame 28.7 ms | keys 10/10 typed_frame p50 2.0 ms
+cycle 15: hotkey 0.5 shown 2.6 focused 2.7 frame 24.2 ms | keys 10/10 typed_frame p50 1.7 ms
+cycle 16: hotkey 3.8 shown 6.2 focused 6.3 frame 32.5 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle 17: hotkey 0.5 shown 7.2 focused 7.3 frame 28.4 ms | keys 10/10 typed_frame p50 0.9 ms
+cycle 18: hotkey 0.6 shown 5.9 focused 6.0 frame 27.1 ms | keys 10/10 typed_frame p50 0.9 ms
+cycle 19: hotkey 4.5 shown 6.8 focused 6.9 frame 33.2 ms | keys 10/10 typed_frame p50 0.7 ms
+cycle 20: hotkey 0.6 shown 7.9 focused 8.2 frame 23.7 ms | keys 10/10 typed_frame p50 1.3 ms
+
+show, cycle 1 (cold) (1 cycles)  [ms from injection]
+  inject->hotkey             n=1    p50=   50.42  p95=   50.42  max=   50.42
+  inject->shown              n=1    p50=   60.60  p95=   60.60  max=   60.60
+  inject->focused            n=1    p50=   60.76  p95=   60.76  max=   60.76
+  inject->frame              n=1    p50=   82.31  p95=   82.31  max=   82.31
+show, cycles 2..N (19 cycles)  [ms from injection]
+  inject->hotkey             n=19   p50=    0.60  p95=    4.45  max=    5.80
+  inject->shown              n=19   p50=    5.72  p95=    8.59  max=   10.52
+  inject->focused            n=19   p50=    5.81  p95=    8.68  max=   10.70
+  inject->frame              n=19   p50=   27.32  p95=   33.37  max=   34.67
+keystrokes, cycle 1 (10 keystrokes)  [ms from injection]
+  key inject->text           n=10   p50=    0.45  p95=    4.12  max=    4.12
+  key inject->typed_frame    n=10   p50=    0.91  p95=   14.54  max=   14.54
+keystrokes, cycles 2..N (190 keystrokes)  [ms from injection]
+  key inject->text           n=190  p50=    0.49  p95=    4.56  max=    7.85
+  key inject->typed_frame    n=190  p50=    0.85  p95=   12.27  max=   16.23
+
+hidden: idling 30 s...
+hidden idle 30.0 s: CPU 0.002%  wakeups 0.4/s  context switches 0.9/s  footprint 25.1 MB (footprint CLI 25.0 MB)
+shown: hotkey, then 3 s, then idling 10 s...
+shown idle 10.0 s: CPU 0.132%  wakeups 14.4/s  context switches 53.8/s  footprint 117.3 MB (footprint CLI 117.0 MB)
+binary: ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/gpui-panel/target/release/gpui-panel 10.62 MB
+appended the summary to ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/harness/../results.jsonl
+
+== round 2/3: slint
+stack=slint pid=89832 blink_cycle_ms=1000 log=~/Library/Logs/notrino-bench/slint.jsonl
+cycle  1: hotkey 53.2 shown 66.4 focused 69.4 frame 86.1 ms | keys 10/10 typed_frame p50 10.7 ms
+cycle  2: hotkey 0.7 shown 3.2 focused 3.5 frame 17.2 ms | keys 10/10 typed_frame p50 10.5 ms
+cycle  3: hotkey 0.6 shown 3.0 focused 3.2 frame 19.9 ms | keys 10/10 typed_frame p50 11.4 ms
+cycle  4: hotkey 3.5 shown 6.1 focused 6.4 frame 29.3 ms | keys 10/10 typed_frame p50 9.9 ms
+cycle  5: hotkey 0.7 shown 3.2 focused 3.4 frame 17.1 ms | keys 10/10 typed_frame p50 9.9 ms
+cycle  6: hotkey 0.7 shown 3.5 focused 4.1 frame 23.0 ms | keys 10/10 typed_frame p50 10.1 ms
+cycle  7: hotkey 0.8 shown 3.4 focused 3.6 frame 26.8 ms | keys 10/10 typed_frame p50 11.1 ms
+cycle  8: hotkey 0.6 shown 3.0 focused 3.2 frame 24.8 ms | keys 10/10 typed_frame p50 11.9 ms
+cycle  9: hotkey 4.7 shown 7.2 focused 7.5 frame 29.8 ms | keys 10/10 typed_frame p50 10.2 ms
+cycle 10: hotkey 1.5 shown 4.2 focused 4.4 frame 20.9 ms | keys 10/10 typed_frame p50 9.3 ms
+cycle 11: hotkey 0.7 shown 3.3 focused 3.6 frame 23.7 ms | keys 10/10 typed_frame p50 11.4 ms
+cycle 12: hotkey 0.7 shown 3.0 focused 3.2 frame 25.5 ms | keys 10/10 typed_frame p50 10.4 ms
+cycle 13: hotkey 1.5 shown 4.0 focused 4.2 frame 20.1 ms | keys 10/10 typed_frame p50 11.0 ms
+cycle 14: hotkey 0.9 shown 2.8 focused 3.1 frame 18.3 ms | keys 10/10 typed_frame p50 10.9 ms
+cycle 15: hotkey 0.6 shown 3.2 focused 3.4 frame 17.2 ms | keys 10/10 typed_frame p50 9.7 ms
+cycle 16: hotkey 1.4 shown 4.0 focused 4.2 frame 19.7 ms | keys 10/10 typed_frame p50 9.8 ms
+cycle 17: hotkey 0.7 shown 3.2 focused 3.4 frame 23.1 ms | keys 10/10 typed_frame p50 8.1 ms
+cycle 18: hotkey 2.1 shown 4.6 focused 4.9 frame 21.1 ms | keys 10/10 typed_frame p50 9.9 ms
+cycle 19: hotkey 0.6 shown 3.3 focused 3.5 frame 27.1 ms | keys 10/10 typed_frame p50 9.2 ms
+cycle 20: hotkey 0.6 shown 3.0 focused 3.3 frame 24.2 ms | keys 10/10 typed_frame p50 9.1 ms
+
+show, cycle 1 (cold) (1 cycles)  [ms from injection]
+  inject->hotkey             n=1    p50=   53.24  p95=   53.24  max=   53.24
+  inject->shown              n=1    p50=   66.42  p95=   66.42  max=   66.42
+  inject->focused            n=1    p50=   69.42  p95=   69.42  max=   69.42
+  inject->frame              n=1    p50=   86.10  p95=   86.10  max=   86.10
+show, cycles 2..N (19 cycles)  [ms from injection]
+  inject->hotkey             n=19   p50=    0.69  p95=    3.50  max=    4.67
+  inject->shown              n=19   p50=    3.29  p95=    6.12  max=    7.24
+  inject->focused            n=19   p50=    3.52  p95=    6.37  max=    7.48
+  inject->frame              n=19   p50=   23.01  p95=   29.32  max=   29.82
+keystrokes, cycle 1 (10 keystrokes)  [ms from injection]
+  key inject->text           n=10   p50=    0.67  p95=    8.50  max=    8.50
+  key inject->typed_frame    n=10   p50=   10.75  p95=   14.87  max=   14.87
+keystrokes, cycles 2..N (190 keystrokes)  [ms from injection]
+  key inject->text           n=190  p50=    0.62  p95=    4.61  max=    5.64
+  key inject->typed_frame    n=190  p50=    9.90  p95=   14.14  max=   14.62
+
+hidden: idling 30 s...
+hidden idle 30.0 s: CPU 0.003%  wakeups 0.5/s  context switches 1.0/s  footprint 36.7 MB (footprint CLI 37.0 MB)
+shown: hotkey, then 3 s, then idling 10 s...
+shown idle 10.0 s: CPU 0.502%  wakeups 14.0/s  context switches 123.6/s  footprint 190.2 MB (footprint CLI 190.0 MB)
+binary: ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/slint-panel/target/release/slint-panel 16.17 MB
+appended the summary to ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/harness/../results.jsonl
+
+== round 2/3: slint-gl
+stack=slint-gl pid=90456 blink_cycle_ms=1000 log=~/Library/Logs/notrino-bench/slint-gl.jsonl
+cycle  1: hotkey 47.8 shown 58.3 focused 61.0 frame 62.0 ms | keys 10/10 typed_frame p50 9.1 ms
+cycle  2: hotkey 0.6 shown 3.2 focused 3.4 frame 13.4 ms | keys 10/10 typed_frame p50 10.2 ms
+cycle  3: hotkey 0.7 shown 3.1 focused 3.3 frame 12.5 ms | keys 10/10 typed_frame p50 8.8 ms
+cycle  4: hotkey 0.6 shown 3.1 focused 3.6 frame 11.6 ms | keys 10/10 typed_frame p50 8.4 ms
+cycle  5: hotkey 1.1 shown 3.7 focused 3.9 frame 9.6 ms | keys 10/10 typed_frame p50 9.8 ms
+cycle  6: hotkey 0.6 shown 2.8 focused 3.0 frame 11.8 ms | keys 10/10 typed_frame p50 9.6 ms
+cycle  7: hotkey 0.6 shown 3.1 focused 3.3 frame 6.9 ms | keys 10/10 typed_frame p50 10.0 ms
+cycle  8: hotkey 0.7 shown 3.1 focused 3.4 frame 5.2 ms | keys 10/10 typed_frame p50 8.4 ms
+cycle  9: hotkey 3.8 shown 6.5 focused 6.7 frame 11.4 ms | keys 10/10 typed_frame p50 7.4 ms
+cycle 10: hotkey 1.5 shown 3.9 focused 4.1 frame 9.9 ms | keys 10/10 typed_frame p50 8.2 ms
+cycle 11: hotkey 0.6 shown 2.9 focused 3.1 frame 12.9 ms | keys 10/10 typed_frame p50 9.8 ms
+cycle 12: hotkey 0.6 shown 3.0 focused 3.2 frame 8.2 ms | keys 10/10 typed_frame p50 8.7 ms
+cycle 13: hotkey 0.6 shown 3.0 focused 3.3 frame 12.4 ms | keys 10/10 typed_frame p50 9.6 ms
+cycle 14: hotkey 0.6 shown 7.3 focused 8.0 frame 12.4 ms | keys 10/10 typed_frame p50 8.2 ms
+cycle 15: hotkey 0.7 shown 3.2 focused 3.4 frame 8.2 ms | keys 10/10 typed_frame p50 9.4 ms
+cycle 16: hotkey 0.6 shown 2.9 focused 3.5 frame 11.3 ms | keys 10/10 typed_frame p50 9.8 ms
+cycle 17: hotkey 0.5 shown 2.8 focused 3.0 frame 5.0 ms | keys 10/10 typed_frame p50 9.0 ms
+cycle 18: hotkey 0.5 shown 5.8 focused 6.1 frame 6.3 ms | keys 10/10 typed_frame p50 8.5 ms
+cycle 19: hotkey 3.7 shown 6.4 focused 6.6 frame 11.0 ms | keys 10/10 typed_frame p50 8.1 ms
+cycle 20: hotkey 1.4 shown 3.0 focused 3.3 frame 9.4 ms | keys 10/10 typed_frame p50 9.4 ms
+
+show, cycle 1 (cold) (1 cycles)  [ms from injection]
+  inject->hotkey             n=1    p50=   47.78  p95=   47.78  max=   47.78
+  inject->shown              n=1    p50=   58.33  p95=   58.33  max=   58.33
+  inject->focused            n=1    p50=   60.99  p95=   60.99  max=   60.99
+  inject->frame              n=1    p50=   62.02  p95=   62.02  max=   62.02
+show, cycles 2..N (19 cycles)  [ms from injection]
+  inject->hotkey             n=19   p50=    0.63  p95=    3.67  max=    3.77
+  inject->shown              n=19   p50=    3.12  p95=    6.51  max=    7.35
+  inject->focused            n=19   p50=    3.39  p95=    6.74  max=    7.99
+  inject->frame              n=19   p50=   11.00  p95=   12.92  max=   13.36
+keystrokes, cycle 1 (10 keystrokes)  [ms from injection]
+  key inject->text           n=10   p50=    0.67  p95=    4.46  max=    4.46
+  key inject->typed_frame    n=10   p50=    9.06  p95=   12.50  max=   12.50
+keystrokes, cycles 2..N (190 keystrokes)  [ms from injection]
+  key inject->text           n=190  p50=    0.61  p95=    7.71  max=   11.69
+  key inject->typed_frame    n=190  p50=    8.71  p95=   12.59  max=   20.02
+
+hidden: idling 30 s...
+hidden idle 30.0 s: CPU 0.002%  wakeups 0.5/s  context switches 1.0/s  footprint 41.3 MB (footprint CLI 41.0 MB)
+shown: hotkey, then 3 s, then idling 10 s...
+shown idle 10.0 s: CPU 0.139%  wakeups 13.2/s  context switches 36.2/s  footprint 137.8 MB (footprint CLI 138.0 MB)
+binary: ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/slint-panel/target/release/slint-panel 16.17 MB
+appended the summary to ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/harness/../results.jsonl
+
+== round 2/3: gpui
+stack=gpui pid=91072 blink_cycle_ms=1000 log=~/Library/Logs/notrino-bench/gpui.jsonl
+cycle  1: hotkey 47.5 shown 55.2 focused 55.5 frame 72.3 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle  2: hotkey 0.6 shown 4.2 focused 4.5 frame 24.6 ms | keys 10/10 typed_frame p50 1.3 ms
+cycle  3: hotkey 4.0 shown 6.6 focused 6.7 frame 32.0 ms | keys 10/10 typed_frame p50 1.8 ms
+cycle  4: hotkey 0.6 shown 3.0 focused 3.1 frame 20.3 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle  5: hotkey 4.1 shown 7.9 focused 8.0 frame 32.8 ms | keys 10/10 typed_frame p50 0.9 ms
+cycle  6: hotkey 2.4 shown 4.8 focused 4.9 frame 32.3 ms | keys 10/10 typed_frame p50 1.1 ms
+cycle  7: hotkey 2.9 shown 5.3 focused 5.5 frame 31.7 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle  8: hotkey 2.3 shown 4.8 focused 4.9 frame 32.3 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle  9: hotkey 3.4 shown 7.3 focused 7.4 frame 32.0 ms | keys 10/10 typed_frame p50 1.1 ms
+cycle 10: hotkey 0.7 shown 6.4 focused 6.6 frame 27.6 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle 11: hotkey 0.6 shown 5.8 focused 6.1 frame 22.5 ms | keys 10/10 typed_frame p50 0.9 ms
+cycle 12: hotkey 0.6 shown 4.6 focused 4.7 frame 30.1 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle 13: hotkey 0.6 shown 2.9 focused 3.0 frame 21.2 ms | keys 10/10 typed_frame p50 0.9 ms
+cycle 14: hotkey 0.6 shown 3.4 focused 3.7 frame 24.7 ms | keys 10/10 typed_frame p50 0.9 ms
+cycle 15: hotkey 0.6 shown 4.6 focused 4.7 frame 29.2 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle 16: hotkey 0.6 shown 3.1 focused 3.3 frame 29.4 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle 17: hotkey 0.6 shown 5.8 focused 6.1 frame 26.5 ms | keys 10/10 typed_frame p50 2.1 ms
+cycle 18: hotkey 0.6 shown 8.7 focused 9.0 frame 28.8 ms | keys 10/10 typed_frame p50 1.0 ms
+cycle 19: hotkey 0.7 shown 3.0 focused 3.1 frame 29.3 ms | keys 10/10 typed_frame p50 0.9 ms
+cycle 20: hotkey 0.6 shown 6.1 focused 6.4 frame 22.6 ms | keys 10/10 typed_frame p50 0.9 ms
+
+show, cycle 1 (cold) (1 cycles)  [ms from injection]
+  inject->hotkey             n=1    p50=   47.55  p95=   47.55  max=   47.55
+  inject->shown              n=1    p50=   55.20  p95=   55.20  max=   55.20
+  inject->focused            n=1    p50=   55.52  p95=   55.52  max=   55.52
+  inject->frame              n=1    p50=   72.31  p95=   72.31  max=   72.31
+show, cycles 2..N (19 cycles)  [ms from injection]
+  inject->hotkey             n=19   p50=    0.64  p95=    4.01  max=    4.09
+  inject->shown              n=19   p50=    4.80  p95=    7.93  max=    8.74
+  inject->focused            n=19   p50=    4.90  p95=    8.04  max=    9.02
+  inject->frame              n=19   p50=   29.19  p95=   32.31  max=   32.82
+keystrokes, cycle 1 (10 keystrokes)  [ms from injection]
+  key inject->text           n=10   p50=    0.44  p95=    2.45  max=    2.45
+  key inject->typed_frame    n=10   p50=    0.81  p95=   13.72  max=   13.72
+keystrokes, cycles 2..N (190 keystrokes)  [ms from injection]
+  key inject->text           n=190  p50=    0.50  p95=    4.72  max=    8.37
+  key inject->typed_frame    n=190  p50=    0.86  p95=   10.50  max=   15.04
+
+hidden: idling 30 s...
+hidden idle 30.0 s: CPU 0.002%  wakeups 0.5/s  context switches 1.0/s  footprint 25.0 MB (footprint CLI 25.0 MB)
+shown: hotkey, then 3 s, then idling 10 s...
+shown idle 10.0 s: CPU 0.127%  wakeups 14.5/s  context switches 54.0/s  footprint 117.3 MB (footprint CLI 117.0 MB)
+binary: ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/gpui-panel/target/release/gpui-panel 10.62 MB
+appended the summary to ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/harness/../results.jsonl
+
+== round 3/3: slint
+stack=slint pid=91666 blink_cycle_ms=1000 log=~/Library/Logs/notrino-bench/slint.jsonl
+cycle  1: hotkey 52.2 shown 63.1 focused 66.0 frame 81.8 ms | keys 10/10 typed_frame p50 10.5 ms
+cycle  2: hotkey 2.0 shown 4.6 focused 4.9 frame 29.9 ms | keys 10/10 typed_frame p50 8.4 ms
+cycle  3: hotkey 0.8 shown 3.0 focused 3.2 frame 28.0 ms | keys 10/10 typed_frame p50 9.5 ms
+cycle  4: hotkey 5.0 shown 7.7 focused 9.6 frame 30.9 ms | keys 10/10 typed_frame p50 8.6 ms
+cycle  5: hotkey 0.6 shown 3.2 focused 3.5 frame 27.1 ms | keys 10/10 typed_frame p50 8.3 ms
+cycle  6: hotkey 0.6 shown 3.0 focused 3.3 frame 24.7 ms | keys 10/10 typed_frame p50 8.8 ms
+cycle  7: hotkey 1.5 shown 3.9 focused 4.1 frame 29.0 ms | keys 10/10 typed_frame p50 9.5 ms
+cycle  8: hotkey 2.2 shown 4.5 focused 4.7 frame 27.5 ms | keys 10/10 typed_frame p50 8.6 ms
+cycle  9: hotkey 0.6 shown 3.2 focused 3.4 frame 27.3 ms | keys 10/10 typed_frame p50 10.7 ms
+cycle 10: hotkey 3.4 shown 5.9 focused 6.1 frame 29.9 ms | keys 10/10 typed_frame p50 8.5 ms
+cycle 11: hotkey 0.6 shown 3.0 focused 3.3 frame 17.1 ms | keys 10/10 typed_frame p50 11.5 ms
+cycle 12: hotkey 0.5 shown 2.9 focused 3.2 frame 27.1 ms | keys 10/10 typed_frame p50 8.9 ms
+cycle 13: hotkey 3.3 shown 5.1 focused 5.4 frame 28.9 ms | keys 10/10 typed_frame p50 9.0 ms
+cycle 14: hotkey 2.3 shown 4.4 focused 4.6 frame 29.7 ms | keys 10/10 typed_frame p50 9.6 ms
+cycle 15: hotkey 0.6 shown 3.1 focused 3.3 frame 26.4 ms | keys 10/10 typed_frame p50 8.5 ms
+cycle 16: hotkey 1.7 shown 3.8 focused 4.0 frame 29.8 ms | keys 10/10 typed_frame p50 7.0 ms
+cycle 17: hotkey 0.6 shown 3.0 focused 3.3 frame 27.8 ms | keys 10/10 typed_frame p50 8.9 ms
+cycle 18: hotkey 6.8 shown 15.5 focused 16.6 frame 46.9 ms | keys 10/10 typed_frame p50 14.6 ms
+cycle 19: hotkey 1.0 shown 6.2 focused 8.2 frame 36.7 ms | keys 10/10 typed_frame p50 13.1 ms
+cycle 20: hotkey 2.9 shown 4.9 focused 5.4 frame 25.2 ms | keys 10/10 typed_frame p50 12.3 ms
+
+show, cycle 1 (cold) (1 cycles)  [ms from injection]
+  inject->hotkey             n=1    p50=   52.19  p95=   52.19  max=   52.19
+  inject->shown              n=1    p50=   63.10  p95=   63.10  max=   63.10
+  inject->focused            n=1    p50=   65.95  p95=   65.95  max=   65.95
+  inject->frame              n=1    p50=   81.75  p95=   81.75  max=   81.75
+show, cycles 2..N (19 cycles)  [ms from injection]
+  inject->hotkey             n=19   p50=    1.49  p95=    4.96  max=    6.81
+  inject->shown              n=19   p50=    3.92  p95=    7.70  max=   15.49
+  inject->focused            n=19   p50=    4.13  p95=    9.58  max=   16.59
+  inject->frame              n=19   p50=   28.01  p95=   36.75  max=   46.94
+keystrokes, cycle 1 (10 keystrokes)  [ms from injection]
+  key inject->text           n=10   p50=    1.25  p95=    8.74  max=    8.74
+  key inject->typed_frame    n=10   p50=   10.46  p95=   14.38  max=   14.38
+keystrokes, cycles 2..N (190 keystrokes)  [ms from injection]
+  key inject->text           n=190  p50=    0.61  p95=    4.63  max=   14.74
+  key inject->typed_frame    n=190  p50=    8.94  p95=   14.52  max=   20.35
+
+hidden: idling 30 s...
+hidden idle 30.0 s: CPU 0.005%  wakeups 0.5/s  context switches 1.2/s  footprint 37.0 MB (footprint CLI 37.0 MB)
+shown: hotkey, then 3 s, then idling 10 s...
+shown idle 10.0 s: CPU 0.601%  wakeups 14.0/s  context switches 126.8/s  footprint 190.4 MB (footprint CLI 190.0 MB)
+binary: ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/slint-panel/target/release/slint-panel 16.17 MB
+appended the summary to ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/harness/../results.jsonl
+
+== round 3/3: slint-gl
+stack=slint-gl pid=92659 blink_cycle_ms=1000 log=~/Library/Logs/notrino-bench/slint-gl.jsonl
+cycle  1: hotkey 78.3 shown 91.6 focused 94.7 frame 98.2 ms | keys 10/10 typed_frame p50 8.4 ms
+cycle  2: hotkey 3.5 shown 9.2 focused 9.8 frame 10.1 ms | keys 10/10 typed_frame p50 8.6 ms
+cycle  3: hotkey 0.9 shown 4.1 focused 4.7 frame 7.0 ms | keys 10/10 typed_frame p50 6.8 ms
+cycle  4: hotkey 1.3 shown 8.2 focused 9.4 frame 10.2 ms | keys 10/10 typed_frame p50 8.7 ms
+cycle  5: hotkey 0.5 shown 3.4 focused 3.9 frame 11.4 ms | keys 10/10 typed_frame p50 9.3 ms
+cycle  6: hotkey 1.2 shown 4.7 focused 5.7 frame 8.4 ms | keys 10/10 typed_frame p50 9.2 ms
+cycle  7: hotkey 0.6 shown 3.0 focused 4.0 frame 11.7 ms | keys 10/10 typed_frame p50 6.7 ms
+cycle  8: hotkey 2.9 shown 7.2 focused 8.2 frame 11.7 ms | keys 10/10 typed_frame p50 7.8 ms
+cycle  9: hotkey 1.3 shown 7.8 focused 8.8 frame 9.5 ms | keys 10/10 typed_frame p50 10.0 ms
+cycle 10: hotkey 2.8 shown 6.4 focused 7.5 frame 10.9 ms | keys 10/10 typed_frame p50 9.5 ms
+cycle 11: hotkey 1.2 shown 5.0 focused 6.2 frame 10.0 ms | keys 10/10 typed_frame p50 8.4 ms
+cycle 12: hotkey 2.8 shown 6.7 focused 7.7 frame 11.6 ms | keys 10/10 typed_frame p50 9.0 ms
+cycle 13: hotkey 1.2 shown 5.4 focused 6.5 frame 9.8 ms | keys 10/10 typed_frame p50 8.3 ms
+cycle 14: hotkey 1.2 shown 5.4 focused 6.7 frame 10.0 ms | keys 10/10 typed_frame p50 9.4 ms
+cycle 15: hotkey 1.7 shown 5.3 focused 6.4 frame 10.7 ms | keys 10/10 typed_frame p50 8.3 ms
+cycle 16: hotkey 2.6 shown 6.2 focused 7.7 frame 11.4 ms | keys 10/10 typed_frame p50 6.7 ms
+cycle 17: hotkey 0.7 shown 3.1 focused 3.8 frame 7.2 ms | keys 10/10 typed_frame p50 7.4 ms
+cycle 18: hotkey 1.3 shown 5.4 focused 6.7 frame 7.6 ms | keys 10/10 typed_frame p50 8.8 ms
+cycle 19: hotkey 1.2 shown 5.0 focused 6.0 frame 9.9 ms | keys 10/10 typed_frame p50 7.2 ms
+cycle 20: hotkey 1.1 shown 5.2 focused 6.1 frame 7.8 ms | keys 10/10 typed_frame p50 9.7 ms
+
+show, cycle 1 (cold) (1 cycles)  [ms from injection]
+  inject->hotkey             n=1    p50=   78.26  p95=   78.26  max=   78.26
+  inject->shown              n=1    p50=   91.60  p95=   91.60  max=   91.60
+  inject->focused            n=1    p50=   94.73  p95=   94.73  max=   94.73
+  inject->frame              n=1    p50=   98.22  p95=   98.22  max=   98.22
+show, cycles 2..N (19 cycles)  [ms from injection]
+  inject->hotkey             n=19   p50=    1.24  p95=    2.87  max=    3.54
+  inject->shown              n=19   p50=    5.40  p95=    8.22  max=    9.20
+  inject->focused            n=19   p50=    6.47  p95=    9.38  max=    9.78
+  inject->frame              n=19   p50=   10.00  p95=   11.74  max=   11.74
+keystrokes, cycle 1 (10 keystrokes)  [ms from injection]
+  key inject->text           n=10   p50=    1.60  p95=   12.71  max=   12.71
+  key inject->typed_frame    n=10   p50=    8.42  p95=   18.84  max=   18.84
+keystrokes, cycles 2..N (190 keystrokes)  [ms from injection]
+  key inject->text           n=190  p50=    1.62  p95=    8.17  max=   11.63
+  key inject->typed_frame    n=190  p50=    7.90  p95=   12.03  max=   19.01
+
+hidden: idling 30 s...
+hidden idle 30.0 s: CPU 0.005%  wakeups 0.5/s  context switches 1.1/s  footprint 41.6 MB (footprint CLI 42.0 MB)
+shown: hotkey, then 3 s, then idling 10 s...
+shown idle 10.0 s: CPU 0.144%  wakeups 13.4/s  context switches 36.8/s  footprint 138.1 MB (footprint CLI 138.0 MB)
+binary: ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/slint-panel/target/release/slint-panel 16.17 MB
+appended the summary to ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/harness/../results.jsonl
+
+== round 3/3: gpui
+stack=gpui pid=93293 blink_cycle_ms=1000 log=~/Library/Logs/notrino-bench/gpui.jsonl
+cycle  1: hotkey 55.4 shown 64.5 focused 64.9 frame 86.9 ms | keys 10/10 typed_frame p50 1.6 ms
+cycle  2: hotkey 0.6 shown 3.2 focused 3.3 frame 28.8 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle  3: hotkey 0.6 shown 3.3 focused 3.6 frame 20.1 ms | keys 10/10 typed_frame p50 1.5 ms
+cycle  4: hotkey 3.4 shown 10.5 focused 10.8 frame 31.0 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle  5: hotkey 0.8 shown 3.2 focused 3.3 frame 23.6 ms | keys 10/10 typed_frame p50 0.9 ms
+cycle  6: hotkey 1.2 shown 3.5 focused 3.6 frame 24.0 ms | keys 10/10 typed_frame p50 0.9 ms
+cycle  7: hotkey 0.7 shown 4.4 focused 4.7 frame 25.7 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle  8: hotkey 0.5 shown 6.1 focused 6.4 frame 26.3 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle  9: hotkey 0.6 shown 3.1 focused 3.2 frame 24.6 ms | keys 10/10 typed_frame p50 1.3 ms
+cycle 10: hotkey 0.5 shown 3.5 focused 3.8 frame 25.6 ms | keys 10/10 typed_frame p50 0.7 ms
+cycle 11: hotkey 0.6 shown 2.9 focused 3.3 frame 19.6 ms | keys 10/10 typed_frame p50 1.3 ms
+cycle 12: hotkey 2.3 shown 4.7 focused 4.8 frame 25.2 ms | keys 10/10 typed_frame p50 1.4 ms
+cycle 13: hotkey 1.4 shown 5.2 focused 5.3 frame 24.2 ms | keys 10/10 typed_frame p50 2.1 ms
+cycle 14: hotkey 1.4 shown 3.6 focused 3.7 frame 24.2 ms | keys 10/10 typed_frame p50 0.7 ms
+cycle 15: hotkey 0.6 shown 3.1 focused 3.2 frame 24.6 ms | keys 10/10 typed_frame p50 2.0 ms
+cycle 16: hotkey 0.6 shown 4.3 focused 4.5 frame 25.8 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle 17: hotkey 2.1 shown 4.4 focused 4.5 frame 25.0 ms | keys 10/10 typed_frame p50 2.6 ms
+cycle 18: hotkey 0.6 shown 3.0 focused 3.1 frame 25.1 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle 19: hotkey 4.8 shown 11.1 focused 11.4 frame 32.5 ms | keys 10/10 typed_frame p50 0.8 ms
+cycle 20: hotkey 1.6 shown 3.8 focused 3.9 frame 24.5 ms | keys 10/10 typed_frame p50 1.2 ms
+
+show, cycle 1 (cold) (1 cycles)  [ms from injection]
+  inject->hotkey             n=1    p50=   55.35  p95=   55.35  max=   55.35
+  inject->shown              n=1    p50=   64.51  p95=   64.51  max=   64.51
+  inject->focused            n=1    p50=   64.92  p95=   64.92  max=   64.92
+  inject->frame              n=1    p50=   86.89  p95=   86.89  max=   86.89
+show, cycles 2..N (19 cycles)  [ms from injection]
+  inject->hotkey             n=19   p50=    0.65  p95=    3.43  max=    4.83
+  inject->shown              n=19   p50=    3.60  p95=   10.54  max=   11.12
+  inject->focused            n=19   p50=    3.85  p95=   10.83  max=   11.43
+  inject->frame              n=19   p50=   24.98  p95=   31.03  max=   32.54
+keystrokes, cycle 1 (10 keystrokes)  [ms from injection]
+  key inject->text           n=10   p50=    0.74  p95=    4.46  max=    4.46
+  key inject->typed_frame    n=10   p50=    1.64  p95=   11.68  max=   11.68
+keystrokes, cycles 2..N (190 keystrokes)  [ms from injection]
+  key inject->text           n=190  p50=    0.46  p95=    4.75  max=   10.16
+  key inject->typed_frame    n=190  p50=    0.80  p95=    8.97  max=   13.37
+
+hidden: idling 30 s...
+hidden idle 30.0 s: CPU 0.002%  wakeups 0.5/s  context switches 1.0/s  footprint 25.1 MB (footprint CLI 25.0 MB)
+shown: hotkey, then 3 s, then idling 10 s...
+shown idle 10.0 s: CPU 0.135%  wakeups 26.0/s  context switches 65.2/s  footprint 117.3 MB (footprint CLI 117.0 MB)
+binary: ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/gpui-panel/target/release/gpui-panel 10.62 MB
+appended the summary to ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/harness/../results.jsonl
+
+SUMMARY run 20261217-100534: median over rounds (min..max)
+                                                         slint (wgpu)                   slint-gl                       gpui
+  cold show: inject->frame (cycle 1), ms     83.23 (81.75..86.10) n=3   69.29 (62.02..98.22) n=3   82.31 (72.31..86.89) n=3
+  show: inject->hotkey p50, ms                  0.69 (0.60..1.49) n=3      0.64 (0.63..1.24) n=3      0.64 (0.60..0.65) n=3
+  show: inject->shown p50, ms                   3.29 (3.20..3.92) n=3      3.12 (3.03..5.40) n=3      4.80 (3.60..5.72) n=3
+  show: inject->focused p50, ms                 3.54 (3.52..4.13) n=3      3.39 (3.27..6.47) n=3      4.90 (3.85..5.81) n=3
+  show: inject->frame p50, ms                24.24 (23.01..28.01) n=3   11.00 (10.00..11.05) n=3   27.32 (24.98..29.19) n=3
+  show: inject->frame p95, ms                30.58 (29.32..36.75) n=3   12.92 (11.74..13.78) n=3   32.31 (31.03..33.37) n=3
+  show: inject->frame max, ms                31.93 (29.82..46.94) n=3   13.36 (11.74..14.50) n=3   32.82 (32.54..34.67) n=3
+  key: inject->text p50, ms                     0.62 (0.61..0.86) n=3      0.70 (0.61..1.62) n=3      0.49 (0.46..0.50) n=3
+  key: inject->typed_frame p50, ms             9.90 (8.94..10.85) n=3      8.71 (7.90..9.44) n=3      0.85 (0.80..0.86) n=3
+  key: inject->typed_frame p95, ms           14.52 (14.14..15.42) n=3   12.59 (12.03..13.61) n=3    10.50 (8.97..12.27) n=3
+  key: inject->typed_frame max, ms           15.92 (14.62..20.35) n=3   19.01 (16.88..20.02) n=3   15.04 (13.37..16.23) n=3
+  hidden idle: CPU %                            0.00 (0.00..0.00) n=3      0.00 (0.00..0.01) n=3      0.00 (0.00..0.00) n=3
+  hidden idle: wakeups/s                        0.47 (0.47..0.50) n=3      0.47 (0.47..0.50) n=3      0.47 (0.43..0.47) n=3
+  hidden idle: footprint, MB                 36.67 (36.61..36.95) n=3   41.34 (41.27..41.64) n=3   25.08 (25.02..25.11) n=3
+  shown idle: CPU %                             0.50 (0.50..0.60) n=3      0.14 (0.13..0.14) n=3      0.13 (0.13..0.14) n=3
+  shown idle: wakeups/s                      13.99 (13.99..14.00) n=3   13.30 (13.19..13.39) n=3   14.50 (14.39..25.99) n=3
+  shown idle: footprint, MB                190.17 (190.03..190.38) n=3 137.89 (137.78..138.14) n=3 117.33 (117.30..117.34) n=3
+  release binary, MB                         16.17 (16.17..16.17) n=3   16.17 (16.17..16.17) n=3   10.62 (10.62..10.62) n=3
+  timeouts + dropped keys                       0.00 (0.00..0.00) n=3      0.00 (0.00..0.00) n=3      0.00 (0.00..0.00) n=3
+
+results: ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/results.jsonl (run_id 20261217-100534); logs: ~/Library/Logs/notrino-bench/20261217-100534-*.jsonl; this output: ~/code/notrino/.claude/worktrees/gpui-bench/spikes/gpui-bench/last-run.log

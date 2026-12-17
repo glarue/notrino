@@ -698,6 +698,9 @@ impl Focusable for TextInput {
     }
 }
 
+static KEYDOWN_INSERT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BENCH_KEYDOWN_INSERT").is_some());
+static DEBUG_KEYS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("BENCH_DEBUG_KEYS").is_some());
+
 /// The window's root: transparent, holding the opaque card with the text field inset 16 px.
 struct Root {
     input: Entity<TextInput>,
@@ -711,7 +714,27 @@ impl Root {
 
 impl Render for Root {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().key_context("Panel").on_action(cx.listener(Self::hide)).child(
+        div()
+            .size_full()
+            .key_context("Panel")
+            .on_action(cx.listener(Self::hide))
+            // Bench only (BENCH_KEYDOWN_INSERT=1, set by run.sh): a printable key is inserted here. Keys the harness
+            // posts to this pid reach GPUI but its normal route (NSTextInputContext -> insertText:) drops them, while
+            // winit falls back to the event's characters. BENCH_DEBUG_KEYS=1 prints every key-down.
+            .on_key_down(cx.listener(|this: &mut Self, ev: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>| {
+                if *DEBUG_KEYS {
+                    eprintln!("keydown key={:?} key_char={:?} mods={:?}", ev.keystroke.key, ev.keystroke.key_char, ev.keystroke.modifiers);
+                }
+                let m = &ev.keystroke.modifiers;
+                if !*KEYDOWN_INSERT || m.control || m.platform || m.function || m.alt {
+                    return;
+                }
+                if let Some(c) = ev.keystroke.key_char.clone().filter(|c| !c.is_empty() && c.chars().all(|ch| !ch.is_control())) {
+                    this.input.update(cx, |input, cx| input.replace_text_in_range(None, &c, window, cx));
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
             div().size_full().rounded(px(12.)).bg(rgb(CARD_COLOR)).p(px(16.)).child(self.input.clone()),
         )
     }

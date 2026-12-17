@@ -19,7 +19,9 @@ use slint::{ComponentHandle, RenderingState};
 
 slint::include_modules!();
 
-const STACK: &str = "slint";
+/// `slint`, or `slint-gl` for the OpenGL run (run.sh sets BENCH_STACK and BENCH_SLINT_RENDERER together).
+static STACK: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| std::env::var("BENCH_STACK").unwrap_or_else(|_| "slint".into()));
 
 fn now_us() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros()
@@ -27,10 +29,11 @@ fn now_us() -> u128 {
 
 /// Appends one JSON line to ~/Library/Logs/notrino-bench/slint.jsonl (`extra` starts with a comma, or is empty).
 fn log(ev: &str, extra: &str) {
-    let line = format!("{{\"stack\":\"{STACK}\",\"ev\":\"{ev}\",\"t_us\":{}{extra}}}\n", now_us());
+    let stack = STACK.as_str();
+    let line = format!("{{\"stack\":\"{stack}\",\"ev\":\"{ev}\",\"t_us\":{}{extra}}}\n", now_us());
     let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join("Library/Logs/notrino-bench");
     let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{STACK}.jsonl"))) {
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(format!("{stack}.jsonl"))) {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -80,7 +83,7 @@ fn select_backend() -> Result<(), slint::PlatformError> {
     let mut b = EventLoop::with_user_event();
     b.with_activation_policy(ActivationPolicy::Accessory);
     b.with_activate_ignoring_other_apps(false);
-    slint::BackendSelector::new().with_winit_event_loop_builder(b).renderer_name("femtovg-wgpu".into()).select()
+    slint::BackendSelector::new().with_winit_event_loop_builder(b).renderer_name(std::env::var("BENCH_SLINT_RENDERER").unwrap_or_else(|_| "femtovg-wgpu".into())).select()
 }
 
 extern "C-unwind" fn yes(_this: &AnyObject, _sel: Sel) -> Bool {

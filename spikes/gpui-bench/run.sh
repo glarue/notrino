@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the Slint panel, the GPUI panel and the harness (release), then runs interleaved rounds
-# (slint, gpui, slint, gpui, ...): launch a panel, let the harness wait for its `ready`, drive and measure it, then kill
+# (slint, slint-gl, gpui, ...): launch a panel, let the harness wait for its `ready`, drive and measure it, then kill
 # only the pid this script launched. Ends with the median over rounds. See README.md.
 #
 #   ./run.sh                      3 rounds of 20 cycles
@@ -21,7 +21,7 @@ for crate in slint-panel gpui-panel harness; do
   (cd "$HERE/$crate" && cargo build --release)
 done
 
-bin_for() { echo "$HERE/$1-panel/target/release/$1-panel"; } # (macOS's bash 3.2 has no associative arrays)
+bin_for() { local c="${1%-gl}"; echo "$HERE/$c-panel/target/release/$c-panel"; } # (macOS's bash 3.2 has no associative arrays)
 HARNESS="$HERE/harness/target/release/harness"
 
 # A panel left over from an earlier run would hold the hotkey (and the new one would fail to start). Refuse; never kill
@@ -35,7 +35,7 @@ done
 
 mkdir -p "$LOGDIR"
 exec > >(tee "$HERE/last-run.log") 2>&1
-echo "run $RUN_ID: $ROUNDS rounds x (slint, gpui), $CYCLES cycles each; $(sw_vers -productName) $(sw_vers -productVersion); $(sysctl -n machdep.cpu.brand_string)"
+echo "run $RUN_ID: $ROUNDS rounds x (slint, slint-gl, gpui), $CYCLES cycles each; $(sw_vers -productName) $(sw_vers -productVersion); $(sysctl -n machdep.cpu.brand_string)"
 pmset -g batt | head -1 || true
 if [[ "$(pmset -g | awk '/lowpowermode/ {print $2}')" == "1" ]]; then
   echo "WARN: Low Power Mode is on: GPUI caps its frame rate then, and every number gets noisier."
@@ -54,12 +54,17 @@ trap 'cleanup; exit 130' INT TERM
 
 failed=0
 for round in $(seq 1 "$ROUNDS"); do
-  for stack in slint gpui; do
+  for stack in slint slint-gl gpui; do
     echo
     echo "== round $round/$ROUNDS: $stack"
     log="$LOGDIR/$stack.jsonl"
     : > "$log" # this launch's events only
-    "$(bin_for "$stack")" > "$LOGDIR/$stack.out.log" 2>&1 &
+    # slint-gl: the same Slint panel on femtovg's OpenGL renderer. gpui: printable keys go in from its key handler.
+    case "$stack" in
+      slint) env BENCH_STACK=slint "$(bin_for "$stack")" > "$LOGDIR/$stack.out.log" 2>&1 & ;;
+      slint-gl) env BENCH_STACK=slint-gl BENCH_SLINT_RENDERER=femtovg "$(bin_for "$stack")" > "$LOGDIR/$stack.out.log" 2>&1 & ;;
+      gpui) env BENCH_KEYDOWN_INSERT=1 "$(bin_for "$stack")" > "$LOGDIR/$stack.out.log" 2>&1 & ;;
+    esac
     PANEL_PID=$!
     if ! "$HARNESS" --stack "$stack" --pid "$PANEL_PID" --cycles "$CYCLES" --run-id "$RUN_ID" --round "$round"; then
       echo "round $round $stack: the harness failed (see above and $LOGDIR/$stack.out.log)"

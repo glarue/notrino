@@ -2,7 +2,7 @@
 //! measures it: hotkey and keystroke latency from the panels' logs, then idle CPU and memory. ../README.md has the
 //! contract and what every number means.
 //!
-//!   harness --stack slint|gpui [--pid PID] [--cycles 20] [--hidden-idle 30] [--shown-idle 10] [--run-id ID] [--round N]
+//!   harness --stack slint|slint-gl|gpui [--pid PID] [--cycles 20] [--hidden-idle 30] [--shown-idle 10] [--run-id ID] [--round N]
 //!   harness --summary --run-id ID
 
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
@@ -588,9 +588,9 @@ fn summary(run_id: &str) -> i32 {
         ("release binary, MB", "/binary_mb"),
         ("timeouts + dropped keys", ""),
     ];
-    let stacks = ["slint", "gpui"];
+    let stacks = ["slint", "slint-gl", "gpui"];
     println!("\nSUMMARY run {run_id}: median over rounds (min..max)");
-    println!("  {:<40} {:>26} {:>26}", "", "slint", "gpui");
+    println!("  {:<40} {:>26} {:>26} {:>26}", "", "slint (wgpu)", "slint-gl", "gpui");
     for (name, ptr) in metrics {
         let cell = |stack: &str| -> String {
             let vals: Vec<f64> = rows
@@ -610,7 +610,7 @@ fn summary(run_id: &str) -> i32 {
             let (lo, hi) = vals.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
             format!("{:.2} ({:.2}..{:.2}) n={}", median(vals.clone()), lo, hi, vals.len())
         };
-        println!("  {:<40} {:>26} {:>26}", name, cell(stacks[0]), cell(stacks[1]));
+        println!("  {:<40} {:>26} {:>26} {:>26}", name, cell(stacks[0]), cell(stacks[1]), cell(stacks[2]));
     }
     0
 }
@@ -622,7 +622,7 @@ fn main() {
     if args.iter().any(|a| a == "--summary") {
         std::process::exit(summary(&run_id));
     }
-    let Some(stack) = get("--stack").filter(|s| s == "slint" || s == "gpui") else {
+    let Some(stack) = get("--stack").filter(|s| s == "slint" || s == "slint-gl" || s == "gpui") else {
         eprintln!("usage: harness --stack slint|gpui [--pid PID] [--cycles 20] [--hidden-idle 30] [--shown-idle 10] [--run-id ID] [--round N]\n       harness --summary --run-id ID");
         std::process::exit(2)
     };
