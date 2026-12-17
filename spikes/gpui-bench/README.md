@@ -198,13 +198,14 @@ Every known place where the two panels, or their measurement points, differ:
     thermal pressure. The panel is key whenever it's shown, so only Low Power Mode and thermal pressure could matter.
     Slint has no such caps.
 
-15. **How GPUI's typed keys get in.** The harness's keys (posted to the panel's pid) reach GPUI as key-downs, but GPUI's
-    normal route, `NSTextInputContext handleEvent:` → `insertText:`, drops them; winit falls back to the event's
-    characters, so Slint takes them. `run.sh` therefore starts the GPUI panel with `BENCH_KEYDOWN_INSERT=1`: a printable
-    key with no Ctrl/Cmd/Opt/fn is inserted from the root view's `on_key_down`, through the same
-    `replace_text_in_range` the input context would call. This skips the system's text-input step, which is small but
-    nonzero. Whether *physical* typing reaches GPUI's field in a non-activating panel is unverified (a hand check).
-    `BENCH_DEBUG_KEYS=1` prints every key-down to `gpui.out.log`.
+15. **GPUI's first responder (a bug in this panel, fixed).** `make_panel` changes the style mask, and AppKit then drops
+    the window's first responder (GPUI's own fullscreen code says so and restores it). The window, not GPUI's view, took
+    the keys: key-downs still reached GPUI through `performKeyEquivalent:`, but no NSTextInputContext was active, so
+    typed text was lost, by hand as well as from the harness. The panel now calls `makeFirstResponder:` with GPUI's view
+    after the restyle, and typing (including dead keys: Opt+E, E → é) works by hand in the non-activating panel. Run
+    20261217-100534 predates the fix and fed GPUI's keys through `BENCH_KEYDOWN_INSERT=1` (insert from `on_key_down`),
+    so its GPUI key numbers skip the text-input step. `BENCH_SHOW_AT_LAUNCH=1` shows the panel once at launch for hand
+    checks; `BENCH_DEBUG_KEYS=1` prints every key-down.
 16. **Third stack, `slint-gl`.** The same Slint panel on femtovg's OpenGL renderer (`BENCH_SLINT_RENDERER=femtovg`,
     `BENCH_STACK=slint-gl`), as `NOTRINO_RENDERER=femtovg` does in Nōtrino. It shows how much of Slint's memory is its
     wgpu/Metal renderer rather than Slint itself.
@@ -214,7 +215,7 @@ Every known place where the two panels, or their measurement points, differ:
 Run on 2026-12-17 (M5 Pro, macOS 27.0.1). Lessons from the first runs:
 - The Mac must be unlocked: a locked screen gets no synthetic keys. `run.sh` should be run under `caffeinate -dimsu`.
 - A synthetic F19 fires a Carbon hotkey only with the fn flag (`CGEventFlagSecondaryFn`), which real F-keys carry.
-- GPUI's input context drops posted keys (item 15).
+- Restyling GPUI's window cost it its first responder, so typed text was lost (item 15).
 
 ## Results, run 20261217-100534 (median of 3 rounds; full table in `last-run.log`, rows in `results.jsonl`)
 

@@ -785,11 +785,16 @@ fn main() {
                             RawWindowHandle::AppKit(h) => h.ns_view.as_ptr() as *const NSView,
                             _ => panic!("not an AppKit window"),
                         };
-                        unsafe { &*view }.window().expect("no NSWindow")
+                        (unsafe { &*view }.window().expect("no NSWindow"), view as usize)
                     })
                     .expect("the panel's NSWindow");
+                let (win, view) = win;
                 // Outside the update: AppKit may call back into GPUI while the window is restyled.
                 make_panel(&win);
+                // A style-mask change makes AppKit drop the first responder (GPUI's own fullscreen code says so and
+                // restores it). Without this the window, not GPUI's view, takes the keys: key-downs still reach GPUI
+                // through `performKeyEquivalent:`, but no NSTextInputContext is active and typed text is lost.
+                let _: Bool = unsafe { objc2::msg_send![&*win, makeFirstResponder: view as *mut AnyObject] };
                 win.orderOut(None);
                 WIN.with(|w| *w.borrow_mut() = Some(win));
 
@@ -799,6 +804,8 @@ fn main() {
                 mgr.register(hk).expect("register Ctrl+Opt+Cmd+F19 (is another process holding it?)");
                 std::mem::forget(mgr);
                 let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+                // Hand check (BENCH_SHOW_AT_LAUNCH=1): show once at launch, as the hotkey would, for typing by hand.
+                let show_at_launch = std::env::var_os("BENCH_SHOW_AT_LAUNCH").is_some().then(|| tx.clone());
                 GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
                     if e.id == hk.id() && e.state == HotKeyState::Pressed {
                         log("hotkey", "");
@@ -806,6 +813,9 @@ fn main() {
                     }
                 }));
                 log("ready", &format!(",\"pid\":{},\"blink_cycle_ms\":{}", std::process::id(), cursor_flash_cycle().as_millis()));
+                if let Some(tx) = show_at_launch {
+                    let _ = tx.unbounded_send(());
+                }
 
                 // The hotkey's hop to the main thread: the handler wakes this task, which GPUI's executor runs on the
                 // main queue (the Slint panel hops through `slint::invoke_from_event_loop`).

@@ -59,11 +59,11 @@ for round in $(seq 1 "$ROUNDS"); do
     echo "== round $round/$ROUNDS: $stack"
     log="$LOGDIR/$stack.jsonl"
     : > "$log" # this launch's events only
-    # slint-gl: the same Slint panel on femtovg's OpenGL renderer. gpui: printable keys go in from its key handler.
+    # slint-gl: the same Slint panel on femtovg's OpenGL renderer.
     case "$stack" in
       slint) env BENCH_STACK=slint "$(bin_for "$stack")" > "$LOGDIR/$stack.out.log" 2>&1 & ;;
       slint-gl) env BENCH_STACK=slint-gl BENCH_SLINT_RENDERER=femtovg "$(bin_for "$stack")" > "$LOGDIR/$stack.out.log" 2>&1 & ;;
-      gpui) env BENCH_KEYDOWN_INSERT=1 "$(bin_for "$stack")" > "$LOGDIR/$stack.out.log" 2>&1 & ;;
+      gpui) env BENCH_STACK=gpui "$(bin_for "$stack")" > "$LOGDIR/$stack.out.log" 2>&1 & ;;
     esac
     PANEL_PID=$!
     if ! "$HARNESS" --stack "$stack" --pid "$PANEL_PID" --cycles "$CYCLES" --run-id "$RUN_ID" --round "$round"; then
