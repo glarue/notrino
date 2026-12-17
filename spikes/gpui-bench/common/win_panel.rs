@@ -20,7 +20,8 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    DwmSetWindowAttribute, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
 };
 use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
@@ -29,8 +30,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCaretBlinkTime, GetClientRect, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     IsWindow, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, GWL_EXSTYLE,
-    GWL_STYLE, HWND_TOPMOST, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    GWL_STYLE, HWND_TOPMOST, SPI_GETWORKAREA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 thread_local! {
@@ -82,6 +83,37 @@ pub fn restyle(hwnd: HWND) -> (u32, u32) {
         DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR as u32, &border as *const _ as *const c_void, 4);
         (ex, exstyle(hwnd))
     }
+}
+
+/// Hand-check experiments for the artifacts around GPUI's corners (GPUI's pop-up is an overlapped window whose title
+/// bar is hidden, so DWM still draws a frame shadow and a top edge). Off unless the flag is given; call before
+/// `set_client_size`. Returns the `ready` fields that record them.
+/// - `--popup-style`: swap the caption and frame styles for `WS_POPUP` (`SWP_FRAMECHANGED`), so there's no frame.
+/// - `--no-frame-render`: `DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED`, so DWM draws no frame, border or shadow.
+#[allow(dead_code)]
+pub fn frame_experiments(hwnd: HWND) -> String {
+    let popup = std::env::args().any(|a| a == "--popup-style");
+    let no_frame_render = std::env::args().any(|a| a == "--no-frame-render");
+    unsafe {
+        if no_frame_render {
+            let policy = DWMNCRP_DISABLED;
+            DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY as u32, &policy as *const _ as *const c_void, 4);
+        }
+        if popup {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+            SetWindowLongPtrW(hwnd, GWL_STYLE, ((style & !WS_OVERLAPPEDWINDOW) | WS_POPUP) as isize);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    format!(",\"popup_style\":{popup},\"no_frame_render\":{no_frame_render}")
 }
 
 /// `SW_HIDE` without the foreground handoff (at startup).

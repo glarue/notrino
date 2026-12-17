@@ -55,6 +55,11 @@ Each panel has a manual mode: `--show` shows it once at launch, as the hotkey wo
 .\gpui-panel.exe --show
 ```
 
+Corner artifacts on GPUI's panel (white lines at the top corners, a ghost of the square window at the bottom; seen
+on run 20261217-143403): `gpui-panel.exe` takes `--popup-style` (swap GPUI's caption/frame styles for `WS_POPUP`) and
+`--no-frame-render` (`DWMWA_NCRENDERING_POLICY = DWMNCRP_DISABLED`), alone or together, to see which one removes them.
+The `ready` line records both.
+
 Esc hides the panel. Run the command again to show it again, and press Ctrl+C in the console to quit. Most keyboards
 have no F19 key, so the hotkey is only for the harness. Check each of the three:
 

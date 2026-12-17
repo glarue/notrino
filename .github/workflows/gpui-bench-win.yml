@@ -5,6 +5,11 @@ on:
   push:
     branches: [spike/gpui-bench]
   workflow_dispatch:
+    inputs:
+      gpui_only:
+        description: "Build only gpui-panel (and the harness), skip the Slint panel and the smoke run"
+        type: boolean
+        default: false
 jobs:
   bench:
     runs-on: windows-latest
@@ -24,7 +29,14 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal --component clippy --target $env:TARGET
           rustup show active-toolchain
           rustc -V
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            spikes/gpui-bench/slint-panel -> target
+            spikes/gpui-bench/gpui-panel -> target
+            spikes/gpui-bench/harness -> target
       - name: build slint-panel
+        if: ${{ !inputs.gpui_only }}
         working-directory: spikes/gpui-bench/slint-panel
         run: cargo build --release --locked --target $env:TARGET
       - name: build gpui-panel
@@ -37,18 +49,20 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           foreach ($c in 'slint-panel', 'gpui-panel', 'harness') {
-            Copy-Item "$c/target/$env:TARGET/release/$c.exe" dist/
+            $exe = "$c/target/$env:TARGET/release/$c.exe"
+            if (Test-Path $exe) { Copy-Item $exe dist/ }
           }
           Copy-Item README-WINDOWS.md dist/
           Get-ChildItem dist
       # WARP / Basic Render Driver and maybe no interactive desktop: the numbers mean nothing; this proves plumbing.
       - name: smoke run
+        if: ${{ !inputs.gpui_only }}
         continue-on-error: true
         timeout-minutes: 5
         run: ./dist/harness.exe --run --rounds 1 --cycles 3
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: gpui-bench-win
+          name: ${{ inputs.gpui_only && 'gpui-panel-win' || 'gpui-bench-win' }}
           if-no-files-found: warn
           path: spikes/gpui-bench/dist/

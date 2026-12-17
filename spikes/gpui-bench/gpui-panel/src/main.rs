@@ -913,8 +913,9 @@ fn main() {
                     .expect("the panel's HWND");
                 // Outside the update: these Win32 calls send messages to GPUI's window procedure synchronously.
                 win_panel::restyle(hwnd);
+                let experiments = win_panel::frame_experiments(hwnd);
                 win_panel::set_client_size(hwnd, 640, 220);
-                format!(",\"renderer\":{}{}", win_panel::json_str(&renderer), win_panel::ready_json(hwnd))
+                format!(",\"renderer\":{}{}{experiments}", win_panel::json_str(&renderer), win_panel::ready_json(hwnd))
             };
 
             let mgr = GlobalHotKeyManager::new().expect("hotkey manager");
