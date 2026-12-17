@@ -12,6 +12,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROUNDS="${ROUNDS:-3}"
+STACKS="${STACKS:-slint slint-gl gpui}" # e.g. STACKS=gpui ./run.sh
 CYCLES="${CYCLES:-20}"
 LOGDIR="$HOME/Library/Logs/notrino-bench"
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
@@ -35,7 +36,7 @@ done
 
 mkdir -p "$LOGDIR"
 exec > >(tee "$HERE/last-run.log") 2>&1
-echo "run $RUN_ID: $ROUNDS rounds x (slint, slint-gl, gpui), $CYCLES cycles each; $(sw_vers -productName) $(sw_vers -productVersion); $(sysctl -n machdep.cpu.brand_string)"
+echo "run $RUN_ID: $ROUNDS rounds x ($STACKS), $CYCLES cycles each; $(sw_vers -productName) $(sw_vers -productVersion); $(sysctl -n machdep.cpu.brand_string)"
 pmset -g batt | head -1 || true
 if [[ "$(pmset -g | awk '/lowpowermode/ {print $2}')" == "1" ]]; then
   echo "WARN: Low Power Mode is on: GPUI caps its frame rate then, and every number gets noisier."
@@ -54,7 +55,7 @@ trap 'cleanup; exit 130' INT TERM
 
 failed=0
 for round in $(seq 1 "$ROUNDS"); do
-  for stack in slint slint-gl gpui; do
+  for stack in $STACKS; do
     echo
     echo "== round $round/$ROUNDS: $stack"
     log="$LOGDIR/$stack.jsonl"

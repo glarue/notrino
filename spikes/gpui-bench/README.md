@@ -229,5 +229,9 @@ Run on 2026-12-17 (M5 Pro, macOS 27.0.1). Lessons from the first runs:
 | Key → frame p50 / p95 | 9.9 / 14.5 ms | 8.7 / 12.6 ms | **0.9 / 10.5 ms** (see items 2 and 15) |
 | Release binary | 16.2 MB | 16.2 MB | **10.6 MB** |
 
+GPUI rerun with the first-responder fix (run 20261217-103655, `run-20261217-103655-gpui.log`; keys through GPUI's
+normal NSTextInputContext route): key → frame p50 / p95 **1.3 / 7.5 ms**, hotkey → frame p50 / p95 28.6 / 37.1 ms,
+hidden 25.5 MB, shown 117.8 MB, shown idle CPU 0.12%.
+
 GPUI's key → frame p50 is the end of a draw it does synchronously right after the key; the Slint numbers wait for the
 next display tick. The pixels reach the screen at a display tick in both, so the real gap is smaller than the p50s.
