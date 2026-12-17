@@ -224,3 +224,24 @@ Against the macOS measurements:
   - The foreground handoff on every show.
   - The PDH wildcard read of `GPU Process Memory`.
   - The harness's Ctrl+C handling.
+
+## Results, run 20261217-143403 (Graham's PC; median of 3 rounds; full output in `windows-results-20261217-143403.txt`)
+
+Ryzen 9 7950X, NVIDIA RTX 5070 Ti (driver 32.0.16.1742), 5120×2160 at 120 Hz, 144 dpi, Windows 11 (build 22631).
+Every show took the foreground, every hide gave it back, no key was dropped, and `WS_EX_TOOLWINDOW`/`WS_EX_TOPMOST`
+held on every show for all three stacks.
+
+| | Slint, wgpu DX12 (planned Windows path) | Slint, OpenGL | GPUI (D3D11) |
+|---|---|---|---|
+| Hotkey → frame p50 / p95 | 14.9 / 16.6 ms | 13.1 / 16.7 ms | **9.7 / 11.0 ms** |
+| Hotkey → frame, cold | **17.5 ms** | **17.5 ms** | 18.5 ms |
+| Key → frame p50 / p95 / max | 11.3 / 12.5 / 25.1 ms | 9.3 / 10.9 / 11.9 ms | **4.3 / 6.2 / 6.6 ms** |
+| Private bytes | 151 MB | 71 MB | **68 MB** |
+| Working set | 105 MB | 73 MB | **55 MB** |
+| GPU dedicated / shared | 70 / 37 MB | **17** / 12 MB | 19 / **1** MB |
+| Idle CPU, hidden / shown | ~0 / 0.3% | 0 / 0 | ~0 / ~0 |
+| Release binary | 16.5 MB | 16.5 MB | **12.4 MB** |
+
+GPUI's `frame`/`typed_frame` come after its Present on Windows, Slint's before (item 5), so the latency comparison
+favors Slint, and GPUI is still faster. GPUI's always-on vsync thread (item 4) cost no measurable idle CPU.
+`slint-gl`'s round 1 had 124 MB private bytes; rounds 2 and 3 had 71 MB.
