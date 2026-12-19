@@ -40,8 +40,9 @@ fn main() -> ExitCode {
     // First, before an update can swap the binary: relaunching, the OCR helper and the login item use these paths.
     platform::app_paths();
     // Before the log, the config migration or the instance lock touch anything: a run under `NOTRINO_SANDBOX` exits
-    // here unless everything it would use is inside the sandbox (a release build exits on either variable).
-    sandbox::enforce();
+    // here unless everything it would use is inside the sandbox (a release build exits on either variable, a bench
+    // build on neither).
+    sandbox::enforce(build());
     logfile::init(&logfile::default_dir());
     logfile::install_panic_hook();
     // Before anything reads the config home: without a config dir it would be the working directory.
@@ -101,8 +102,8 @@ fn main() -> ExitCode {
     // Right away, not once the windows exist: SIGUSR1's default ends the process, so a hand-off during the rest of the
     // launch must find the handler. (One that comes before the event loop exists opens nothing.)
     instance::listen(app::reopen_later);
-    // A sandboxed run only (the guard passed, a debug build): `SIGUSR2` shows the panel, as the tray's "New note" does,
-    // for the smoke run. Never wired otherwise.
+    // A sandboxed run only (the guard passed: a debug or bench build): `SIGUSR2` shows the panel, as the tray's "New
+    // note" does, for the smoke run. Never wired otherwise.
     if sandbox::trash_dir().is_some() {
         instance::listen_show(app::show_later);
     }
@@ -122,6 +123,18 @@ fn main() -> ExitCode {
             fail("Nōtrino couldn't start", "Its windows couldn't be created · details are in the log")
         }
         Err(_) => stopped(),
+    }
+}
+
+/// What kind of build this is, for the sandbox guard: a bench build (the `bench` feature) runs only in a sandbox, a
+/// release build never in one.
+fn build() -> sandbox::Build {
+    if cfg!(feature = "bench") {
+        sandbox::Build::Bench
+    } else if cfg!(debug_assertions) {
+        sandbox::Build::Debug
+    } else {
+        sandbox::Build::Release
     }
 }
 

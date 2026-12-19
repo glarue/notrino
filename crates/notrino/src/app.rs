@@ -4706,6 +4706,10 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
         }
         set_hotkey_handler(hk2.router());
         match GlobalHotKeyManager::new() {
+            // A bench build registers its test shortcuts only, whatever the settings say.
+            #[cfg(feature = "bench")]
+            Ok(m) => hk2.attach_bench(Box::new(m)),
+            #[cfg(not(feature = "bench"))]
             Ok(m) => hk2.attach(Box::new(m), &settings),
             Err(e) => {
                 log::warn!("hotkey manager failed: {e}");

@@ -71,15 +71,26 @@ struct SlotState {
 /// Both shortcut rows' note when the OS side never started.
 pub const UNAVAILABLE: &str = "Shortcut isn't available · another app may be using it";
 
+/// The bench build's two shortcuts; both open the panel: the harness's, and the one for hand checks.
+#[cfg(target_os = "macos")]
+pub const BENCH_CHORDS: [&str; 2] = ["ctrl+alt+cmd+F19", "ctrl+alt+cmd+KeyJ"];
+/// The bench build's two shortcuts; both open the panel: the harness's, and the one for hand checks.
+#[cfg(not(target_os = "macos"))]
+pub const BENCH_CHORDS: [&str; 2] = ["ctrl+alt+shift+F19", "ctrl+alt+shift+KeyJ"];
+/// Why a shortcut can't be set in a bench build (`attach_bench`).
+pub const BENCH_ONLY: &str = "Shortcuts are off in a bench build";
+
 /// The two global shortcuts. Main thread; the event handler reads only `router`.
 pub struct HotkeyCtl {
     reg: RefCell<Option<Box<dyn Registrar>>>,
     suspended: Cell<bool>,
     slots: RefCell<[SlotState; 2]>,
-    /// The live chords' ids, by slot, for `router` on the hotkey thread.
-    ids: Arc<Mutex<[Option<u32>; 2]>>,
+    /// The live chords' ids, each with the slot it opens, for `router` on the hotkey thread.
+    ids: Arc<Mutex<Vec<(u32, Slot)>>>,
     /// Why the OS side never started (`set_unavailable`): every slot's note, ahead of its own.
     unavailable: RefCell<Option<String>>,
+    /// A bench build's (`attach_bench`): its chords are registered, and nothing else ever is.
+    bench: Cell<bool>,
 }
 
 impl HotkeyCtl {
@@ -91,6 +102,7 @@ impl HotkeyCtl {
             slots: RefCell::default(),
             ids: Arc::default(),
             unavailable: RefCell::new(None),
+            bench: Cell::new(false),
         })
     }
 
@@ -106,10 +118,29 @@ impl HotkeyCtl {
         self.sync(s);
     }
 
+    /// Registers `BENCH_CHORDS` and nothing else, now or later: after it `set` is `Err(BENCH_ONLY)` and `sync`,
+    /// `suspend` and `resume` register and unregister nothing, and `sync` records no error (`error(slot)` stays
+    /// `None`). `router` maps both chords to `Slot::Open`. A chord the OS refuses is logged, and not routed.
+    pub fn attach_bench(&self, reg: Box<dyn Registrar>) {
+        self.bench.set(true);
+        let mut routes = Vec::new();
+        for c in BENCH_CHORDS.into_iter().filter_map(Chord::parse) {
+            match reg.register(c.hotkey()) {
+                Ok(()) => routes.push((c.hotkey().id(), Slot::Open)),
+                Err(e) => log::warn!("couldn't register the bench shortcut {}: {e}", c.display()),
+            }
+        }
+        *self.reg.borrow_mut() = Some(reg);
+        *self.ids.lock().unwrap_or_else(PoisonError::into_inner) = routes;
+    }
+
     /// Gives `slot` the chord `accel` (`""` removes it: the screenshot shortcut's only, as Open Nōtrino always needs
     /// one). Before `attach` or while suspended it only remembers it; otherwise the new chord is registered before the
-    /// old one goes, and a refused one leaves the old one live.
+    /// old one goes, and a refused one leaves the old one live. After `attach_bench`, always `Err(BENCH_ONLY)`.
     pub fn set(&self, slot: Slot, accel: &str) -> Result<(), String> {
+        if self.bench.get() {
+            return Err(BENCH_ONLY.into());
+        }
         let want = match accel {
             "" if slot == Slot::Open => return Err(format!("Open {} needs a shortcut", crate::DISPLAY_NAME)),
             "" => None,
@@ -139,8 +170,11 @@ impl HotkeyCtl {
 
     /// Takes the shortcuts the settings file holds. A failure becomes that slot's `error`, or its `lost` when the file's
     /// chord is the one the slot already holds and the OS refused it again (then an older `error` goes: the file no
-    /// longer asks for that).
+    /// longer asks for that). After `attach_bench`, nothing: no chord, no error.
     pub fn sync(&self, s: &Settings) {
+        if self.bench.get() {
+            return;
+        }
         let accels = [s.hotkey.as_str(), s.hotkey_screenshot.as_str()];
         let wanted = accels.map(Chord::parse);
         // A chord moving to the other slot is freed first, so a swap lands instead of reading as a duplicate.
@@ -172,8 +206,11 @@ impl HotkeyCtl {
         }
     }
 
-    /// Unregisters both shortcuts (while one is being recorded), keeping what they hold.
+    /// Unregisters both shortcuts (while one is being recorded), keeping what they hold. After `attach_bench`, nothing.
     pub fn suspend(&self) {
+        if self.bench.get() {
+            return;
+        }
         self.suspended.set(true);
         if let Some(reg) = self.reg.borrow().as_deref() {
             for st in self.slots.borrow_mut().iter_mut() {
@@ -186,8 +223,11 @@ impl HotkeyCtl {
     }
 
     /// Registers what the slots hold again. A failure is noted on that slot until its chord is registered (by a later
-    /// `resume` or a good `set`); a note from `sync` stays.
+    /// `resume` or a good `set`); a note from `sync` stays. After `attach_bench`, nothing.
     pub fn resume(&self) {
+        if self.bench.get() {
+            return;
+        }
         self.suspended.set(false);
         if let Some(reg) = self.reg.borrow().as_deref() {
             for st in self.slots.borrow_mut().iter_mut() {
@@ -215,15 +255,13 @@ impl HotkeyCtl {
     /// Maps a live chord's `HotKey` id to its slot; callable from the hotkey thread.
     pub fn router(&self) -> impl Fn(u32) -> Option<Slot> + Send + Sync + 'static {
         let ids = self.ids.clone();
-        move |id| {
-            let ids = *ids.lock().unwrap_or_else(PoisonError::into_inner);
-            Slot::BOTH.into_iter().find(|s| ids[s.idx()] == Some(id))
-        }
+        move |id| ids.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(i, _)| *i == id).map(|&(_, s)| s)
     }
 
     fn publish(&self) {
         let slots = self.slots.borrow();
-        *self.ids.lock().unwrap_or_else(PoisonError::into_inner) = [0, 1].map(|i| slots[i].live.as_ref().map(|c| c.hotkey().id()));
+        let live = Slot::BOTH.into_iter().filter_map(|s| slots[s.idx()].live.as_ref().map(|c| (c.hotkey().id(), s)));
+        *self.ids.lock().unwrap_or_else(PoisonError::into_inner) = live.collect();
     }
 }
 
@@ -429,5 +467,24 @@ mod tests {
         }
         h.set(Slot::Open, "Alt+KeyJ").unwrap();
         assert_eq!(h.error(Slot::Open).as_deref(), Some(UNAVAILABLE), "kept for the next launch, and still not live");
+    }
+
+    #[test]
+    fn a_bench_attach_registers_only_the_test_chords() {
+        let (reg, log) = fakes::FakeRegistrar::new(&[]);
+        let h = HotkeyCtl::new();
+        h.attach_bench(Box::new(reg));
+        let want: Vec<String> = BENCH_CHORDS.iter().map(|c| format!("+{}", Chord::parse(c).unwrap().canonical())).collect();
+        assert_eq!(*log.borrow(), want);
+        assert_eq!(h.set(Slot::Open, "CmdOrCtrl+Shift+Space"), Err(BENCH_ONLY.into()));
+        h.sync(&Settings { hotkey: "CmdOrCtrl+Shift+Space".into(), hotkey_screenshot: "CmdOrCtrl+Shift+KeyJ".into(), ..Default::default() });
+        h.suspend();
+        h.resume();
+        assert_eq!(*log.borrow(), want, "nothing else is ever registered or released");
+        let route = h.router();
+        for c in BENCH_CHORDS {
+            assert_eq!(route(Chord::parse(c).unwrap().hotkey().id()), Some(Slot::Open));
+        }
+        assert_eq!((h.error(Slot::Open), h.error(Slot::Shot)), (None, None));
     }
 }

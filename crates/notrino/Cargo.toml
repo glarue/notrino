@@ -21,6 +21,9 @@ harness = false
 
 [features]
 skia = ["slint/renderer-skia"]
+# The bench build: optimized (`--release`) for hand checks and timing runs. It refuses to start outside a sandbox
+# (`sandbox::Build::Bench`) and registers only the test shortcuts (`HotkeyCtl::attach_bench`).
+bench = []
 
 [dependencies]
 log = "0.4"

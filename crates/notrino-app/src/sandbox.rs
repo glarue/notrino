@@ -1,12 +1,14 @@
-//! The smoke run's sandbox (debug builds only). `NOTRINO_SANDBOX=<dir>` stops the app at launch, before the log, the
-//! config migration or the instance lock, unless every path it would use is inside `<dir>`, `<dir>` is a folder of its
-//! own in a temp folder (strictly below `/private/var/folders` or `/private/tmp`, where `mktemp -d` makes one) and apart
-//! from the account's real home (neither it, a folder above it nor a folder in it, by path or by identity), and the
-//! settings it loaded can't reach outside it (no shortcut, no screen capture, no hide on
+//! The smoke run's sandbox (debug and bench builds only). `NOTRINO_SANDBOX=<dir>` stops the app at launch, before the
+//! log, the config migration or the instance lock, unless every path it would use is inside `<dir>`, `<dir>` is a
+//! folder of its own in a temp folder (strictly below `/private/var/folders` or `/private/tmp`, where `mktemp -d` makes
+//! one) and apart from the account's real home (neither it, a folder above it nor a folder in it, by path or by
+//! identity), and the settings it loaded can't reach outside it (no shortcut, no screen capture, no hide on
 //! click-away); nothing is read until the paths have passed. A launch it lets through says so on stderr
 //! (`notrino sandbox: on <dir>`) and in the trace (`sandbox-on`). `NOTRINO_TRASH_DIR=<dir>`, which the sandbox
 //! requires, sends every trash (`SyncHooks::trash`) into that folder instead of the OS Trash. A release build with
-//! either set refuses to start, so the packaged app is never half-sandboxed. Without either, nothing changes.
+//! either set refuses to start, so the packaged app is never half-sandboxed. Without either, nothing changes, except in
+//! a bench build (the `bench` feature: optimized, for hand checks and timing runs), which refuses to start without
+//! them, and with them runs every check a debug build runs.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -27,6 +29,17 @@ pub const TRASH_DIR: &str = "NOTRINO_TRASH_DIR";
 pub const RECORD_GESTURES: &str = "NOTRINO_RECORD_GESTURES";
 /// The exit code of a refusal (`EX_CONFIG`).
 pub const REFUSED_EXIT: i32 = 78;
+
+/// What kind of build asks. `main` decides: the `bench` feature, else `debug_assertions`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Build {
+    /// A development build: the sandbox is optional.
+    Debug,
+    /// The packaged app: the sandbox's variables refuse.
+    Release,
+    /// An optimized build for hand checks and timing runs: it runs only in a sandbox.
+    Bench,
+}
 
 /// The process env the guard looks at, each as `var_os` reads it (`None` when unset).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,19 +76,19 @@ pub enum Verdict {
     Sandboxed { dir: PathBuf, trash_dir: PathBuf },
 }
 
-/// `Off` when neither `NOTRINO_SANDBOX` nor `NOTRINO_TRASH_DIR` is set. Otherwise `Sandboxed` only when, in order: this
-/// is a debug build (`release` false); both are set; `HOME` is non-empty and absolute, `CFFIXED_USER_HOME` equals it
-/// and `TMPDIR` is set; the sandbox (canonical) is strictly below a temp folder (`in_a_temp_folder`: not `/`, no hidden
-/// first folder, not under `/System/Volumes`) and apart from the account's home (`places.account_home`, which must be
-/// known): neither is, holds nor is inside it, by path or by identity; `HOME`, `TMPDIR`, the trash
-/// folder, a gesture folder, the path-only `places` (the config, cache and data homes, the log and trace folders, the
-/// default root), then the last good root and the loaded `settings.root` are inside the sandbox (canonical; a path not
-/// made yet is judged by its deepest existing ancestor, so a link inside that points outside fails), and `HOME` isn't
-/// the account's home by another name; there is no bundle; and the settings were readable, with both shortcuts empty,
-/// precapture, the screenshot default and OCR off, and no hide on click-away.
+/// `Off` when neither `NOTRINO_SANDBOX` nor `NOTRINO_TRASH_DIR` is set, which a bench build refuses (`asked`).
+/// Otherwise `Sandboxed` only when, in order: this isn't a release build (`build`); both are set; `HOME` is non-empty
+/// and absolute, `CFFIXED_USER_HOME` equals it and `TMPDIR` is set; the sandbox (canonical) is strictly below a temp
+/// folder (`in_a_temp_folder`: not `/`, no hidden first folder, not under `/System/Volumes`) and apart from the
+/// account's home (`places.account_home`, which must be known): neither is, holds nor is inside it, by path or by
+/// identity; `HOME`, `TMPDIR`, the trash folder, a gesture folder, the path-only `places` (the config, cache and data
+/// homes, the log and trace folders, the default root), then the last good root and the loaded `settings.root` are
+/// inside the sandbox (canonical; a path not made yet is judged by its deepest existing ancestor, so a link inside that
+/// points outside fails), and `HOME` isn't the account's home by another name; there is no bundle; and the settings
+/// were readable, with both shortcuts empty, precapture, the screenshot default and OCR off, and no hide on click-away.
 /// Err names the first escape. `loaded` is `settings_or_last_good`'s (settings, unreadable).
-pub fn check(env: &Env, places: &Places, loaded: &(Settings, bool), release: bool) -> Result<Verdict, String> {
-    let Some(sandbox) = check_env(env, places.account_home.as_deref(), release)? else { return Ok(Verdict::Off) };
+pub fn check(env: &Env, places: &Places, loaded: &(Settings, bool), build: Build) -> Result<Verdict, String> {
+    let Some(sandbox) = check_env(env, places.account_home.as_deref(), build)? else { return Ok(Verdict::Off) };
     check_paths(&sandbox, places)?;
     if let Some(p) = &places.last_good_root {
         inside("the last good root", p, &sandbox.dir)?;
@@ -113,14 +126,26 @@ struct Sandbox {
     trash: PathBuf,
 }
 
+/// Whether the env asks for the sandbox: either variable set. With neither, nothing is checked (false), except that a
+/// bench build refuses: it runs only in a sandbox. `check_env` and `decide_with` ask it first, before anything is read.
+fn asked(env: &Env, build: Build) -> Result<bool, String> {
+    if env.sandbox.is_some() || env.trash_dir.is_some() {
+        return Ok(true);
+    }
+    match build {
+        Build::Bench => Err(format!("this is a bench build, which runs only in a sandbox ({SANDBOX} and {TRASH_DIR} aren't set)")),
+        Build::Debug | Build::Release => Ok(false),
+    }
+}
+
 /// `check`'s env steps, with the account's home (`Places::account_home`): nothing on disk is read, only the sandbox's
 /// own paths and the account home's folders are looked at, so `decide_with` runs it before it builds the places
 /// (which, with `HOME` empty or a sandbox that holds the real home, would be the real home's).
-fn check_env(env: &Env, account_home: Option<&Path>, release: bool) -> Result<Option<Sandbox>, String> {
-    if env.sandbox.is_none() && env.trash_dir.is_none() {
+fn check_env(env: &Env, account_home: Option<&Path>, build: Build) -> Result<Option<Sandbox>, String> {
+    if !asked(env, build)? {
         return Ok(None);
     }
-    if release {
+    if build == Build::Release {
         return Err(format!("{SANDBOX} and {TRASH_DIR} are for debug builds, and this is a release build"));
     }
     let Some(dir) = &env.sandbox else { return Err(format!("{TRASH_DIR} is set without {SANDBOX}")) };
@@ -380,11 +405,12 @@ fn show(s: &OsStr) -> String {
 /// The scratch trash folder `enforce` kept: set only when the sandbox passed.
 static TRASH: OnceLock<PathBuf> = OnceLock::new();
 
-/// Reads the process's env and places; on Err prints "notrino sandbox: refusing: <why>" to stderr and exits
-/// REFUSED_EXIT; on Sandboxed keeps the trash dir for `trash_dir`, then prints "notrino sandbox: on <sandbox>" to
-/// stderr and logs the trace event `sandbox-on` `{"dir"}`. `main` runs it first, before the log, the config migration
-/// and the instance lock, once `platform::app_paths` is known. It looks in the order `decide_with` says.
-pub fn enforce() {
+/// Reads the process's env and places and judges them for `build`; on Err prints "notrino sandbox: refusing: <why>" to
+/// stderr and exits REFUSED_EXIT; on Sandboxed keeps the trash dir for `trash_dir`, then prints "notrino sandbox: on
+/// <sandbox>" to stderr and logs the trace event `sandbox-on` `{"dir"}`. `main` runs it first, before the log, the
+/// config migration and the instance lock, once `platform::app_paths` is known. It looks in the order `decide_with`
+/// says.
+pub fn enforce(build: Build) {
     let env = Env {
         sandbox: std::env::var_os(SANDBOX),
         trash_dir: std::env::var_os(TRASH_DIR),
@@ -393,7 +419,7 @@ pub fn enforce() {
         tmpdir: std::env::var_os("TMPDIR"),
         record_gestures: std::env::var_os(RECORD_GESTURES),
     };
-    match decide_with(&env, !cfg!(debug_assertions), account_home, process_places, process_loaded) {
+    match decide_with(&env, build, account_home, process_places, process_loaded) {
         Ok(Verdict::Off) => {}
         Ok(Verdict::Sandboxed { dir, trash_dir }) => {
             let _ = TRASH.set(trash_dir);
@@ -424,28 +450,29 @@ fn on_event(dir: &Path) -> serde_json::Value {
     serde_json::json!({ "dir": dir.to_string_lossy() })
 }
 
-/// `check`, looking only as far as each step allows: with neither variable set, nothing at all. Then the account's
-/// home (`account`) and the env (`check_env`); then the path-only places (`places`, given the canonical sandbox), which
-/// must be inside the sandbox, with no bundle (`check_paths`); only then are the state and settings files read
-/// (`loaded`: the last good root, and `settings_or_last_good`'s pair). Until a step passes, what the next would read
-/// could be the real home's (an empty `HOME`, a sandbox that holds the home, a link out of the sandbox).
+/// `check`, looking only as far as each step allows: with neither variable set, nothing at all (a bench build refuses
+/// then, before anything is looked at). Then the account's home (`account`) and the env (`check_env`); then the
+/// path-only places (`places`, given the canonical sandbox), which must be inside the sandbox, with no bundle
+/// (`check_paths`); only then are the state and settings files read (`loaded`: the last good root, and
+/// `settings_or_last_good`'s pair). Until a step passes, what the next would read could be the real home's (an empty
+/// `HOME`, a sandbox that holds the home, a link out of the sandbox).
 fn decide_with(
     env: &Env,
-    release: bool,
+    build: Build,
     account: impl FnOnce() -> Option<PathBuf>,
     places: impl FnOnce(&Path) -> Places,
     loaded: impl FnOnce() -> (Option<PathBuf>, (Settings, bool)),
 ) -> Result<Verdict, String> {
-    if env.sandbox.is_none() && env.trash_dir.is_none() {
+    if !asked(env, build)? {
         return Ok(Verdict::Off);
     }
     let account = account();
-    let Some(sandbox) = check_env(env, account.as_deref(), release)? else { return Ok(Verdict::Off) };
+    let Some(sandbox) = check_env(env, account.as_deref(), build)? else { return Ok(Verdict::Off) };
     let mut places = Places { account_home: account, ..places(&sandbox.dir) };
     check_paths(&sandbox, &places)?;
     let (last_good, loaded) = loaded();
     places.last_good_root = last_good;
-    check(env, &places, &loaded, release)
+    check(env, &places, &loaded, build)
 }
 
 /// The process's path-only places, from the env (`places`), given the canonical `sandbox`. Nothing is read, and only the
@@ -475,11 +502,9 @@ fn process_loaded() -> (Option<PathBuf>, (Settings, bool)) {
     (state.last_good_root, loaded)
 }
 
-/// The scratch trash folder of a sandboxed run (`enforce` passed); `None` otherwise, and always in a release build.
+/// The scratch trash folder of a sandboxed run (`enforce` passed: a debug or bench build); `None` otherwise, and so
+/// always in a release build, whose guard never passes a sandbox.
 pub fn trash_dir() -> Option<&'static Path> {
-    if !cfg!(debug_assertions) {
-        return None;
-    }
     TRASH.get().map(PathBuf::as_path)
 }
 
@@ -561,7 +586,7 @@ mod tests {
         }
 
         fn check(&self) -> Result<Verdict, String> {
-            check(&self.env, &self.places, &self.loaded, false)
+            check(&self.env, &self.places, &self.loaded, Build::Debug)
         }
 
         fn refused(&self) -> String {
@@ -641,8 +666,8 @@ mod tests {
             account_home: None,
         };
         let unsafe_settings = Settings { root: o.join("notes"), precapture: true, ..Default::default() };
-        assert_eq!(check(&env, &places, &(unsafe_settings.clone(), true), false), Ok(Verdict::Off));
-        assert_eq!(check(&env, &places, &(unsafe_settings, true), true), Ok(Verdict::Off), "a release build too");
+        assert_eq!(check(&env, &places, &(unsafe_settings.clone(), true), Build::Debug), Ok(Verdict::Off));
+        assert_eq!(check(&env, &places, &(unsafe_settings, true), Build::Release), Ok(Verdict::Off), "a release build too");
     }
 
     #[test]
@@ -1018,7 +1043,7 @@ mod tests {
         fs::remove_dir_all(f.path("home/Library")).unwrap();
         symlink(out.path(), f.path("home/Library")).unwrap();
         let read = || -> (Option<PathBuf>, (Settings, bool)) { panic!("the state or settings were read") };
-        let why = decide_with(&f.env, false, || f.places.account_home.clone(), |_| f.places.clone(), read).unwrap_err();
+        let why = decide_with(&f.env, Build::Debug, || f.places.account_home.clone(), |_| f.places.clone(), read).unwrap_err();
         assert!(why.contains("the config home") && why.contains("outside"), "{why}");
     }
 
@@ -1027,7 +1052,7 @@ mod tests {
         let mut f = fixture();
         f.places.bundle = Some(f.path("Notrino.app"));
         let read = || -> (Option<PathBuf>, (Settings, bool)) { panic!("the state or settings were read") };
-        let why = decide_with(&f.env, false, || f.places.account_home.clone(), |_| f.places.clone(), read).unwrap_err();
+        let why = decide_with(&f.env, Build::Debug, || f.places.account_home.clone(), |_| f.places.clone(), read).unwrap_err();
         assert!(why.contains("bundle"), "{why}");
     }
 
@@ -1041,17 +1066,17 @@ mod tests {
             f.places.clone()
         };
         let read = || (Some(f.path("notes")), f.loaded.clone());
-        let v = decide_with(&f.env, false, || f.places.account_home.clone(), places, read);
+        let v = decide_with(&f.env, Build::Debug, || f.places.account_home.clone(), places, read);
         assert!(matches!(v, Ok(Verdict::Sandboxed { ref dir, .. }) if *dir == sandbox), "{v:?}");
         assert_eq!(given.take(), Some(sandbox), "the places are given the canonical sandbox");
         // What was read is still judged: an outside last good root, or unsafe settings.
         let out = tempfile::tempdir().unwrap();
         let read = || (Some(out.path().to_path_buf()), f.loaded.clone());
-        let why = decide_with(&f.env, false, || f.places.account_home.clone(), |_| f.places.clone(), read).unwrap_err();
+        let why = decide_with(&f.env, Build::Debug, || f.places.account_home.clone(), |_| f.places.clone(), read).unwrap_err();
         assert!(why.contains("last good root"), "{why}");
         let unsafe_settings = (Settings { precapture: true, ..f.loaded.0.clone() }, false);
         let read = || (None, unsafe_settings.clone());
-        let why = decide_with(&f.env, false, || f.places.account_home.clone(), |_| f.places.clone(), read).unwrap_err();
+        let why = decide_with(&f.env, Build::Debug, || f.places.account_home.clone(), |_| f.places.clone(), read).unwrap_err();
         assert!(why.contains("precapture"), "{why}");
     }
 
@@ -1060,7 +1085,7 @@ mod tests {
         let env = Env { home: Some("".into()), ..Default::default() };
         let v = decide_with(
             &env,
-            true,
+            Build::Release,
             || panic!("the account's home was looked up"),
             |_| panic!("the places were built"),
             || panic!("the state or settings were read"),
@@ -1119,10 +1144,33 @@ mod tests {
     #[test]
     fn a_release_build_refuses_either_variable() {
         let f = fixture();
-        let release = |env: &Env| check(env, &f.places, &f.loaded, true);
+        let release = |env: &Env| check(env, &f.places, &f.loaded, Build::Release);
         assert!(release(&f.env).unwrap_err().contains("release"), "everything inside");
         assert!(release(&Env { trash_dir: None, ..f.env.clone() }).unwrap_err().contains("release"), "the sandbox alone");
         assert!(release(&Env { sandbox: None, ..f.env.clone() }).unwrap_err().contains("release"), "the trash alone");
+    }
+
+    #[test]
+    fn a_bench_build_refuses_without_a_sandbox() {
+        let f = fixture();
+        let read = || -> (Option<PathBuf>, (Settings, bool)) { panic!("nothing is read before the refusal") };
+        let why = decide_with(&Env::default(), Build::Bench, || panic!("nor the account"), |_| f.places.clone(), read).unwrap_err();
+        assert!(why.contains("bench build") && why.contains(SANDBOX), "{why}");
+    }
+
+    #[test]
+    fn a_bench_build_runs_where_a_debug_build_would() {
+        let f = fixture();
+        let dir = fs::canonicalize(f.s.path()).unwrap();
+        assert_eq!(check(&f.env, &f.places, &f.loaded, Build::Bench), Ok(Verdict::Sandboxed { trash_dir: dir.join("trash"), dir }));
+        assert!(check(&f.env, &f.places, &f.loaded, Build::Release).is_err(), "a release build without the feature still refuses");
+    }
+
+    #[test]
+    fn a_bench_build_checks_everything_a_debug_build_checks() {
+        let mut f = fixture();
+        f.loaded.0.hotkey = "CmdOrCtrl+Shift+Space".into();
+        assert!(check(&f.env, &f.places, &f.loaded, Build::Bench).unwrap_err().contains("hotkey"));
     }
 
     #[test]
