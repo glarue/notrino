@@ -1,0 +1,5 @@
+# GPUI 0.3.0 needs a newer Rust than 1.92. CI and every build read this file.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy"]
+profile = "minimal"

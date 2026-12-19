@@ -35,9 +35,8 @@ jobs:
         with:
           # Nothing pushes to this repo with git (gh uses GH_TOKEN), so the build doesn't get a token in .git/config.
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustc -V
 
       # The section must be dated, as scripts/release-prep.sh leaves it: a tag pushed by hand over a section still
       # `— unreleased` doesn't publish. (notes.sh's heading form, with the date alone.)

@@ -18,7 +18,8 @@ jobs:
       NOTRINO_TIME_SCALE: "3"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustc -V
       - run: bash scripts/tests/public-hygiene.sh
       # The release scripts: none signs, uploads or runs the app (bundle-test makes a DMG in a temp dir).
       - run: bash scripts/tests/notes-test.sh
@@ -39,7 +40,8 @@ jobs:
       NOTRINO_TIME_SCALE: "3"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustc -V
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libfontconfig1-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libx11-dev
       - run: cargo test -p notrino-core
