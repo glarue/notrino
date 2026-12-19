@@ -1,0 +1,102 @@
+# The bench build, the hand checks and the bench run
+
+The **bench build** is the app built with the `bench` feature (`cargo build -p notrino --release --features bench`):
+optimized like a release, but it starts only in a sandbox. Without `NOTRINO_SANDBOX` and `NOTRINO_TRASH_DIR` it
+refuses to start, and with them it runs every check of the smoke run's sandbox guard, so it can't reach your notes,
+your Trash or your settings. It registers only the test shortcuts, never the one in your settings:
+
+| | macOS | Windows |
+|---|---|---|
+| the harness's hotkey (show and hide) | Ctrl+Opt+Cmd+F19 | Ctrl+Alt+Shift+F19 |
+| hand checks: open the panel | Ctrl+Opt+Cmd+J | Ctrl+Alt+Shift+J |
+
+A release build without the feature refuses both variables, as it always has.
+
+**Only the owner runs these.** The hand-check launchers put the app on screen for a person to use, and the bench run
+posts keys for several minutes; the bench run starts on the owner's go. Everyone else (agents, CI) tests the scripts
+with a fake app only: `scripts/tests/sandbox-lib-test.sh`.
+
+## The sandbox
+`scripts/lib/sandbox.sh` makes a new folder `notrino-bench.XXXXXX` in `$TMPDIR` for each launch, holding:
+- `home/Library/Application Support/Notrino/settings.toml`: the smoke run's settings (`scripts/smoke/settings.toml.in`):
+  no shortcut, no screen capture, the notes root `notes/` inside the sandbox;
+- `tmp`, `trash` (every trash goes there, not to the Trash) and `notes`, which `notrino-bench seed` fills: the seeder
+  writes only into a new or empty folder;
+- the app's trace, `home/Library/Logs/jot-spike/notrino.jsonl`, and its output, `app-output.log`.
+
+The app is launched as the smoke run launches it: `env -i`, with `HOME`, `TMPDIR` and the trash inside the sandbox.
+The sandbox is removed only when it is a folder of its own named `notrino-bench.*` strictly inside a temp folder;
+anything else is left alone, and the script says so.
+
+## Hand checks
+### macOS
+```zsh
+scripts/handcheck.sh [slint] [--keep]
+```
+It builds the bench build, makes a sandbox with 2000 seeded notes, launches the app and prints
+`Press Ctrl+Opt+Cmd+J to open the panel. Quit Nōtrino from its menu-bar icon to finish.` When the app quits, the
+sandbox is removed; with `--keep` it stays (its notes, settings, trace and the app's output) and its path is printed:
+remove it when you're done. Ctrl+C stops the app and removes the sandbox. No permission is needed: you press the keys.
+
+### Windows
+`scripts/handcheck.ps1` runs beside `notrino-bench.exe`, which seeds the notes. From the repo:
+```powershell
+cargo build -p notrino --release --features bench
+cargo build -p notrino-bench --release
+Copy-Item scripts\handcheck.ps1 target\release\
+powershell -ExecutionPolicy Bypass -File target\release\handcheck.ps1 -Exe target\release\notrino.exe [-Notes 2000] [-Keep]
+```
+The sandbox is `notrino-bench.<random>` in the system's `LocalAppData\Temp` (the known folder, whatever `TEMP` or
+`TMP` say: the guard takes a sandbox only there), holding `home\AppData\Roaming\Notrino\settings.toml`, `tmp`, `trash`
+and `notes`. The app gets `NOTRINO_HOME` (which stands in for the home folder on Windows), `TEMP`, `TMP`,
+`NOTRINO_TRACE=1`, `NOTRINO_SANDBOX` and `NOTRINO_TRASH_DIR` for its own process only. Press Ctrl+Alt+Shift+J to
+open the panel and quit Nōtrino from its tray icon to finish; the sandbox is removed then (kept with `-Keep`).
+
+## The bench run (macOS)
+```zsh
+[ROUNDS=3] [CYCLES=20] [NOTES=2000] [APPS="slint"] scripts/bench.sh
+```
+It builds each app's bench build (copied to `target/bench/notrino-<app>`) and the harness (`tools/bench`) once. Then,
+per round and app: a fresh sandbox seeded with `NOTES` notes, the app launched there, the harness on that pid
+(`CYCLES` show, type and hide cycles through the hotkey, then 30 s idle hidden and 10 s idle shown), that pid stopped,
+its trace copied and the sandbox removed. About 80 s per round and app, so roughly 4 to 5 minutes for the defaults,
+after the build; leave the computer alone meanwhile.
+
+- Results: one line per round in `target/bench/results.jsonl`; the run ends with the harness's summary of its run id
+  (`notrino-bench --summary --run-id <id> --results target/bench/results.jsonl`). The summary's columns are `slint`,
+  `slint-gl` and `gpui`, so the Slint app's runs are labeled `slint`.
+- Traces: `target/bench/logs/<run id>-<app>-r<round>.jsonl`.
+- Exit 0 done, 1 a round failed (the run stops there, after printing the app's last output lines), 2 not started.
+- It warns in Low Power Mode (the numbers come out slower).
+- It refuses to start while a process from `target/bench/` runs: an earlier run's app (a SIGKILL skips its cleanup) or
+  a hand check would take the test hotkeys too. To clear one: `ps -axo pid=,ppid=,comm= | grep -F "$(pwd -P)/target/bench/"`,
+  check that its working folder is a sandbox (`lsof -a -p <pid> -d cwd -Fn` names a `notrino-bench.XXXXXX` folder),
+  then quit it with `kill <pid>`.
+
+### The permission it needs
+The harness posts the hotkey and the keystrokes as events, which macOS allows only to an app with Accessibility:
+System Settings > Privacy & Security > Accessibility, turn on the terminal app you run `scripts/bench.sh` from, then
+restart that terminal. Without it the harness stops at the first round ("this process may not post events").
+
+## The log contract
+With `NOTRINO_TRACE=1` the app writes JSONL timing events to its trace; the harness measures it through these eight:
+
+| ev | fields | when |
+|----|--------|------|
+| `ready` | `pid`, `blink_cycle_ms` | once, the app up |
+| `hotkey` | | the global hotkey fired |
+| `shown` | | the panel is shown |
+| `focused` | | the editor has focus after a show |
+| `frame` | | the first frame drawn after `focused` |
+| `text` | `len` (characters) | the editor's text changed |
+| `typed_frame` | `len` | the first frame drawn after a `text` |
+| `hidden` | | the panel is hidden |
+
+Other events (`caret`, `shot-hotkey`, ...) may appear too; the harness ignores them. Every line has `stack`
+(`notrino`), `ev` and `t_us` (microseconds since the epoch). The source of truth is `crates/notrino-app/src/trace.rs`.
+
+## Test seams
+`scripts/bench.sh` and `scripts/handcheck.sh` honor these only as named: `NOTRINO_BENCH_APP` (a fake app, refused
+unless it is a `#!` script), `NOTRINO_BENCH_HARNESS` (a fake harness and seeder) and `NOTRINO_BENCH_NO_BUILD=1` (no
+cargo build). `scripts/tests/sandbox-lib-test.sh` runs both scripts with all three, from a copy of the scripts that has
+no `target/`.

@@ -1,0 +1,435 @@
+#!/usr/bin/env bash
+# Test scripts/lib/sandbox.sh, scripts/bench.sh and scripts/handcheck.sh with fake apps (sandbox-fake-app.sh beside
+# this file, and the ones the cases write) and a fake harness the test writes. It never runs Nōtrino, the harness or
+# cargo: the scripts under test are copies in a temp root that has no target/ and no Cargo.toml, run with the three test
+# seams (NOTRINO_BENCH_APP, NOTRINO_BENCH_HARNESS, NOTRINO_BENCH_NO_BUILD=1), so no path in them can reach a real
+# binary or start a build. Every sandbox is made in a case's own TMPDIR inside the test's temp folder. The guard cases
+# that hand sandbox_remove / or the account's home run it only after sandbox_ok has refused that path, and, where
+# sandbox-exec works, with every file write outside the test's temp folder (and /dev) denied.
+# An argument runs only the cases whose function name holds it (e.g. `remove`).
+set -uo pipefail
+ONLY="${1:-}"
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
+FAKE_APP="$ROOT/scripts/tests/sandbox-fake-app.sh"
+for v in $(env | sed -n 's/^\(NOTRINO_BENCH_[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
+unset ROUNDS CYCLES NOTES APPS FAKE_HARNESS_FAIL
+
+for f in scripts/lib/sandbox.sh scripts/bench.sh scripts/handcheck.sh; do
+  if [ ! -f "$ROOT/$f" ]; then
+    echo "FAIL: $ROOT/$f does not exist"
+    exit 1
+  fi
+done
+
+TMP="$(mktemp -d)" && [ -d "$TMP" ] || { echo "refusing: no temp dir" >&2; exit 2; }
+TMP="$(cd "$TMP" && pwd -P)" || exit 2
+case "$TMP" in
+  /private/var/folders/?* | /private/tmp/?*) ;;
+  *) echo "refusing: temp dir $TMP is not in a temp folder" >&2; exit 2 ;;
+esac
+
+fails=0
+fail() { echo "FAIL: $*"; fails=$((fails + 1)); }
+check() {
+  local msg="$1"
+  shift
+  case "$1" in *"$ONLY"*) ;; *) return 0 ;; esac
+  "$@" || fail "$msg"
+}
+
+cleanup() {
+  # A fake app or stand-in a broken case left behind: only pids the cases and the fake harness recorded, and only while
+  # they still run a file from $TMP.
+  local f p
+  for f in "$TMP"/c/*/ctl/pids "$TMP/stray-pids"; do
+    [ -f "$f" ] || continue
+    while read -r p; do
+      case "$(ps -o args= -p "$p" 2>/dev/null)" in *"$TMP/"*) kill -KILL "$p" 2>/dev/null ;; esac
+    done <"$f"
+  done
+  /bin/rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+# The scripts under test, copied without target/ or a Cargo.toml.
+copy_root() {
+  mkdir -p "$1/scripts/lib" "$1/scripts/smoke" "$1/scripts/tests"
+  cp "$ROOT/scripts/bench.sh" "$ROOT/scripts/handcheck.sh" "$1/scripts/"
+  cp "$ROOT/scripts/lib/sandbox.sh" "$1/scripts/lib/"
+  cp "$ROOT/scripts/smoke/settings.toml.in" "$1/scripts/smoke/"
+  cp "$FAKE_APP" "$1/scripts/tests/"
+}
+R="$TMP/root"
+copy_root "$R"
+LIB="$R/scripts/lib/sandbox.sh"
+. "$LIB"
+
+# Where sandbox-exec works, the guard cases run sandbox_remove with every file write outside $TMP and /dev denied.
+SBX_PROFILE="(version 1)(allow default)(deny file-write* (require-all (require-not (subpath \"$TMP\")) (require-not (subpath \"/dev\"))))"
+SBX=0
+[ -x /usr/bin/sandbox-exec ] && /usr/bin/sandbox-exec -p "$SBX_PROFILE" /usr/bin/true 2>/dev/null && SBX=1
+
+# One case: its control folder (the fake harness and what it records) and its TMPDIR, where the sandboxes go.
+new_case() {
+  C="$TMP/c/$1"
+  CTL="$C/ctl"
+  mkdir -p "$CTL" "$C/tmp"
+  SB_TMP="$(cd "$C/tmp" && pwd -P)"
+  write_harness
+  APP_SEAM="$R/scripts/tests/sandbox-fake-app.sh"
+  UNDER_TEST="$R"
+  EXTRA=""
+  RC=""
+}
+# The test's stand-in for notrino-bench.
+write_harness() {
+  cat >"$CTL/harness" <<'EOF'
+#!/bin/bash
+# The test's stand-in for notrino-bench: it never posts a key. Each call goes to calls.log beside it; seed also notes
+# whether its root was an empty folder, and a measure call records --pid in pids and waits (10 s at most) for that pid's
+# ready in --log, as the harness does. FAKE_HARNESS_FAIL=measure fails a measure call.
+CTL="$(cd "$(dirname "$0")" && pwd -P)"
+arg() {
+  local k="$1"
+  shift
+  while [ $# -gt 1 ]; do
+    [ "$1" = "$k" ] && { printf '%s' "$2"; return 0; }
+    shift
+  done
+  return 1
+}
+echo "$*" >>"$CTL/calls.log"
+case "${1:-}" in
+  seed)
+    root="$(arg --root "$@")"
+    [ -d "$root" ] && [ -z "$(ls -A "$root")" ] && echo "seed-root-empty" >>"$CTL/calls.log"
+    exit 0
+    ;;
+  --summary) exit 0 ;;
+esac
+log="$(arg --log "$@")"
+pid="$(arg --pid "$@")"
+echo "$pid" >>"$CTL/pids"
+i=0
+until grep -qF "\"pid\":$pid}" "$log" 2>/dev/null; do
+  i=$((i + 1))
+  [ $i -lt 100 ] || exit 3
+  sleep 0.1
+done
+[ "${FAKE_HARNESS_FAIL:-}" = measure ] && exit 1
+exit 0
+EOF
+  chmod +x "$CTL/harness"
+}
+
+# Runs scripts/$1 of $UNDER_TEST (the rest are its arguments) in the background with the three seams, the case's
+# TMPDIR and $EXTRA (NAME=value words); finish waits for it (60 s at most) and sets RC.
+start() {
+  local script="$1"
+  shift
+  # shellcheck disable=SC2086 # EXTRA is NAME=value words
+  env NOTRINO_BENCH_NO_BUILD=1 NOTRINO_BENCH_APP="$APP_SEAM" NOTRINO_BENCH_HARNESS="$CTL/harness" TMPDIR="$C/tmp/" \
+    $EXTRA bash "$UNDER_TEST/scripts/$script" "$@" >"$C/out" 2>&1 &
+  RUN_PID=$!
+}
+finish() {
+  local i=0
+  while kill -0 "$RUN_PID" 2>/dev/null; do
+    i=$((i + 1))
+    if [ "$i" -eq 600 ]; then
+      echo "watchdog: stopped a run after 60 s" >>"$C/out"
+      kill "$RUN_PID"
+    fi
+    sleep 0.1
+  done
+  wait "$RUN_PID"
+  RC=$?
+}
+run() {
+  start "$@"
+  finish
+}
+
+# The notrino-bench.* folders in the case's TMPDIR.
+n_left() { ls -A "$C/tmp" | grep -c '^notrino-bench\.'; }
+none_left() { [ "$(n_left)" -eq 0 ]; }
+# No pid the fake harness was handed still runs.
+pids_gone() {
+  local p
+  [ -f "$CTL/pids" ] || return 0
+  while read -r p; do kill -0 "$p" 2>/dev/null && return 1; done <"$CTL/pids"
+  return 0
+}
+calls() { cat "$CTL/calls.log" 2>/dev/null; }
+# grep on calls.log itself: a grep -q at the end of a pipe could fail the pipe (pipefail) when it stops reading early.
+calls_grep() { grep "$@" "$CTL/calls.log" 2>/dev/null; }
+show() {
+  echo "--- out (exit ${RC:-none})"
+  tail -n 30 "$C/out" 2>/dev/null
+  echo "--- calls"
+  calls
+  echo "--- left in TMPDIR"
+  ls -A "$C/tmp"
+}
+# Waits (10 s at most) for the command $1 to succeed.
+wait_for() { local i=0; until eval "$1"; do i=$((i + 1)); [ $i -lt 100 ] || return 1; sleep 0.1; done; }
+
+# --- the library ---
+make() {
+  local ok=0 st d
+  new_case make
+  TMPDIR="$C/tmp/" sandbox_make || { echo "sandbox_make: $SANDBOX_WHY"; return 1; }
+  st="$S/home/Library/Application Support/Notrino/settings.toml"
+  sandbox_ok "$S" || { echo "sandbox_ok refuses $S: $SANDBOX_WHY"; ok=1; }
+  case "$S" in "$SB_TMP"/notrino-bench.??????) ;; *) echo "S=$S isn't a notrino-bench.XXXXXX folder in $SB_TMP"; ok=1 ;; esac
+  for d in home tmp trash notes; do [ -d "$S/$d" ] || { echo "no $d folder"; ok=1; }; done
+  [ -f "$st" ] || { echo "no $st"; ok=1; }
+  grep -qxF "root = \"$S/notes\"" "$st" || { echo "the settings' root isn't $S/notes"; ok=1; }
+  grep -qxF 'hotkey = ""' "$st" && grep -qxF 'hotkey_screenshot = ""' "$st" || { echo "a hotkey isn't \"\""; ok=1; }
+  [ "$(grep -v '^root = ' "$st")" = "$(grep -v '^root = ' "$R/scripts/smoke/settings.toml.in")" ] ||
+    { echo "the settings aren't the smoke run's"; ok=1; }
+  [ -z "$(ls -A "$S/notes")" ] || { echo "the notes folder isn't empty"; ok=1; }
+  [ "$TRACE" = "$S/home/Library/Logs/jot-spike/notrino.jsonl" ] || { echo "TRACE is $TRACE"; ok=1; }
+  sandbox_remove
+  return $ok
+}
+refuses() {
+  local ok=0 p
+  new_case refuses
+  mkdir -p "$SB_TMP/notrino-bench.real" "$SB_TMP/elsewhere"
+  ln -s "$SB_TMP/elsewhere" "$SB_TMP/notrino-bench.link"
+  : >"$SB_TMP/notrino-bench.file"
+  for p in "" / /private/tmp /private/var/folders "$HOME" /private/tmp/other.abc notrino-bench.abc "$SB_TMP" \
+    "$SB_TMP/elsewhere" "$SB_TMP/notrino-bench.link" "$SB_TMP/notrino-bench.file" "$SB_TMP/notrino-bench.missing" \
+    "$SB_TMP/notrino-bench.real/" "$SB_TMP/elsewhere/../notrino-bench.real" "$SB_TMP/notrino-bench.real/.."; do
+    if sandbox_ok "$p"; then
+      echo "sandbox_ok takes '$p'"
+      ok=1
+    fi
+  done
+  # Outside the temp folders the text alone refuses, before anything is looked at on disk.
+  for p in /opt/notrino-bench.abc "$HOME/notrino-bench.abc"; do
+    if sandbox_ok "$p" || case "$SANDBOX_WHY" in *"isn't strictly below"*) false ;; *) true ;; esac; then
+      echo "sandbox_ok on '$p': ${SANDBOX_WHY:-taken}"
+      ok=1
+    fi
+  done
+  sandbox_ok "$SB_TMP/notrino-bench.real" || { echo "sandbox_ok refuses a good one: $SANDBOX_WHY"; ok=1; }
+  return $ok
+}
+# sandbox_remove with S set to $1 (unset for --unset), in a child bash under set -u that sources the library. It is
+# called only for a path sandbox_ok refuses, and where sandbox-exec works every file write outside $TMP is denied to the
+# child, so even a broken guard could remove nothing of the account's.
+guarded_remove() {
+  if [ "$1" != --unset ] && sandbox_ok "$1"; then
+    echo "not calling sandbox_remove: sandbox_ok takes '$1'"
+    return 0
+  fi
+  local code='. "$1" || exit 90; if [ "$2" = --unset ]; then unset S; else S="$2"; fi; sandbox_remove'
+  if [ "$SBX" = 1 ]; then
+    /usr/bin/sandbox-exec -p "$SBX_PROFILE" /bin/bash -uc "$code" _ "$LIB" "$1"
+  else
+    /bin/bash -uc "$code" _ "$LIB" "$1"
+  fi
+}
+remove_guard() {
+  local ok=0 v rc
+  new_case remove_guard
+  mkdir -p "$SB_TMP/scratch" "$SB_TMP/notrino-bench.x" && echo keep >"$SB_TMP/scratch/file"
+  ln -s "$SB_TMP/scratch" "$SB_TMP/notrino-bench.link"
+  for v in --unset "" / "$HOME" "$SB_TMP/scratch" "$SB_TMP/notrino-bench.link" "$SB_TMP/notrino-bench.x/.."; do
+    guarded_remove "$v" >"$C/err" 2>&1
+    rc=$?
+    if [ $rc -eq 0 ] || ! grep -q 'not removing' "$C/err"; then
+      echo "sandbox_remove with S='$v': exit $rc: $(cat "$C/err")"
+      ok=1
+    fi
+  done
+  [ -f "$SB_TMP/scratch/file" ] || { echo "the scratch folder's file is gone"; ok=1; }
+  [ -L "$SB_TMP/notrino-bench.link" ] && [ -d "$SB_TMP/notrino-bench.x" ] || { echo "a guard folder is gone"; ok=1; }
+  [ "$SBX" = 1 ] || echo "note: sandbox-exec didn't run; remove_guard relied on the sandbox_ok pre-check alone"
+  return $ok
+}
+remove() {
+  local s
+  new_case remove
+  TMPDIR="$C/tmp/" sandbox_make || { echo "sandbox_make: $SANDBOX_WHY"; return 1; }
+  s="$S"
+  echo note >"$S/notes/a.md"
+  sandbox_remove || { echo "sandbox_remove failed for $s"; return 1; }
+  [ ! -e "$s" ] || { echo "$s is still there"; return 1; }
+}
+launch_env() {
+  local ok=0 rc p kv want got
+  new_case launch_env
+  TMPDIR="$C/tmp/" sandbox_make || { echo "sandbox_make: $SANDBOX_WHY"; return 1; }
+  cd "$R" || return 1
+  sandbox_launch scripts/tests/sandbox-fake-app.sh
+  rc=$?
+  cd "$ROOT" || return 1
+  p="$PID"
+  [ -n "$p" ] && echo "$p" >>"$TMP/stray-pids"
+  [ $rc -eq 0 ] && [ -n "$p" ] && kill -0 "$p" 2>/dev/null || { echo "no live PID (rc $rc): $SANDBOX_WHY"; ok=1; }
+  wait_for '[ -s "$S/env.txt" ] && grep -qF "\"pid\":$p}" "$TRACE" 2>/dev/null' ||
+    { echo "no env.txt or no ready naming $p in $TRACE"; ok=1; }
+  kill -0 "$p" 2>/dev/null || { echo "the fake app isn't running"; ok=1; }
+  want="$(printf '%s\n' CFFIXED_USER_HOME HOME MallocLargeCache NOTRINO_SANDBOX NOTRINO_TRACE NOTRINO_TRASH_DIR PATH \
+    PWD SHLVL TMPDIR _ | sort)"
+  got="$(sed 's/=.*//' "$S/env.txt" | sort)"
+  [ "$got" = "$want" ] || { echo "env.txt names: $(echo $got)"; ok=1; }
+  for kv in "HOME=$S/home" "CFFIXED_USER_HOME=$S/home" "TMPDIR=$S/tmp" "PATH=/usr/bin:/bin" "NOTRINO_TRACE=1" \
+    "NOTRINO_SANDBOX=$S" "NOTRINO_TRASH_DIR=$S/trash" "MallocLargeCache=0" "PWD=$S"; do
+    grep -qxF "$kv" "$S/env.txt" || { echo "env.txt has no $kv"; ok=1; }
+  done
+  [ -f "$S/app-output.log" ] || { echo "no app-output.log"; ok=1; }
+  sandbox_stop
+  if kill -0 "$p" 2>/dev/null; then echo "sandbox_stop left $p running"; ok=1; fi
+  [ -z "$PID" ] || { echo "PID is still $PID"; ok=1; }
+  sandbox_remove
+  return $ok
+}
+
+# --- bench.sh ---
+bench_run() {
+  local ok=0 id p
+  new_case bench_run
+  EXTRA="ROUNDS=1"
+  run bench.sh
+  [ "$RC" -eq 0 ] || { echo "exit $RC"; ok=1; }
+  none_left || { echo "a sandbox is left"; ok=1; }
+  pids_gone || { echo "the fake app still runs"; ok=1; }
+  calls_grep -qE "^seed --root $SB_TMP/notrino-bench\.[A-Za-z0-9]{6}/notes --notes 2000\$" &&
+    calls_grep -qx seed-root-empty || { echo "no seed of the sandbox's empty notes folder"; ok=1; }
+  calls_grep -qE "^--stack slint --log $SB_TMP/notrino-bench\.[A-Za-z0-9]{6}/home/Library/Logs/jot-spike/notrino\.jsonl --pid [0-9]+ --results target/bench/results\.jsonl --cycles 20 --run-id [0-9]{8}-[0-9]{6} --round 1\$" ||
+    { echo "no measure call as expected"; ok=1; }
+  id="$(calls | sed -n 's/^--stack .* --run-id \([^ ]*\) --round 1$/\1/p')"
+  calls_grep -qxF -- "--summary --run-id $id --results target/bench/results.jsonl" ||
+    { echo "no summary of run $id from target/bench/results.jsonl"; ok=1; }
+  [ "$(calls_grep -c .)" -eq 4 ] || { echo "not 4 lines in calls.log"; ok=1; }
+  p="$(head -n 1 "$CTL/pids" 2>/dev/null)"
+  grep -qF "\"pid\":$p}" "$R/target/bench/logs/$id-slint-r1.jsonl" 2>/dev/null ||
+    { echo "no trace copy at target/bench/logs/$id-slint-r1.jsonl"; ok=1; }
+  [ $ok -eq 0 ] || show
+  return $ok
+}
+bench_harness_fails() {
+  new_case bench_harness_fails
+  EXTRA="ROUNDS=2 FAKE_HARNESS_FAIL=measure"
+  run bench.sh
+  [ "$RC" -eq 1 ] && none_left && pids_gone && [ "$(calls_grep -c '^--stack ')" -eq 1 ] &&
+    ! calls_grep -q '^--summary' || { show; return 1; }
+}
+bench_refuses_running() {
+  local root sp ok=0
+  new_case bench_refuses_running
+  root="$C/root"
+  copy_root "$root"
+  mkdir -p "$root/target/bench"
+  # A stand-in for an earlier run's app: a copy of sleep (signed again, so a system binary's launch rules don't stop it).
+  cp /bin/sleep "$root/target/bench/stand-in" && codesign -f -s - "$root/target/bench/stand-in" 2>/dev/null
+  "$root/target/bench/stand-in" 60 &
+  sp=$!
+  echo "$sp" >>"$TMP/stray-pids"
+  sleep 0.3
+  kill -0 "$sp" 2>/dev/null || { echo "can't start the stand-in"; return 1; }
+  UNDER_TEST="$root"
+  run bench.sh
+  kill "$sp" 2>/dev/null
+  wait "$sp" 2>/dev/null
+  [ "$RC" -ne 0 ] && grep -qF "pid $sp " "$C/out" && none_left && [ -z "$(calls)" ] || { show; ok=1; }
+  return $ok
+}
+seam_refuses_binary() {
+  local ok=0 s
+  new_case seam_refuses_binary
+  cp /usr/bin/true "$CTL/app"
+  APP_SEAM="$CTL/app"
+  for s in bench.sh handcheck.sh; do
+    run "$s"
+    [ "$RC" -ne 0 ] && grep -qF "refusing NOTRINO_BENCH_APP" "$C/out" && none_left && [ -z "$(calls)" ] ||
+      { echo "$s:"; show; ok=1; }
+  done
+  return $ok
+}
+
+# --- handcheck.sh ---
+handcheck_run() {
+  local ok=0 kept
+  new_case handcheck_run
+  printf '#!/bin/bash\nexit 0\n' >"$CTL/quick-app"
+  chmod +x "$CTL/quick-app"
+  APP_SEAM="$CTL/quick-app"
+  run handcheck.sh
+  [ "$RC" -eq 0 ] && none_left &&
+    grep -qxF "Press Ctrl+Opt+Cmd+J to open the panel. Quit Nōtrino from its menu-bar icon to finish." "$C/out" &&
+    calls_grep -qE "^seed --root $SB_TMP/notrino-bench\.[A-Za-z0-9]{6}/notes --notes 2000\$" &&
+    calls_grep -qx seed-root-empty || { show; ok=1; }
+  : >"$CTL/calls.log"
+  run handcheck.sh --keep
+  kept="$(sed -n 's/^handcheck: kept the sandbox //p' "$C/out")"
+  [ "$RC" -eq 0 ] || { show; ok=1; }
+  case "$kept" in
+    "$SB_TMP"/notrino-bench.??????) ;;
+    *) echo "--keep printed no sandbox in $SB_TMP: '$kept'"; ok=1 ;;
+  esac
+  if [ -n "$kept" ] && [ -d "$kept" ]; then
+    S="$kept"
+    sandbox_remove || { echo "sandbox_remove refused the kept sandbox"; ok=1; }
+    [ ! -e "$kept" ] || { echo "the kept sandbox is still there"; ok=1; }
+  else
+    echo "the kept sandbox isn't there"
+    ok=1
+  fi
+  return $ok
+}
+handcheck_app_fails() {
+  new_case handcheck_app_fails
+  printf '#!/bin/bash\necho "notrino sandbox: refusing: a test" >&2\nexit 78\n' >"$CTL/bad-app"
+  chmod +x "$CTL/bad-app"
+  APP_SEAM="$CTL/bad-app"
+  run handcheck.sh
+  [ "$RC" -eq 1 ] && grep -qF "notrino sandbox: refusing: a test" "$C/out" && none_left || { show; return 1; }
+}
+handcheck_interrupt() {
+  local sb p
+  new_case handcheck_interrupt
+  start handcheck.sh
+  wait_for 'sb="$(ls -d "$SB_TMP"/notrino-bench.* 2>/dev/null | head -n 1)"; [ -n "$sb" ] && grep -qF "\"ev\":\"ready\"" "$sb/home/Library/Logs/jot-spike/notrino.jsonl" 2>/dev/null' ||
+    { kill "$RUN_PID"; finish; echo "the fake app never got ready"; show; return 1; }
+  p="$(sed -n 's/.*"pid":\([0-9][0-9]*\)}.*/\1/p' "$sb/home/Library/Logs/jot-spike/notrino.jsonl" | head -n 1)"
+  echo "$p" >>"$CTL/pids"
+  kill -TERM "$RUN_PID"
+  finish
+  [ "$RC" -ne 0 ] && pids_gone && none_left || { show; return 1; }
+}
+
+# --- handcheck.ps1 (parse-checked in CI on Windows) ---
+ps1_settings_match() {
+  local ps1="$ROOT/scripts/handcheck.ps1" got
+  [ -f "$ps1" ] || { echo "no $ps1"; return 1; }
+  got="$(tr -d '\r' <"$ps1" | sed -n "/^\$SettingsTemplate = @'\$/,/^'@\$/p" | sed '1d;$d')"
+  [ -n "$got" ] && [ "$got" = "$(cat "$ROOT/scripts/smoke/settings.toml.in")" ] ||
+    { echo "handcheck.ps1's settings aren't scripts/smoke/settings.toml.in's"; return 1; }
+  # Windows PowerShell 5.1 reads a script without a BOM as ANSI: ASCII only.
+  [ "$(LC_ALL=C tr -d '\000-\177' <"$ps1" | wc -c | tr -d ' ')" -eq 0 ] || { echo "handcheck.ps1 isn't ASCII"; return 1; }
+  grep -qF 'Press Ctrl+Alt+Shift+J to open the panel.' "$ps1" || { echo "no Press line"; return 1; }
+}
+
+check "make: a sandbox with the four folders and the smoke run's settings" make
+check "refuses: sandbox_ok refuses what isn't a notrino-bench.* folder of its own in a temp folder" refuses
+check "remove_guard: sandbox_remove removes nothing it doesn't own" remove_guard
+check "remove: sandbox_remove deletes the sandbox" remove
+check "launch_env: the app gets only the sandbox's env" launch_env
+check "bench_run: a round with the fakes leaves no sandbox and no app" bench_run
+check "bench_harness_fails: a failed round stops the run and cleans up" bench_harness_fails
+check "bench_refuses_running: no run while an app from target/bench runs" bench_refuses_running
+check "seam_refuses_binary: NOTRINO_BENCH_APP must be a script" seam_refuses_binary
+check "handcheck_run: the hand check waits, then removes or keeps the sandbox" handcheck_run
+check "handcheck_app_fails: an app that fails is reported and the sandbox removed" handcheck_app_fails
+check "handcheck_interrupt: a TERM stops the app and removes the sandbox" handcheck_interrupt
+check "ps1_settings_match: handcheck.ps1 writes the smoke run's settings" ps1_settings_match
+
+[ $fails -eq 0 ] && { echo "PASS"; exit 0; }
+echo "$fails failure(s)"
+exit 1

@@ -29,6 +29,8 @@ jobs:
       - run: bash scripts/tests/release-prep-test.sh
       - run: bash scripts/tests/cask-test.sh
       - run: bash scripts/tests/bundle-test.sh
+      # The bench and hand-check launchers, with fake apps and a fake harness (never the app, the harness or cargo).
+      - run: bash scripts/tests/sandbox-lib-test.sh
       - run: cargo test -p notrino-core
       - run: cargo test -p notrino-app
       - run: cargo test -p notrino
@@ -56,3 +58,7 @@ jobs:
       # The harness has no Linux backend: only Windows builds it here.
       - if: runner.os == 'Windows'
         run: cargo build -p notrino-bench
+      # The Windows hand-check launcher: parsed, never run here.
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: $null = [scriptblock]::Create((Get-Content -Raw scripts/handcheck.ps1))
