@@ -3,9 +3,9 @@
 # this file, and the ones the cases write) and a fake harness the test writes. It never runs Nōtrino, the harness or
 # cargo: the scripts under test are copies in a temp root that has no target/ and no Cargo.toml, run with the three test
 # seams (NOTRINO_BENCH_APP, NOTRINO_BENCH_HARNESS, NOTRINO_BENCH_NO_BUILD=1), so no path in them can reach a real
-# binary or start a build. Every sandbox is made in a case's own TMPDIR inside the test's temp folder. The guard cases
-# that hand sandbox_remove / or the account's home run it only after sandbox_ok has refused that path, and, where
-# sandbox-exec works, with every file write outside the test's temp folder (and /dev) denied.
+# binary or start a build. Every sandbox is made in a case's own TMPDIR inside the test's temp folder. sandbox_remove is
+# handed only fakes inside that temp folder; the account's real paths (/, the home) go only to sandbox_ok, and to a copy
+# of the library whose rm is an echo (and that holds no rm at all, else the case stops first).
 # An argument runs only the cases whose function name holds it (e.g. `remove`).
 set -uo pipefail
 ONLY="${1:-}"
@@ -64,11 +64,6 @@ R="$TMP/root"
 copy_root "$R"
 LIB="$R/scripts/lib/sandbox.sh"
 . "$LIB"
-
-# Where sandbox-exec works, the guard cases run sandbox_remove with every file write outside $TMP and /dev denied.
-SBX_PROFILE="(version 1)(allow default)(deny file-write* (require-all (require-not (subpath \"$TMP\")) (require-not (subpath \"/dev\"))))"
-SBX=0
-[ -x /usr/bin/sandbox-exec ] && /usr/bin/sandbox-exec -p "$SBX_PROFILE" /usr/bin/true 2>/dev/null && SBX=1
 
 # One case: its control folder (the fake harness and what it records) and its TMPDIR, where the sandboxes go.
 new_case() {
@@ -218,37 +213,61 @@ refuses() {
   sandbox_ok "$SB_TMP/notrino-bench.real" || { echo "sandbox_ok refuses a good one: $SANDBOX_WHY"; ok=1; }
   return $ok
 }
-# sandbox_remove with S set to $1 (unset for --unset), in a child bash under set -u that sources the library. It is
-# called only for a path sandbox_ok refuses, and where sandbox-exec works every file write outside $TMP is denied to the
-# child, so even a broken guard could remove nothing of the account's.
-guarded_remove() {
-  if [ "$1" != --unset ] && sandbox_ok "$1"; then
-    echo "not calling sandbox_remove: sandbox_ok takes '$1'"
-    return 0
-  fi
-  local code='. "$1" || exit 90; if [ "$2" = --unset ]; then unset S; else S="$2"; fi; sandbox_remove'
-  if [ "$SBX" = 1 ]; then
-    /usr/bin/sandbox-exec -p "$SBX_PROFILE" /bin/bash -uc "$code" _ "$LIB" "$1"
-  else
-    /bin/bash -uc "$code" _ "$LIB" "$1"
-  fi
+# sandbox_remove of library $1 with S set to $2 (unset for --unset), in a child bash under set -u; what it printed goes
+# to stdout and stderr, its status is the child's.
+remove_with() {
+  /bin/bash -uc '. "$1" || exit 90; if [ "$2" = --unset ]; then unset S; else S="$2"; fi; sandbox_remove' _ "$1" "$2"
 }
+# sandbox_remove is handed only fakes inside the test's own temp folder: a stand-in home and a scratch folder (each
+# holding a file), the case's TMPDIR itself, a notrino-bench.* link to the scratch folder and notrino-bench.x/.. (the
+# TMPDIR again). Each is refused with "not removing", and each is still there.
 remove_guard() {
-  local ok=0 v rc
+  local ok=0 v rc f
   new_case remove_guard
-  mkdir -p "$SB_TMP/scratch" "$SB_TMP/notrino-bench.x" && echo keep >"$SB_TMP/scratch/file"
+  mkdir -p "$SB_TMP/home" "$SB_TMP/scratch" "$SB_TMP/notrino-bench.x" &&
+    echo keep >"$SB_TMP/home/file" && echo keep >"$SB_TMP/scratch/file" || return 1
   ln -s "$SB_TMP/scratch" "$SB_TMP/notrino-bench.link"
-  for v in --unset "" / "$HOME" "$SB_TMP/scratch" "$SB_TMP/notrino-bench.link" "$SB_TMP/notrino-bench.x/.."; do
-    guarded_remove "$v" >"$C/err" 2>&1
+  for v in --unset "" "$SB_TMP" "$SB_TMP/home" "$SB_TMP/scratch" "$SB_TMP/notrino-bench.link" \
+    "$SB_TMP/notrino-bench.x/.."; do
+    remove_with "$LIB" "$v" >"$C/err" 2>&1
     rc=$?
     if [ $rc -eq 0 ] || ! grep -q 'not removing' "$C/err"; then
       echo "sandbox_remove with S='$v': exit $rc: $(cat "$C/err")"
       ok=1
     fi
   done
-  [ -f "$SB_TMP/scratch/file" ] || { echo "the scratch folder's file is gone"; ok=1; }
-  [ -L "$SB_TMP/notrino-bench.link" ] && [ -d "$SB_TMP/notrino-bench.x" ] || { echo "a guard folder is gone"; ok=1; }
-  [ "$SBX" = 1 ] || echo "note: sandbox-exec didn't run; remove_guard relied on the sandbox_ok pre-check alone"
+  for f in home/file scratch/file; do [ -f "$SB_TMP/$f" ] || { echo "$SB_TMP/$f is gone"; ok=1; }; done
+  [ -L "$SB_TMP/notrino-bench.link" ] && [ -d "$SB_TMP/notrino-bench.x" ] || { echo "a fake folder is gone"; ok=1; }
+  return $ok
+}
+# The account's real paths reach sandbox_remove only in a copy of the library whose `/bin/rm -rf` is `echo WOULD-REMOVE`
+# (a recorder). The copy must hold the recorder and no rm at all, else the case stops before handing it anything. As a
+# control, a real sandbox is recorded (and stays); for the real paths nothing is recorded, and each is refused.
+remove_guard_recorder() {
+  local ok=0 v rc sb rec
+  new_case remove_guard_recorder
+  rec="$C/rec/scripts/lib/sandbox.sh"
+  mkdir -p "$C/rec/scripts/lib"
+  sed 's#/bin/rm -rf#echo WOULD-REMOVE#' "$LIB" >"$rec"
+  if ! grep -qF 'echo WOULD-REMOVE "$S"' "$rec" || grep -nE '(^|[^A-Za-z_-])(/bin/)?rm[[:space:]]' "$rec"; then
+    echo "the recorder copy has no recorder or still holds an rm: nothing handed to it"
+    return 1
+  fi
+  TMPDIR="$C/tmp/" sandbox_make || { echo "sandbox_make: $SANDBOX_WHY"; return 1; }
+  sb="$S"
+  remove_with "$rec" "$sb" >"$C/err" 2>&1
+  grep -qxF "WOULD-REMOVE $sb" "$C/err" && [ -d "$sb" ] ||
+    { echo "the recorder didn't record the control sandbox: $(cat "$C/err")"; ok=1; }
+  for v in / "$HOME" "$HOME/" /private/tmp /private/var/folders "$TMP"; do
+    remove_with "$rec" "$v" >"$C/err" 2>&1
+    rc=$?
+    if [ $rc -eq 0 ] || grep -q WOULD-REMOVE "$C/err" || ! grep -q 'not removing' "$C/err"; then
+      echo "sandbox_remove with S='$v': exit $rc: $(cat "$C/err")"
+      ok=1
+    fi
+  done
+  S="$sb"
+  sandbox_remove
   return $ok
 }
 remove() {
@@ -352,6 +371,37 @@ seam_refuses_binary() {
   done
   return $ok
 }
+# bench_build in a copy root, with a fake cargo first on a PATH that leaves out the real one: the second build moves a
+# new target/bench/notrino-slint into place rather than rewriting the first in place, as a hard link to the first shows.
+bench_build_replaces() {
+  local ok=0 root out
+  new_case bench_build_replaces
+  root="$C/root"
+  copy_root "$root"
+  mkdir -p "$CTL/bin"
+  cat >"$CTL/bin/cargo" <<'EOF'
+#!/bin/bash
+# The test's stand-in for cargo: records its arguments and "builds" target/release/notrino as a numbered text file.
+LOG="$(cd "$(dirname "$0")/.." && pwd -P)/cargo.log"
+echo "$*" >>"$LOG"
+mkdir -p target/release && printf 'build %s\n' "$(grep -c . "$LOG")" >target/release/notrino && chmod +x target/release/notrino
+EOF
+  chmod +x "$CTL/bin/cargo"
+  out="$(fake_cargo_build "$root")" && [ "$out" = "$root/target/bench/notrino-slint" ] ||
+    { echo "first build: '$out' $(cat "$C/err")"; return 1; }
+  ln "$root/target/bench/notrino-slint" "$C/first"
+  out="$(fake_cargo_build "$root")" || { echo "second build: $(cat "$C/err")"; return 1; }
+  [ "$(cat "$C/first")" = "build 1" ] || { echo "the first binary was rewritten in place"; ok=1; }
+  [ "$(cat "$root/target/bench/notrino-slint")" = "build 2" ] || { echo "the second build isn't in place"; ok=1; }
+  [ -x "$root/target/bench/notrino-slint" ] || { echo "the bench binary isn't executable"; ok=1; }
+  [ "$(ls -A "$root/target/bench")" = notrino-slint ] || { echo "target/bench holds $(ls -A "$root/target/bench")"; ok=1; }
+  [ "$(sort -u "$CTL/cargo.log")" = "build -p notrino --release --features bench" ] ||
+    { echo "cargo was asked: $(cat "$CTL/cargo.log")"; ok=1; }
+  return $ok
+}
+fake_cargo_build() {
+  PATH="$CTL/bin:/usr/bin:/bin" /bin/bash -c '. "$1" && bench_build slint' _ "$1/scripts/lib/sandbox.sh" 2>"$C/err"
+}
 
 # --- handcheck.sh ---
 handcheck_run() {
@@ -369,18 +419,20 @@ handcheck_run() {
   run handcheck.sh --keep
   kept="$(sed -n 's/^handcheck: kept the sandbox //p' "$C/out")"
   [ "$RC" -eq 0 ] || { show; ok=1; }
+  # Only a path in the case's own TMPDIR is handed to sandbox_remove.
   case "$kept" in
-    "$SB_TMP"/notrino-bench.??????) ;;
+    "$SB_TMP"/notrino-bench.??????)
+      if [ -d "$kept" ]; then
+        S="$kept"
+        sandbox_remove || { echo "sandbox_remove refused the kept sandbox"; ok=1; }
+        [ ! -e "$kept" ] || { echo "the kept sandbox is still there"; ok=1; }
+      else
+        echo "the kept sandbox isn't there"
+        ok=1
+      fi
+      ;;
     *) echo "--keep printed no sandbox in $SB_TMP: '$kept'"; ok=1 ;;
   esac
-  if [ -n "$kept" ] && [ -d "$kept" ]; then
-    S="$kept"
-    sandbox_remove || { echo "sandbox_remove refused the kept sandbox"; ok=1; }
-    [ ! -e "$kept" ] || { echo "the kept sandbox is still there"; ok=1; }
-  else
-    echo "the kept sandbox isn't there"
-    ok=1
-  fi
   return $ok
 }
 handcheck_app_fails() {
@@ -419,12 +471,14 @@ ps1_settings_match() {
 check "make: a sandbox with the four folders and the smoke run's settings" make
 check "refuses: sandbox_ok refuses what isn't a notrino-bench.* folder of its own in a temp folder" refuses
 check "remove_guard: sandbox_remove removes nothing it doesn't own" remove_guard
+check "remove_guard_recorder: the account's real paths are refused, and nothing is recorded" remove_guard_recorder
 check "remove: sandbox_remove deletes the sandbox" remove
 check "launch_env: the app gets only the sandbox's env" launch_env
 check "bench_run: a round with the fakes leaves no sandbox and no app" bench_run
 check "bench_harness_fails: a failed round stops the run and cleans up" bench_harness_fails
 check "bench_refuses_running: no run while an app from target/bench runs" bench_refuses_running
 check "seam_refuses_binary: NOTRINO_BENCH_APP must be a script" seam_refuses_binary
+check "bench_build_replaces: a new bench binary replaces the old one, never rewrites it" bench_build_replaces
 check "handcheck_run: the hand check waits, then removes or keeps the sandbox" handcheck_run
 check "handcheck_app_fails: an app that fails is reported and the sandbox removed" handcheck_app_fails
 check "handcheck_interrupt: a TERM stops the app and removes the sandbox" handcheck_interrupt

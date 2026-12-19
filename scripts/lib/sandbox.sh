@@ -161,8 +161,11 @@ bench_build() {
   case "${1:-}" in
     slint)
       (cd "$SANDBOX_ROOT" && cargo build -p notrino --release --features bench) >&2 || return 1
+      # A new file moved into place, never the old one rewritten: macOS can kill a signed binary changed in place (its
+      # code signature is cached), and a bench app may still be running the old one.
       mkdir -p "$SANDBOX_ROOT/target/bench" &&
-        cp "$SANDBOX_ROOT/target/release/notrino" "$SANDBOX_ROOT/target/bench/notrino-slint" || return 1
+        cp "$SANDBOX_ROOT/target/release/notrino" "$SANDBOX_ROOT/target/bench/notrino-slint.new" &&
+        mv -f "$SANDBOX_ROOT/target/bench/notrino-slint.new" "$SANDBOX_ROOT/target/bench/notrino-slint" || return 1
       echo "$SANDBOX_ROOT/target/bench/notrino-slint"
       ;;
     *)
