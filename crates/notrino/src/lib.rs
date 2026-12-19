@@ -48,7 +48,7 @@ pub use notrino_app::toast;
 pub use notrino_app::trash_wait;
 pub use notrino_app::trace;
 pub use notrino_app::uiloop;
-pub mod update;
+pub use notrino_app::update;
 pub mod viewer;
 pub use notrino_app::watch;
 pub use notrino_app::window;

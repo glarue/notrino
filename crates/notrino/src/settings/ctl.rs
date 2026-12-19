@@ -835,7 +835,7 @@ pub(crate) mod tests {
     use crate::platform::login::LoginState;
     use crate::settings::ledger::LedgerCtl;
     use crate::settings::rows::tests::el;
-    use crate::settings::store::tests::write_later;
+    use crate::settings::store::fixtures::write_later;
     use crate::settings::{SettingsStore, Zone};
     use crate::theme::color::Rgba;
     use crate::theme::tokens::tokens;

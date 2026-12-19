@@ -1,10 +1,5 @@
-//! The browse window: pages as queries on the index.
+//! The browse window: [`notrino_app::browse`] (pages as queries on the index, and the rows they show), and the window's
+//! controller, which stays here.
 pub use notrino_app::browse::*;
 
-pub mod conflicts;
 pub mod ctl;
-pub mod deleted;
-pub mod edit;
-pub mod loader;
-pub mod model;
-pub mod sidebar;

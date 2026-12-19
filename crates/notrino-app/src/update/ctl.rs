@@ -546,14 +546,14 @@ impl UpdateCtl {
     }
 
     /// The setting as this updater has it.
-    #[cfg(test)]
-    pub(crate) fn auto(&self) -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn auto(&self) -> bool {
         self.auto.get()
     }
 
     /// Waits for the job out on the worker, and the ones what it gave starts, landing each as the event loop would.
-    #[cfg(test)]
-    pub(crate) fn settle(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn settle(&self) {
         loop {
             let Some(h) = self.worker.borrow_mut().take() else { break };
             h.join().expect("the update worker ends");
@@ -609,8 +609,8 @@ fn with(w: &Weak<UpdateCtl>, f: impl FnOnce(&UpdateCtl)) {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod fakes {
+#[cfg(any(test, feature = "test-support"))]
+pub mod fakes {
     use super::super::Backend;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
@@ -622,7 +622,7 @@ pub(crate) mod fakes {
     /// A `Backend` with scripted answers: each `check` gives the next of `checks` (none left: nothing newer), each
     /// `download` the next of `downloads` (none left: done), and `hand_off` what `on_hand_off` says (by default it hands
     /// off). It logs each call with the thread it ran on.
-    pub(crate) struct FakeBackend {
+    pub struct FakeBackend {
         checks: Mutex<VecDeque<Result<Option<String>, String>>>,
         downloads: Mutex<VecDeque<Result<(), String>>>,
         hand_off: Mutex<HandOff>,
@@ -630,7 +630,7 @@ pub(crate) mod fakes {
     }
 
     impl FakeBackend {
-        pub(crate) fn new(checks: Vec<Result<Option<String>, String>>) -> Arc<FakeBackend> {
+        pub fn new(checks: Vec<Result<Option<String>, String>>) -> Arc<FakeBackend> {
             FakeBackend::scripted(checks, Vec::new())
         }
 
@@ -644,13 +644,13 @@ pub(crate) mod fakes {
         }
 
         /// What `hand_off` does from now on, given its args.
-        pub(crate) fn on_hand_off(&self, f: impl FnMut(&[String]) -> Result<(), String> + Send + 'static) {
+        pub fn on_hand_off(&self, f: impl FnMut(&[String]) -> Result<(), String> + Send + 'static) {
             *self.hand_off.lock().unwrap() = Box::new(f);
         }
 
         /// The calls so far, by name. A check and a download each ran on a worker, never on this thread (the UI
         /// thread); a hand-off, which only starts the updater, ran on it (Restart quits right after).
-        pub(crate) fn calls(&self) -> Vec<&'static str> {
+        pub fn calls(&self) -> Vec<&'static str> {
             let ui = thread::current().id();
             let log = self.log.lock().unwrap();
             for (name, on) in log.iter() {

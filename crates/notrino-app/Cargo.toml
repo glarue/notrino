@@ -5,11 +5,6 @@ edition = "2021"
 license = "MIT"
 publish = false
 
-# The dependencies of the modules still in the Slint crate are here already (they move in, in dependency order); until
-# then cargo would warn that they are unused.
-[lints.cargo]
-unused_dependencies = "allow"
-
 [features]
 # What the Slint crate's tests use from this one: the fakes and helpers under `any(test, feature = "test-support")`.
 # A binary built with it refuses to launch (`launch_refusal`).
@@ -32,7 +27,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # The pixel type decoders fill (`pixels::Rgba8`): Slint's `Rgba8Pixel`, already in the lockfile.
 rgb = "0.8"
 blake3 = "1"
-base64 = "0.22"
 velopack = "=1.2.161"
 # The test-support fakes' temp folders (`AppState::open`'s data home, `sync::TestHooks`' Trash) off the Mac too, where
 # it is no normal dependency.
@@ -67,5 +61,3 @@ rfd = { version = "0.17.2", default-features = false }
 notrino-core = { path = "../notrino-core", features = ["test-seams"] }
 tempfile = "3"
 proptest = "1"
-# Writes large test pictures a row at a time; the `image` crate's, already in the lockfile.
-png = "0.18"

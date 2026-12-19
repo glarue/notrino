@@ -991,7 +991,7 @@ impl Compose {
 }
 
 /// Takes out of `pictures` one of each picture in `saved` (pictures a save wrote into a note).
-pub(crate) fn drop_saved(pictures: &mut Vec<PictureSource>, saved: &[PictureSource]) {
+pub fn drop_saved(pictures: &mut Vec<PictureSource>, saved: &[PictureSource]) {
     for p in saved {
         if let Some(i) = pictures.iter().position(|q| q == p) {
             pictures.remove(i);

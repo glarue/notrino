@@ -2,6 +2,8 @@
 //! update may apply at launch. This is the part without UI or network: the feed is read through a [`Backend`].
 use std::time::{Duration, SystemTime};
 
+pub mod ctl;
+pub mod mover;
 pub mod place;
 pub mod record;
 pub mod velo;

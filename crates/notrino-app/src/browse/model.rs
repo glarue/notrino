@@ -225,7 +225,7 @@ pub struct Row {
 }
 
 impl Row {
-    pub(super) fn new(kind: RowKind, key: impl Into<String>, title: impl Into<String>) -> Row {
+    pub fn new(kind: RowKind, key: impl Into<String>, title: impl Into<String>) -> Row {
         Row {
             kind,
             key: key.into(),
@@ -343,7 +343,7 @@ pub struct PageModel {
     /// The notes whose delete is done (`trashed`), by key: kept off the page until a load no longer lists them.
     trashed: HashSet<String>,
     /// How many times the notes were read for matches (tests).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     scans: std::cell::Cell<usize>,
 }
 
@@ -367,7 +367,7 @@ impl PageModel {
             cloud_sizes: HashMap::new(),
             hidden: HashSet::new(),
             trashed: HashSet::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             scans: Default::default(),
         }
     }
@@ -1395,7 +1395,7 @@ impl PageModel {
     }
 
     fn find_matches(&self) -> Vec<usize> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.scans.set(self.scans.get() + 1);
         let q = self.find.as_str();
         (0..self.rows.len())

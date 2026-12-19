@@ -71,6 +71,27 @@ mod tests {
         assert_ne!(APP_NAME, "jot");
     }
 
+    /// The app's version comes from the app crate, passed in (`UpdateCtl::new`, `velo::note_launch_apply`).
+    #[test]
+    fn the_shared_crate_never_reads_its_own_version() {
+        fn scan(dir: &std::path::Path, hits: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    scan(&p, hits);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    if text.contains(concat!("CARGO_PKG_", "VERSION")) {
+                        hits.push(p.display().to_string());
+                    }
+                }
+            }
+        }
+        let mut hits = Vec::new();
+        scan(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut hits);
+        assert!(hits.is_empty(), "{hits:?}");
+    }
+
     #[test]
     fn a_test_support_build_refuses_to_launch() {
         assert_eq!(launch_refusal(false), None);

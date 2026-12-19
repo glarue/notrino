@@ -8,7 +8,8 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-pub use notrino_core::seams::{BOUND, STALL};
+pub use notrino_core::seams::BOUND;
+use notrino_core::seams::STALL;
 
 /// How long a stall is kept while the call hasn't returned: `STALL` when measuring, else `BOUND`.
 fn kept() -> Duration {

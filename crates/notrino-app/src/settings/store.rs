@@ -488,15 +488,29 @@ fn mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// A settings file changed by hand: this file's tests use it, and so do the Slint app's settings window tests.
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures {
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    /// Writes `p` and sets its mtime 2 s ahead, so the change is seen whatever the file system's mtime granularity.
+    pub fn write_later(p: &Path, text: &str) {
+        std::fs::write(p, text).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(2)).unwrap();
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::fixtures::write_later;
     use super::*;
     use crate::theme::color::Rgba;
     use notrino_core::Settings;
     use std::cell::RefCell;
     use std::path::Path;
     use std::rc::Rc;
-    use std::time::{Duration, SystemTime};
     use tempfile::tempdir;
 
     type Log = Rc<RefCell<Vec<String>>>;
@@ -574,13 +588,6 @@ pub(crate) mod tests {
         let o = os.clone();
         let (st, log) = store_with(dir, move |l| Box::new(OsFake(Rec(l), o)));
         (st, os, log)
-    }
-
-    /// Writes `p` and sets its mtime 2 s ahead, so the change is seen whatever the file system's mtime granularity.
-    pub(crate) fn write_later(p: &Path, text: &str) {
-        std::fs::write(p, text).unwrap();
-        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
-        f.set_modified(SystemTime::now() + Duration::from_secs(2)).unwrap();
     }
 
     #[test]

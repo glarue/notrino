@@ -347,7 +347,7 @@ fn a_picture_in_the_cloud_arrives_with_the_placeholder_size() {
     st.store.set_stand_in_check(Arc::new(|abs: &Path| abs.ends_with("s.png")));
     let data = load(&st, Page::Day(day(5)));
     let path = st.store.root().join("n.assets").join("s.png");
-    let px = crate::panel::column_ctl::PLACEHOLDER_PX;
+    let px = crate::panel::picture_lines::PLACEHOLDER_PX;
     let pic = Item::Picture(Picture { path, px, stored_w: None, label: "shot".into(), in_cloud: true });
     assert_eq!(texts(&data.notes[0].items), [line("a"), pic, line("b")]);
 }

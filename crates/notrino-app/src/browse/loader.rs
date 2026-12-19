@@ -24,7 +24,7 @@ use super::nav::Page;
 use crate::appstate::AppState;
 use crate::error::{AppError, Cause, Op};
 use crate::linkpick::{self, PickRow, Sources};
-use crate::panel::column_ctl::{label, picture_of, PLACEHOLDER_PX};
+use crate::panel::picture_lines::{label, picture_of, PLACEHOLDER_PX};
 use crate::platform::Permission;
 use crate::service::{NoteSummaryDto, SearchHitDto, TagCountDto};
 
@@ -202,7 +202,7 @@ impl Loader {
 
     /// A loader that serves each request inside `request`, on the caller's thread: for tests only, as the app's main
     /// thread never loads a page.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn inline(st: Arc<AppState>, preview: impl Fn(&Path) + 'static, deliver: impl Fn(Reply) + 'static) -> Loader {
         let picks = RefCell::new(None);
         Loader { send: Box::new(move |r| serve(&st, r, &picks, &preview, &deliver)), close: Box::new(|| {}) }
@@ -283,7 +283,7 @@ fn rename_counts(st: &AppState, old: &str, new_key: &str) -> Result<(usize, usiz
 
 /// The notes `page` lists in full (a search: every match; else its `page_query`; none for a page without one), newest
 /// first, on the project set as last read (`projects::current`). Read under `with_reader`.
-pub(crate) fn page_refs(st: &AppState, page: &Page, today: NaiveDate) -> Result<Vec<NoteRef>, AppError> {
+pub fn page_refs(st: &AppState, page: &Page, today: NaiveDate) -> Result<Vec<NoteRef>, AppError> {
     let set = crate::projects::current(st);
     st.with_reader(|ix| match page {
         Page::Search(q) => ix.search_refs(q, &SearchContext { today, projects: set.rules.clone() }),
@@ -299,7 +299,7 @@ pub(crate) fn bulk_counts(st: &AppState, page: &Page, today: NaiveDate) -> Resul
     Ok(BulkCounts { total: notes.len(), tags: tags.iter().map(Into::into).collect() })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// How many times the link picker's sources were loaded on this thread.
     static SOURCE_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -309,7 +309,7 @@ thread_local! {
 
 /// `linkpick::load_sources`; in tests counted, and failing when `SOURCES_FAIL` says so.
 fn load_sources(st: &AppState) -> Result<Sources, AppError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     {
         SOURCE_LOADS.with(|n| n.set(n.get() + 1));
         if SOURCES_FAIL.with(std::cell::Cell::get) {
@@ -340,7 +340,7 @@ fn pick_rows(st: &AppState, picks: &Picks, link: u64, query: &str, today: NaiveD
 /// never waits for one that won't come (and never calls a broken load a stalled folder).
 fn loaded<T>(load: impl FnOnce() -> Result<T, AppError>) -> Result<T, AppError> {
     let r = catch_unwind(AssertUnwindSafe(|| {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if PANIC_NEXT.with(|p| p.replace(false)) {
             panic!("an injected panic in a page load (expected)");
         }
@@ -353,7 +353,7 @@ fn loaded<T>(load: impl FnOnce() -> Result<T, AppError>) -> Result<T, AppError> 
     r
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// The next page, sidebar or note load on this thread panics.
     static PANIC_NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -744,7 +744,7 @@ fn unread(ix: &Index, notes: Vec<PageNote>) -> Result<Vec<Unread>, IndexError> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// How many times a page load on this thread read Obsidian's attachment folder.
     static ATTACHMENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -772,10 +772,10 @@ impl<'a> Pictures<'a> {
         // Each picture's size as its one header read gave it: a second read could fail after the first passed.
         let sizes = RefCell::new(HashMap::new());
         let classify = |line: &str| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             let unread = self.attachments.get().is_none();
             let found = picture_of(self.store.root(), rel, line, &self.attachments, &|p| self.store.is_stand_in(p));
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             if unread && self.attachments.get().is_some() {
                 ATTACHMENT_READS.with(|r| r.set(r.get() + 1));
             }

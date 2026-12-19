@@ -267,10 +267,10 @@ mod mac {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 // Off macOS only the settings' and the app's tests use them, not all of them.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) mod fakes {
+pub mod fakes {
     use super::MoveOps;
     use std::cell::{Cell, RefCell};
     use std::fs;
@@ -279,12 +279,12 @@ pub(crate) mod fakes {
     use tempfile::TempDir;
 
     /// Where the fakes keep a quarantined download.
-    pub(crate) const DOWNLOADS: &str = "/Users/someone/Downloads/Nōtrino.app";
+    pub const DOWNLOADS: &str = "/Users/someone/Downloads/Nōtrino.app";
     /// Gatekeeper's read-only copy of it, as the app sees its own bundle: never copied from.
-    pub(crate) const TRANSLOCATED: &str = "/private/var/folders/xy/T/AppTranslocation/0A1B/d/Nōtrino.app";
+    pub const TRANSLOCATED: &str = "/private/var/folders/xy/T/AppTranslocation/0A1B/d/Nōtrino.app";
     /// The app on the mounted DMG.
-    pub(crate) const ON_DMG: &str = "/Volumes/Nōtrino/Nōtrino.app";
-    pub(crate) const IN_APPLICATIONS: &str = "/Applications/Nōtrino.app";
+    pub const ON_DMG: &str = "/Volumes/Nōtrino/Nōtrino.app";
+    pub const IN_APPLICATIONS: &str = "/Applications/Nōtrino.app";
     pub(crate) const HOME_APPLICATIONS: &str = "/Users/someone/Applications";
 
     /// A `MoveOps` over a temp dir: each absolute path it is given is that path under the dir (`at`), where it copies,
@@ -292,7 +292,7 @@ pub(crate) mod fakes {
     /// `Contents/Info.plist` says which one it is (`put`, `app`). The download and the DMG's app are there from the
     /// start, and `/Applications` too, empty; `~/Applications` isn't. It logs each change, and each question to the user,
     /// in order; a change whose log line starts with what `fail_on` gave fails (a copy leaves a partial one behind).
-    pub(crate) struct FakeOps {
+    pub struct FakeOps {
         pub(crate) dir: TempDir,
         pub(crate) applications_writable: Cell<bool>,
         /// What `confirm_replace` answers.
@@ -302,7 +302,8 @@ pub(crate) mod fakes {
     }
 
     impl FakeOps {
-        pub(crate) fn new() -> FakeOps {
+        #[allow(clippy::new_without_default, reason = "each makes a temp folder of its own: no default to share")]
+        pub fn new() -> FakeOps {
             let ops = FakeOps {
                 dir: tempfile::tempdir().unwrap(),
                 applications_writable: Cell::new(true),
@@ -330,11 +331,12 @@ pub(crate) mod fakes {
         }
 
         /// Which app is at `p`, if one is.
-        pub(crate) fn app(&self, p: &str) -> Option<String> {
+        pub fn app(&self, p: &str) -> Option<String> {
             fs::read_to_string(self.at(p).join("Contents/Info.plist")).ok()
         }
 
         /// The names in the folder `p`, sorted; hidden ones too.
+        #[cfg(test)]
         pub(crate) fn names(&self, p: &str) -> Vec<String> {
             let names = fs::read_dir(self.at(p)).map(|d| d.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect());
             let mut v: Vec<String> = names.unwrap_or_default();
@@ -343,28 +345,32 @@ pub(crate) mod fakes {
         }
 
         /// Which apps are in the Trash, by what they say, sorted.
+        #[cfg(test)]
         pub(crate) fn trashed(&self) -> Vec<String> {
             let mut v: Vec<String> = self.names("/Trash").iter().filter_map(|n| self.app(&format!("/Trash/{n}"))).collect();
             v.sort();
             v
         }
 
+        #[cfg(test)]
         pub(crate) fn log(&self) -> Vec<String> {
             self.log.borrow().clone()
         }
 
         /// From now on, each change whose log line starts with `call` ("copy", "rename /Applications/Nōtrino.app")
         /// fails.
-        pub(crate) fn fail_on(&self, call: &str) {
+        pub fn fail_on(&self, call: &str) {
             self.fail.replace(Some(call.to_owned()));
         }
 
         /// From now on, nothing fails.
+        #[cfg(test)]
         pub(crate) fn succeed(&self) {
             self.fail.replace(None);
         }
 
         /// Each file under `p`, by its path there, with what it holds, sorted: to tell an app's bytes unchanged.
+        #[cfg(test)]
         pub(crate) fn tree(&self, p: &str) -> Vec<(String, String)> {
             fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
                 for e in fs::read_dir(dir).unwrap() {
