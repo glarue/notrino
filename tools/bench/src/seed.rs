@@ -1,4 +1,4 @@
-//! `seed`: a notes folder for a bench run. The same count gives the same notes, by the same names.
+//! `seed`: a notes folder for a bench run. The same count gives the same names and bodies (each note's id is new).
 use chrono::{DateTime, TimeDelta};
 use notrino_core::store::{NoteStore, StoreError};
 use std::io;

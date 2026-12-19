@@ -1418,6 +1418,11 @@ mod tests {
         assert_eq!(find_after(&log, "frame", 0), Some(10));
         assert_eq!(find_after(&log, "frame", 11), None);
         assert_eq!(with_events(&log, |evs| evs.len()), 3);
+        // The app finishes the torn line: the next read has it whole, so it was never consumed half-written.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        std::io::Write::write_all(&mut f, b"me\",\"t_us\":12}\n").unwrap();
+        assert_eq!(find_after(&log, "frame", 11), Some(12));
+        assert_eq!(with_events(&log, |evs| evs.len()), 4);
     }
 
     #[test]
