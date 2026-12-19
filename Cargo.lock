@@ -3630,6 +3630,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "notrino-bench"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "core-graphics",
+ "libc",
+ "notrino-core",
+ "serde_json",
+ "tempfile",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "notrino-core"
 version = "0.1.1"
 dependencies = [

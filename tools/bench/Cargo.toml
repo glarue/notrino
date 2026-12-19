@@ -1,0 +1,38 @@
+[package]
+name = "notrino-bench"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+description = "Benchmark harness: drives the app's panel in a sandbox through its trace (NOTRINO_TRACE=1), measures it, and seeds a notes folder."
+publish = false
+
+[dependencies]
+serde_json = "1"
+notrino-core = { path = "../../crates/notrino-core" }
+chrono = "0.4"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# elcapitan: CGEventPostToPid.
+core-graphics = { version = "0.23", features = ["elcapitan"] }
+libc = "0.2"
+
+# Windows: SendInput, GetProcessTimes/GetProcessMemoryInfo, PDH (GPU memory), and the `--run` orchestration.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Performance",
+    "Win32_System_Power",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+tempfile = "3"

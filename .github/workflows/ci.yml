@@ -33,6 +33,7 @@ jobs:
       - run: cargo test -p notrino-app
       - run: cargo test -p notrino
       - run: cargo check -p notrino --features bench
+      - run: cargo test -p notrino-bench
   cross:
     # Windows and Linux: build and unit tests only. Never for a release: release.yml calls this workflow for a tag.
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
@@ -52,3 +53,6 @@ jobs:
       - run: cargo test -p notrino-core
       - run: cargo test -p notrino-app
       - run: cargo test -p notrino
+      # The harness has no Linux backend: only Windows builds it here.
+      - if: runner.os == 'Windows'
+        run: cargo build -p notrino-bench

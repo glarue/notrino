@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/notrino-core", "crates/notrino-app", "crates/notrino"]
+members = ["crates/notrino-core", "crates/notrino-app", "crates/notrino", "tools/bench"]
 exclude = ["vendor/i-slint-backend-winit", "vendor/i-slint-core"]
 
 # Proc-macro dylibs: with a MACOSX_DEPLOYMENT_TARGET of 14.0 or so,
