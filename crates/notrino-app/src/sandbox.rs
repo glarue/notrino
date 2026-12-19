@@ -8,7 +8,9 @@
 //! requires, sends every trash (`SyncHooks::trash`) into that folder instead of the OS Trash. A release build with
 //! either set refuses to start, so the packaged app is never half-sandboxed. Without either, nothing changes, except in
 //! a bench build (the `bench` feature: optimized, for hand checks and timing runs), which refuses to start without
-//! them, and with them runs every check a debug build runs.
+//! them, and with them runs every check a debug build runs. On Windows `NOTRINO_HOME` stands for `HOME` and `TEMP` and
+//! `TMP` for `TMPDIR`, and `<dir>` is a folder of its own strictly below the system's `LocalAppData\Temp` that neither
+//! is nor holds the account's profile folder (`windows_rules`).
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -41,7 +43,8 @@ pub enum Build {
     Bench,
 }
 
-/// The process env the guard looks at, each as `var_os` reads it (`None` when unset).
+/// The process env the guard looks at, each as `var_os` reads it (`None` when unset). On Windows (`process_env`)
+/// `home` is `NOTRINO_HOME`, `tmpdir` is `TEMP`, `tmp` is `TMP`, and `cf_home` is unused.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Env {
     pub sandbox: Option<OsString>,
@@ -49,6 +52,8 @@ pub struct Env {
     pub home: Option<OsString>,
     pub cf_home: Option<OsString>,
     pub tmpdir: Option<OsString>,
+    /// Windows' `TMP` (its `TEMP` is `tmpdir`); unused on unix.
+    pub tmp: Option<OsString>,
     /// `NOTRINO_RECORD_GESTURES`, a folder the gesture recorder writes to (empty is off).
     pub record_gestures: Option<OsString>,
 }
@@ -64,7 +69,8 @@ pub struct Places {
     pub default_root: PathBuf,
     pub last_good_root: Option<PathBuf>,
     pub bundle: Option<PathBuf>,
-    /// The account's own home, from the user database (`getpwuid_r`), not `HOME` (which the sandbox sets).
+    /// The account's own home, from the user database (`getpwuid_r`), not `HOME` (which the sandbox sets); on Windows
+    /// the system's profile folder (`places::system_home_dir`), not `NOTRINO_HOME`.
     pub account_home: Option<PathBuf>,
 }
 
@@ -86,7 +92,8 @@ pub enum Verdict {
 /// inside the sandbox (canonical; a path not made yet is judged by its deepest existing ancestor, so a link inside that
 /// points outside fails), and `HOME` isn't the account's home by another name; there is no bundle; and the settings
 /// were readable, with both shortcuts empty, precapture, the screenshot default and OCR off, and no hide on click-away.
-/// Err names the first escape. `loaded` is `settings_or_last_good`'s (settings, unreadable).
+/// Err names the first escape. `loaded` is `settings_or_last_good`'s (settings, unreadable). On Windows the env steps
+/// are `windows_rules::check_env`'s.
 pub fn check(env: &Env, places: &Places, loaded: &(Settings, bool), build: Build) -> Result<Verdict, String> {
     let Some(sandbox) = check_env(env, places.account_home.as_deref(), build)? else { return Ok(Verdict::Off) };
     check_paths(&sandbox, places)?;
@@ -141,6 +148,7 @@ fn asked(env: &Env, build: Build) -> Result<bool, String> {
 /// `check`'s env steps, with the account's home (`Places::account_home`): nothing on disk is read, only the sandbox's
 /// own paths and the account home's folders are looked at, so `decide_with` runs it before it builds the places
 /// (which, with `HOME` empty or a sandbox that holds the real home, would be the real home's).
+#[cfg(unix)]
 fn check_env(env: &Env, account_home: Option<&Path>, build: Build) -> Result<Option<Sandbox>, String> {
     if !asked(env, build)? {
         return Ok(None);
@@ -194,10 +202,12 @@ fn sandbox_dir(dir: &OsStr) -> Result<PathBuf, String> {
 /// Where macOS names its own volumes again (`/System/Volumes/Data` is the data volume that `/Users`, `/private` and
 /// the rest are firmlinked to): `canonicalize` keeps these names, so `/System/Volumes/Data/Users/<me>` is the home
 /// under a path that doesn't start with it.
+#[cfg(unix)]
 const SYSTEM_VOLUMES: &str = "/System/Volumes";
 
 /// The folders a sandbox may be made in, as canonical paths: where `mktemp -d` makes one (`TMPDIR`'s
 /// `/private/var/folders/…`, else `/private/tmp`). A sandbox is a folder strictly below one of them.
+#[cfg(unix)]
 const TEMP_ROOTS: [&str; 2] = ["/private/var/folders", "/private/tmp"];
 
 /// Err unless the sandbox `dir` (canonical) is a folder of its own in a temp folder (`TEMP_ROOTS`, strictly below one).
@@ -205,6 +215,7 @@ const TEMP_ROOTS: [&str; 2] = ["/private/var/folders", "/private/tmp"];
 /// list in full (`/System`, `/.nofollow/…`, `/System/Volumes/Data/…`). `/`, a first folder whose name starts with `.`
 /// (`/.nofollow`, `/.vol`, `/.resolve`: the system's other ways in) and `/System/Volumes` are refused first, with
 /// their own reasons.
+#[cfg(unix)]
 fn in_a_temp_folder(dir: &Path) -> Result<(), String> {
     if dir.parent().is_none() {
         return Err(format!("{SANDBOX} is {} (it would hold everything)", dir.display()));
@@ -232,6 +243,7 @@ fn in_a_temp_folder(dir: &Path) -> Result<(), String> {
 /// nor is inside it, by path (letter case folded too, so a case-insensitive volume can only refuse more) or by identity
 /// (`holders`, of each: a firmlink or a mount's other name). Err for any of those, or when the home is unknown: in such
 /// a sandbox `HOME` could be the real home, or a folder of it, and every later check would pass.
+#[cfg(unix)]
 fn apart_from_the_account(dir: &Path, account: Option<&Path>) -> Result<PathBuf, String> {
     let Some(account) = account else {
         return Err(format!("the account's home can't be found, so {SANDBOX} can't be told apart from it"));
@@ -256,6 +268,7 @@ fn folded(p: &Path) -> PathBuf {
 
 /// A folder's identity, its device and inode: the same under any name that reaches it (a firmlink, a mount's other
 /// path), where `canonicalize` may give each name its own path.
+#[cfg(unix)]
 type Ident = (u64, u64);
 
 /// `p`'s identity (`Ident`), following links; `None` when nothing is there or it can't be looked at.
@@ -265,13 +278,8 @@ fn ident(p: &Path) -> Option<Ident> {
     std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()))
 }
 
-/// No identities off unix: nothing matches (a sandbox there is refused for an unknown account home anyway).
-#[cfg(not(unix))]
-fn ident(_p: &Path) -> Option<Ident> {
-    None
-}
-
 /// Whether `a` and `b` are one folder by identity; false when either can't be looked at.
+#[cfg(unix)]
 fn same_folder(a: &Path, b: &Path) -> bool {
     ident(a).is_some_and(|i| ident(b) == Some(i))
 }
@@ -279,6 +287,7 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 /// The identities of `home` (resolved) and every folder that holds it, up to `/`: each of its ancestors that exists,
 /// by name, and from the deepest that exists its `..`, `../..` and on, the folders it is really in whatever its path
 /// says.
+#[cfg(unix)]
 fn holders(home: &Path) -> Vec<Ident> {
     let mut out: Vec<Ident> = home.ancestors().filter_map(ident).collect();
     let Some(start) = home.ancestors().find(|a| ident(a).is_some()) else { return out };
@@ -324,10 +333,310 @@ fn account_home() -> Option<PathBuf> {
     }
 }
 
-/// No user database: unknown, which a sandbox refuses.
-#[cfg(not(unix))]
+/// `check_env` on Windows: its rules (`windows_rules::check_env`), with the system's temp root (`temp_root`).
+#[cfg(windows)]
+fn check_env(env: &Env, account_home: Option<&Path>, build: Build) -> Result<Option<Sandbox>, String> {
+    windows_rules::check_env(env, account_home, build, temp_root)
+}
+
+/// The folder a Windows sandbox is made in: the system's `LocalAppData\Temp` (`places::system_data_local_dir`, the
+/// known folder, whatever `NOTRINO_HOME`, `TEMP` or `TMP` say), canonical. Err when the system names none (or a
+/// relative one) or it can't be resolved.
+#[cfg(windows)]
+fn temp_root() -> Result<PathBuf, String> {
+    let Some(local) = notrino_core::places::system_data_local_dir().filter(|l| l.is_absolute()) else {
+        return Err(format!("the system's LocalAppData folder can't be found, so {SANDBOX} can't be placed"));
+    };
+    let root = local.join("Temp");
+    std::fs::canonicalize(&root).map_err(|e| format!("the system's temp folder ({}) can't be resolved: {e}", root.display()))
+}
+
+/// The account's home on Windows: its profile folder, from the system (`places::system_home_dir`), whatever
+/// `NOTRINO_HOME` says; `None` when unknown, which a sandbox refuses.
+#[cfg(windows)]
 fn account_home() -> Option<PathBuf> {
-    None
+    notrino_core::places::system_home_dir()
+}
+
+/// The guard's env steps on Windows, where `HOME`, `CFFIXED_USER_HOME` and `TMPDIR` don't move the app's folders and
+/// `NOTRINO_HOME`, `TEMP` and `TMP` do. Where they look (the account's home, the temp root) is given, so they are built
+/// for tests on every system and checked there too; only Windows runs them.
+#[cfg(any(windows, test))]
+mod windows_rules {
+    use std::path::{Path, PathBuf};
+
+    use notrino_core::places::HOME_OVERRIDE;
+
+    use super::{asked, folded, inside, resolve, sandbox_dir, show, Build, Env, Sandbox, RECORD_GESTURES, SANDBOX, TRASH_DIR};
+
+    /// `check_env` on Windows: `None` when neither variable is set. Otherwise, in order: this isn't a release build;
+    /// both are set; `NOTRINO_HOME` (`env.home`) is non-empty and absolute (else the app's folders are the account's
+    /// real ones), and `TEMP` (`env.tmpdir`) and `TMP` (`env.tmp`) are set; the sandbox (canonical) is strictly below
+    /// `temp_root()` (`in_a_temp_folder`), which is asked only then; it neither is nor holds the account's home
+    /// (`apart_from_the_account`); `NOTRINO_HOME`, `TEMP`, `TMP`, the trash folder and a gesture folder are inside it,
+    /// and `NOTRINO_HOME` isn't the account's home. Nothing on disk is read: only the sandbox's own paths, the temp root
+    /// and the account's home are looked at.
+    pub(super) fn check_env(
+        env: &Env,
+        account_home: Option<&Path>,
+        build: Build,
+        temp_root: impl FnOnce() -> Result<PathBuf, String>,
+    ) -> Result<Option<Sandbox>, String> {
+        if !asked(env, build)? {
+            return Ok(None);
+        }
+        if build == Build::Release {
+            return Err(format!("{SANDBOX} and {TRASH_DIR} are for debug builds, and this is a release build"));
+        }
+        let Some(dir) = &env.sandbox else { return Err(format!("{TRASH_DIR} is set without {SANDBOX}")) };
+        let Some(trash) = &env.trash_dir else { return Err(format!("{SANDBOX} is set without {TRASH_DIR}")) };
+        let home = match &env.home {
+            Some(h) if Path::new(h).is_absolute() => h,
+            unusable => {
+                let why = match unusable {
+                    None => "isn't set".to_string(),
+                    Some(h) if h.is_empty() => "is empty".into(),
+                    Some(h) => format!("({}) isn't absolute", show(h)),
+                };
+                return Err(format!("{HOME_OVERRIDE} {why}: the app would use the account's real folders"));
+            }
+        };
+        let Some(temp) = &env.tmpdir else { return Err("TEMP isn't set".into()) };
+        let Some(tmp) = &env.tmp else { return Err("TMP isn't set".into()) };
+        let dir = sandbox_dir(dir)?;
+        in_a_temp_folder(&dir, &temp_root()?)?;
+        let account = apart_from_the_account(&dir, account_home)?;
+        let home_at = inside(HOME_OVERRIDE, Path::new(home), &dir)?;
+        if folded(&home_at) == folded(&account) {
+            return Err(format!("{HOME_OVERRIDE} ({}) is the account's home ({})", show(home), account.display()));
+        }
+        inside("TEMP", Path::new(temp), &dir)?;
+        inside("TMP", Path::new(tmp), &dir)?;
+        let trash = inside(TRASH_DIR, Path::new(trash), &dir)?;
+        if let Some(g) = env.record_gestures.as_ref().filter(|g| !g.is_empty()) {
+            inside(RECORD_GESTURES, Path::new(g), &dir)?;
+        }
+        Ok(Some(Sandbox { dir, trash }))
+    }
+
+    /// Err unless the sandbox `dir` is a folder of its own in the temp root `root` (both canonical): strictly below
+    /// it, by whole names in exact case. Both come from the same resolver, which names a folder one way, so a
+    /// difference in case is another folder (Windows can make a folder case-sensitive), and refuses.
+    pub(super) fn in_a_temp_folder(dir: &Path, root: &Path) -> Result<(), String> {
+        if dir.starts_with(root) && dir != root {
+            return Ok(());
+        }
+        Err(format!(
+            "{SANDBOX} ({}) isn't a folder of its own under {} (the system's temp folder, where a sandbox is made)",
+            dir.display(),
+            root.display()
+        ))
+    }
+
+    /// The account's home `account`, resolved, when the sandbox `dir` (canonical) neither is nor holds it, by path
+    /// (letter case folded too, so it can only refuse more). Inside it is allowed: Windows keeps its temp folder there,
+    /// and `in_a_temp_folder` has already pinned where in it. No identities: Windows has no firmlinks, and
+    /// `canonicalize` resolves junctions and links. Err for either, or when the home is unknown.
+    pub(super) fn apart_from_the_account(dir: &Path, account: Option<&Path>) -> Result<PathBuf, String> {
+        let Some(account) = account else {
+            return Err(format!("the account's home can't be found, so {SANDBOX} can't be told apart from it"));
+        };
+        let home = resolve(account).map_err(|why| format!("the account's home ({}) {why}", account.display()))?;
+        if is_or_holds(dir, &home) {
+            return Err(format!("{SANDBOX} ({}) is or holds the account's home ({})", dir.display(), home.display()));
+        }
+        Ok(home)
+    }
+
+    /// Whether the folder `dir` is or holds `home`, by whole names, as named or with letter case folded.
+    fn is_or_holds(dir: &Path, home: &Path) -> bool {
+        home.starts_with(dir) || folded(home).starts_with(folded(dir))
+    }
+
+    /// The rules on any system, with a stand-in temp root and account home laid out as Windows lays them out.
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+
+        /// A stand-in account home `me` holding a stand-in temp root `me/AppData/Local/Temp` (`root`, canonical), a
+        /// sandbox `sb` below it with `home`, `tmp` and `trash` made, and the env all inside the sandbox.
+        struct Rig {
+            top: tempfile::TempDir,
+            me: PathBuf,
+            root: PathBuf,
+            sb: PathBuf,
+            env: Env,
+        }
+
+        impl Rig {
+            /// `check_env` in a debug build: the sandbox and the trash folder it passed (canonical), or why not.
+            fn check(&self) -> Result<Option<(PathBuf, PathBuf)>, String> {
+                check_env(&self.env, Some(&self.me), Build::Debug, || Ok(self.root.clone())).map(|s| s.map(|s| (s.dir, s.trash)))
+            }
+
+            fn refused(&self) -> String {
+                self.check().expect_err("refused")
+            }
+        }
+
+        fn rig() -> Rig {
+            let top = tempfile::tempdir().unwrap();
+            let me = top.path().join("me");
+            let root = me.join("AppData").join("Local").join("Temp");
+            let sb = root.join("sb");
+            for d in ["home", "tmp", "trash"] {
+                fs::create_dir_all(sb.join(d)).unwrap();
+            }
+            let env = Env {
+                sandbox: Some(sb.clone().into()),
+                trash_dir: Some(sb.join("trash").into()),
+                home: Some(sb.join("home").into()),
+                cf_home: None,
+                tmpdir: Some(sb.join("tmp").into()),
+                tmp: Some(sb.join("tmp").into()),
+                record_gestures: None,
+            };
+            let root = fs::canonicalize(root).unwrap();
+            Rig { top, me, root, sb, env }
+        }
+
+        /// The reason a refusal gives; panics on a pass.
+        fn why(v: Result<Option<Sandbox>, String>) -> String {
+            match v {
+                Err(why) => why,
+                Ok(s) => panic!("passed: {:?}", s.map(|s| s.dir)),
+            }
+        }
+
+        #[test]
+        fn a_sandbox_below_the_temp_root_passes() {
+            // Inside the account's home, where Windows keeps its temp folder: allowed.
+            let mut r = rig();
+            let sb = fs::canonicalize(&r.sb).unwrap();
+            assert_eq!(r.check(), Ok(Some((sb.clone(), sb.join("trash")))));
+            r.env.record_gestures = Some(r.sb.join("gestures").into());
+            assert_eq!(r.check(), Ok(Some((sb.clone(), sb.join("trash")))), "with a gesture folder inside");
+            let bench = check_env(&r.env, Some(&r.me), Build::Bench, || Ok(r.root.clone()));
+            assert!(matches!(bench, Ok(Some(_))), "a bench build too");
+        }
+
+        #[test]
+        fn a_sandbox_not_strictly_below_the_temp_root_is_refused() {
+            // The env stays in the rig's sandbox: only where the sandbox is refuses.
+            let mut r = rig();
+            let beside = r.me.join("AppData").join("Local").join("Temp2").join("sb");
+            let elsewhere = r.top.path().join("elsewhere");
+            for d in [&beside, &elsewhere] {
+                fs::create_dir_all(d).unwrap();
+            }
+            for sandbox in [r.root.clone(), r.root.parent().unwrap().to_path_buf(), r.me.clone(), beside, elsewhere] {
+                r.env.sandbox = Some(sandbox.clone().into());
+                let why = r.refused();
+                assert!(why.starts_with(SANDBOX) && why.contains("isn't a folder of its own under"), "{}: {why}", sandbox.display());
+            }
+        }
+
+        #[test]
+        fn the_temp_root_is_matched_by_whole_names_in_exact_case() {
+            let root = Path::new("/Users/me/AppData/Local/Temp");
+            assert_eq!(in_a_temp_folder(&root.join("sb"), root), Ok(()));
+            assert_eq!(in_a_temp_folder(&root.join("sb").join("deeper"), root), Ok(()));
+            let out = [
+                "/Users/me/AppData/Local/Temp",
+                "/Users/me/AppData/Local",
+                "/Users/me/AppData/Local/Temp2/sb",
+                "/Users/me/AppData/Local/temp/sb",
+                "/Users/me",
+                "/",
+            ];
+            for dir in out {
+                assert!(in_a_temp_folder(Path::new(dir), root).is_err(), "{dir}");
+            }
+        }
+
+        #[test]
+        fn the_account_home_is_matched_by_whole_names_in_any_case() {
+            let home = Path::new("/Users/Me");
+            for dir in ["/Users/Me", "/users/me", "/USERS", "/"] {
+                assert!(is_or_holds(Path::new(dir), home), "{dir} is or holds it");
+            }
+            for dir in ["/Users/Me/AppData/Local/Temp/sb", "/users/me/appdata", "/Users/Me2", "/Users/Other"] {
+                assert!(!is_or_holds(Path::new(dir), home), "{dir} neither is nor holds it");
+            }
+        }
+
+        #[test]
+        fn a_sandbox_that_is_or_holds_the_account_home_is_refused() {
+            let mut r = rig();
+            r.me = r.sb.clone();
+            assert!(r.refused().contains("is or holds the account's home"), "{}", r.refused());
+            fs::create_dir(r.sb.join("me")).unwrap();
+            r.me = r.sb.join("me");
+            assert!(r.refused().contains("is or holds the account's home"), "a folder down: {}", r.refused());
+            // In other letter case: the same folder where names fold, as on Windows, and refused wherever they don't.
+            r.me = PathBuf::from(fs::canonicalize(&r.sb).unwrap().to_string_lossy().to_uppercase());
+            assert!(r.refused().contains("is or holds the account's home"), "other case: {}", r.refused());
+        }
+
+        #[test]
+        fn an_unknown_account_home_is_refused() {
+            let r = rig();
+            let sb = fs::canonicalize(&r.sb).unwrap();
+            let unknown = why(check_env(&r.env, None, Build::Debug, || Ok(r.root.clone())));
+            assert!(unknown.contains("account's home can't be found"), "{unknown}");
+            let empty = apart_from_the_account(&sb, Some(Path::new(""))).expect_err("an empty home");
+            assert!(empty.contains("account's home"), "{empty}");
+        }
+
+        /// Breaks one variable of the rig's env, given a folder outside the sandbox.
+        type Break = fn(&mut Env, &Path);
+
+        #[test]
+        fn each_variable_unset_empty_relative_or_outside_is_refused() {
+            let out = tempfile::tempdir().unwrap();
+            let cases: [(&str, Break); 15] = [
+                (SANDBOX, |e, _| e.sandbox = Some("".into())),
+                (SANDBOX, |e, _| e.sandbox = Some("sb".into())),
+                (HOME_OVERRIDE, |e, _| e.home = None),
+                (HOME_OVERRIDE, |e, _| e.home = Some("".into())),
+                (HOME_OVERRIDE, |e, _| e.home = Some("home".into())),
+                (HOME_OVERRIDE, |e, o| e.home = Some(o.into())),
+                ("TEMP", |e, _| e.tmpdir = None),
+                ("TEMP", |e, _| e.tmpdir = Some("".into())),
+                ("TEMP", |e, o| e.tmpdir = Some(o.into())),
+                ("TMP", |e, _| e.tmp = None),
+                ("TMP", |e, _| e.tmp = Some("".into())),
+                ("TMP", |e, _| e.tmp = Some("tmp".into())),
+                ("TMP", |e, o| e.tmp = Some(o.into())),
+                (TRASH_DIR, |e, o| e.trash_dir = Some(o.into())),
+                (RECORD_GESTURES, |e, o| e.record_gestures = Some(o.into())),
+            ];
+            for (i, (name, break_it)) in cases.into_iter().enumerate() {
+                let mut r = rig();
+                break_it(&mut r.env, out.path());
+                let why = r.refused();
+                assert!(why.starts_with(name), "case {i} ({name}): {why}");
+            }
+        }
+
+        #[test]
+        fn the_temp_root_is_looked_up_only_once_the_env_has_passed() {
+            let r = rig();
+            let unlooked = || -> Result<PathBuf, String> { panic!("the temp root was looked up") };
+            assert!(matches!(check_env(&Env::default(), None, Build::Debug, unlooked), Ok(None)), "neither variable: off");
+            let release = why(check_env(&r.env, Some(&r.me), Build::Release, unlooked));
+            assert!(release.contains("release build"), "{release}");
+            let bench = why(check_env(&Env::default(), None, Build::Bench, unlooked));
+            assert!(bench.contains("bench build"), "{bench}");
+            let alone = why(check_env(&Env { sandbox: None, ..r.env.clone() }, Some(&r.me), Build::Debug, unlooked));
+            assert!(alone.contains(SANDBOX), "the trash alone: {alone}");
+            let no_tmp = why(check_env(&Env { tmp: None, ..r.env.clone() }, Some(&r.me), Build::Debug, unlooked));
+            assert!(no_tmp.starts_with("TMP"), "{no_tmp}");
+            let lost = why(check_env(&r.env, Some(&r.me), Build::Debug, || Err("no temp folder here".into())));
+            assert!(lost.contains("no temp folder here"), "{lost}");
+        }
+    }
 }
 
 /// `path` resolved (`resolve`), when that is inside `sandbox` (canonical); else an Err naming it as `what`.
@@ -449,6 +758,7 @@ pub fn enforce_helper(build: Build) {
 }
 
 /// The process env the guard looks at (`Env`).
+#[cfg(unix)]
 fn process_env() -> Env {
     Env {
         sandbox: std::env::var_os(SANDBOX),
@@ -456,6 +766,22 @@ fn process_env() -> Env {
         home: std::env::var_os("HOME"),
         cf_home: std::env::var_os("CFFIXED_USER_HOME"),
         tmpdir: std::env::var_os("TMPDIR"),
+        tmp: None,
+        record_gestures: std::env::var_os(RECORD_GESTURES),
+    }
+}
+
+/// The process env the guard looks at (`Env`), on Windows: `NOTRINO_HOME` (which moves the app's folders, as `HOME`
+/// does on unix) as `home`, `TEMP` as `tmpdir` and `TMP` as `tmp`; no `cf_home`.
+#[cfg(windows)]
+fn process_env() -> Env {
+    Env {
+        sandbox: std::env::var_os(SANDBOX),
+        trash_dir: std::env::var_os(TRASH_DIR),
+        home: std::env::var_os(notrino_core::places::HOME_OVERRIDE),
+        cf_home: None,
+        tmpdir: std::env::var_os("TEMP"),
+        tmp: std::env::var_os("TMP"),
         record_gestures: std::env::var_os(RECORD_GESTURES),
     }
 }
@@ -580,7 +906,8 @@ pub fn launch_hooks(trash: Option<&Path>, os: impl FnOnce() -> Arc<dyn SyncHooks
     }
 }
 
-// macOS only: the guard's temp roots are macOS's (/private/var/folders, /private/tmp), so off the Mac it refuses every sandbox.
+// macOS only: the unix guard's temp roots are macOS's (/private/var/folders, /private/tmp), so on Linux it refuses every
+// sandbox. Windows has its own rules (`windows_rules`, `windows_tests`).
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
@@ -639,6 +966,7 @@ mod tests {
             home: Some(home.clone().into()),
             cf_home: Some(home.clone().into()),
             tmpdir: Some(p.join("tmp").into()),
+            tmp: None,
             record_gestures: None,
         };
         let places = Places {
@@ -1330,5 +1658,105 @@ mod tests {
         assert_eq!(fs::read_dir(bin.path()).unwrap().count(), 0, "the scratch trash is empty");
         assert_eq!(crate::note_actions::waiting(&st), ["2026/11/a.assets/x.png", A]);
         assert!(!d.path().join(A).exists() && !d.path().join("2026/11/a.assets").exists());
+    }
+}
+
+// Windows only: the system's own temp root (`LocalAppData\Temp`) and profile folder, through `check`.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::fs;
+
+    use notrino_core::config::WindowBehavior;
+    use notrino_core::places;
+
+    /// A sandbox under the system's real temp root with `home`, `tmp`, `trash`, `notes` and the config home made, and
+    /// the env, the places (Windows' folders under `home`) and the loaded settings all inside it. The account's home is
+    /// the system's.
+    struct Fixture {
+        _s: tempfile::TempDir,
+        env: Env,
+        places: Places,
+        loaded: (Settings, bool),
+    }
+
+    fn fixture() -> Fixture {
+        let s = tempfile::tempdir_in(places::system_data_local_dir().unwrap().join("Temp")).unwrap();
+        let p = s.path();
+        let home = p.join("home");
+        let (roaming, local) = (home.join("AppData").join("Roaming"), home.join("AppData").join("Local"));
+        for d in [home.clone(), p.join("tmp"), p.join("trash"), p.join("notes"), roaming.join("Notrino")] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let env = Env {
+            sandbox: Some(p.into()),
+            trash_dir: Some(p.join("trash").into()),
+            home: Some(home.clone().into()),
+            cf_home: None,
+            tmpdir: Some(p.join("tmp").into()),
+            tmp: Some(p.join("tmp").into()),
+            record_gestures: None,
+        };
+        let places = Places {
+            config_home: roaming.join("Notrino"),
+            cache_home: local.join("Notrino"),
+            data_home: local.join("Notrino"),
+            log_dir: local.join("Notrino").join("logs"),
+            trace_dir: home.join("Library").join("Logs").join("jot-spike"),
+            default_root: home.join("Notrino"),
+            last_good_root: None,
+            bundle: None,
+            account_home: account_home(),
+        };
+        let settings = Settings {
+            root: p.join("notes"),
+            hotkey: String::new(),
+            hotkey_screenshot: String::new(),
+            precapture: false,
+            screenshot_default: false,
+            ocr_enabled: false,
+            window_behavior: WindowBehavior::Normal,
+            ..Default::default()
+        };
+        Fixture { _s: s, env, places, loaded: (settings, false) }
+    }
+
+    #[test]
+    fn a_sandbox_under_the_temp_folder_passes() {
+        let f = fixture();
+        assert!(matches!(check(&f.env, &f.places, &f.loaded, Build::Debug), Ok(Verdict::Sandboxed { .. })));
+    }
+
+    #[test]
+    fn a_sandbox_outside_the_temp_folder_is_refused() {
+        let mut f = fixture();
+        let home = places::system_home_dir().unwrap();
+        f.env.sandbox = Some(home.clone().into());
+        assert!(check(&f.env, &f.places, &f.loaded, Build::Debug).is_err(), "the account's home itself");
+        f.env.sandbox = Some(home.join("Documents").into());
+        assert!(check(&f.env, &f.places, &f.loaded, Build::Debug).is_err(), "a folder of it outside Temp");
+    }
+
+    #[test]
+    fn each_missing_or_outside_variable_is_refused() {
+        for break_it in [
+            (|e: &mut Env| e.home = None) as fn(&mut Env),
+            |e| e.home = Some("home".into()),
+            |e| e.tmpdir = None,
+            |e| e.tmp = None,
+            |e| e.tmp = Some(std::env::temp_dir().into()),
+            |e| e.home = places::system_home_dir().map(Into::into),
+        ] {
+            let mut f = fixture();
+            break_it(&mut f.env);
+            assert!(check(&f.env, &f.places, &f.loaded, Build::Debug).is_err());
+        }
+    }
+
+    #[test]
+    fn a_place_outside_the_sandbox_is_refused() {
+        let mut f = fixture();
+        f.places.cache_home = places::system_data_local_dir().unwrap().join("Notrino");
+        assert!(check(&f.env, &f.places, &f.loaded, Build::Debug).unwrap_err().contains("cache home"));
     }
 }
