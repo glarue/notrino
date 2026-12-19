@@ -11,7 +11,8 @@ pub trait UiLoop: Send + Sync + 'static {
     /// Runs `f` once on the UI thread after `after`. UI thread only. It can't be called off.
     fn once(&self, after: Duration, f: Box<dyn FnOnce()>);
     /// Runs `f` on the UI thread after `every`, and again each `every` when `repeat`, until the guard drops. UI thread
-    /// only.
+    /// only. A loop that stalls past several periods may run the ones it missed each (`ManualLoop` does) or once,
+    /// starting the next period then (a toolkit's may): a caller doesn't count firings.
     fn timer(&self, repeat: bool, every: Duration, f: Box<dyn FnMut()>) -> TimerGuard;
 }
 
@@ -19,6 +20,7 @@ pub trait UiLoop: Send + Sync + 'static {
 pub type Ui = Arc<dyn UiLoop>;
 
 /// Stops its timer when dropped.
+#[must_use = "the timer stops when its guard drops"]
 pub struct TimerGuard(#[allow(dead_code, reason = "kept for its drop, which stops the timer")] Box<dyn std::any::Any>);
 
 impl TimerGuard {

@@ -765,6 +765,8 @@ mod tests {
         /// Lets `d` pass on the wall clock and on the loop's (its timers fire), then lands what the worker gives.
         fn wait(&self, d: Duration) {
             self.clock.set(self.clock.get() + d);
+            // What the worker gives lands through `advance` (the `land_all` it posted, when it was done in time) or
+            // through `settle`; either way, the same in the end.
             self.l.advance(d);
             self.u.settle();
         }

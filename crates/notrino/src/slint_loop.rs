@@ -45,4 +45,23 @@ mod tests {
         i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(150));
         assert_eq!(n.get(), 1);
     }
+
+    /// A repeating timer fires each period until its guard drops; a single-shot one fires once. Each guard keeps its
+    /// timer running.
+    #[test]
+    fn a_slint_timer_repeats_or_not_and_stops_with_its_guard() {
+        i_slint_backend_testing::init_no_event_loop();
+        let (each, one) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (e, o) = (each.clone(), one.clone());
+        let repeating = ui().timer(true, Duration::from_secs(1), Box::new(move || e.set(e.get() + 1)));
+        let single = ui().timer(false, Duration::from_secs(1), Box::new(move || o.set(o.get() + 1)));
+        for n in 1..=3 {
+            i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+            assert_eq!((each.get(), one.get()), (n, 1), "after {n} s");
+        }
+        drop(repeating);
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(2));
+        assert_eq!((each.get(), one.get()), (3, 1), "stopped");
+        drop(single);
+    }
 }
