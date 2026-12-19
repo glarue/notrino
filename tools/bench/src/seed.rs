@@ -18,8 +18,21 @@ const WORDS: [&str; 64] = [
 ];
 
 /// Writes `notes` notes into `root` through the store (`NoteStore::create`), note `i` dated `i` steps before `NEWEST`,
-/// and returns how many it wrote.
+/// and returns how many it wrote. `root` must be missing (it is made) or an empty folder: one that holds anything, a
+/// real notes folder given by mistake, is refused before anything is written.
 pub fn seed(root: &Path, notes: usize) -> io::Result<usize> {
+    match std::fs::read_dir(root) {
+        Ok(mut entries) => {
+            if entries.next().is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} already has something in it; seed writes only into a new or empty folder", root.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let store = NoteStore::open(root).map_err(io_error)?;
     let newest = DateTime::parse_from_rfc3339(NEWEST).expect("NEWEST is an RFC 3339 time");
     for i in 0..notes {
@@ -88,5 +101,42 @@ mod tests {
         seed(a.path(), 10).unwrap();
         seed(b.path(), 10).unwrap();
         assert_eq!(names(a.path()), names(b.path())); // relative paths, sorted
+    }
+
+    /// The folder's entries, recursively: relative path and, for a file, its bytes.
+    fn tree(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            let rel = p.strip_prefix(dir).unwrap().to_path_buf();
+            if p.is_dir() {
+                out.push((rel.clone(), None));
+                out.extend(tree(&p).into_iter().map(|(r, b)| (rel.join(r), b)));
+            } else {
+                out.push((rel, Some(std::fs::read(&p).unwrap())));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn seeding_refuses_a_root_that_holds_anything_and_leaves_it_unchanged() {
+        // A file in it, or only an empty folder: either is refused.
+        let with_file = tempfile::tempdir().unwrap();
+        std::fs::write(with_file.path().join("mine.md"), "my own note\n").unwrap();
+        let with_folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir(with_folder.path().join("2026")).unwrap();
+        for root in [with_file.path(), with_folder.path()] {
+            let before = tree(root);
+            let e = seed(root, 5).unwrap_err();
+            assert!(e.to_string().contains(&root.display().to_string()), "{e}");
+            assert_eq!(tree(root), before);
+        }
+        // A root that isn't there yet is made.
+        let parent = tempfile::tempdir().unwrap();
+        let fresh = parent.path().join("notes");
+        assert_eq!(seed(&fresh, 3).unwrap(), 3);
+        assert_eq!(names(&fresh).len(), 3);
     }
 }
