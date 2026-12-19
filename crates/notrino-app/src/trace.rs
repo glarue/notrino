@@ -43,12 +43,12 @@ pub fn now_us() -> u64 {
 /// `extra` is either empty or a JSON fragment starting with a comma, e.g. `,"pid":123`.
 pub fn log_at(ev: &str, t_us: u64, extra: &str) {
     let path = log_file();
-    if path.is_none() && !cfg!(test) {
+    if path.is_none() && !cfg!(any(test, feature = "test-support")) {
         return;
     }
     let ev = serde_json::to_string(ev).unwrap_or_else(|_| "\"?\"".into());
     let line = format!("{{\"stack\":\"{STACK}\",\"ev\":{ev},\"t_us\":{t_us}{extra}}}\n");
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     capture::push(&line);
     let Some(path) = path else { return };
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -63,7 +63,7 @@ pub fn log(ev: &str) {
 /// `ev` with the fields of the object `extra` makes (`extra_fragment`). `extra` runs only when the trace is on, so an
 /// event costs one check while it is off. (A test build runs it always, for `take_logged`.)
 pub fn log_with(ev: &str, extra: impl FnOnce() -> serde_json::Value) {
-    if cfg!(test) || enabled() {
+    if cfg!(any(test, feature = "test-support")) || enabled() {
         log_at(ev, now_us(), &extra_fragment(&extra()));
     }
 }
@@ -71,7 +71,7 @@ pub fn log_with(ev: &str, extra: impl FnOnce() -> serde_json::Value) {
 /// One file open, one write, one line per timestamp.
 pub fn log_batch(ev: &str, ts_us: &[u64]) {
     let path = log_file();
-    if path.is_none() && !cfg!(test) {
+    if path.is_none() && !cfg!(any(test, feature = "test-support")) {
         return;
     }
     let ev = serde_json::to_string(ev).unwrap_or_else(|_| "\"?\"".into());
@@ -79,7 +79,7 @@ pub fn log_batch(ev: &str, ts_us: &[u64]) {
     for t in ts_us {
         out.push_str(&format!("{{\"stack\":\"{STACK}\",\"ev\":{ev},\"t_us\":{t}}}\n"));
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     out.lines().for_each(capture::push);
     let Some(path) = path else { return };
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -103,7 +103,7 @@ pub fn extra_fragment(extra: &serde_json::Value) -> String {
 }
 
 /// Every event a test build logs, whether or not the trace is on (`take_logged`).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod capture {
     use std::cell::Cell;
     use std::sync::Mutex;
@@ -135,16 +135,28 @@ mod capture {
 
 /// Every event logged since this thread's last call, from any thread, whether or not `NOTRINO_TRACE` is set: each as
 /// its trace line's JSON object. Tests run in parallel: a test picks its own out by their path or id.
-#[cfg(test)]
-pub(crate) fn take_logged() -> Vec<serde_json::Value> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_logged() -> Vec<serde_json::Value> {
     capture::take(|_| true)
 }
 
 /// `take_logged`, of only the events the thread `by` logged: a test's own, for an event with no path or id to pick it
 /// out by (`index-ready`, from the launch work's thread).
-#[cfg(test)]
-pub(crate) fn take_logged_by(by: std::thread::ThreadId) -> Vec<serde_json::Value> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_logged_by(by: std::thread::ThreadId) -> Vec<serde_json::Value> {
     capture::take(|t| t == by)
+}
+
+/// True when `NOTRINO_DEBUG_WINDOW=1`; read once.
+pub fn debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NOTRINO_DEBUG_WINDOW").is_some_and(|v| v == "1"))
+}
+
+/// `eprintln!` that only runs (and only formats) when `NOTRINO_DEBUG_WINDOW=1`.
+#[macro_export]
+macro_rules! dlog {
+    ($($t:tt)*) => { if $crate::trace::debug() { eprintln!("[window] {}", format_args!($($t)*)); } };
 }
 
 #[cfg(test)]
@@ -197,16 +209,4 @@ mod tests {
         assert_eq!(line["ok"], true);
         assert_eq!(extra_fragment(&serde_json::json!(5)), "");
     }
-}
-
-/// True when `NOTRINO_DEBUG_WINDOW=1`; read once.
-pub fn debug() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NOTRINO_DEBUG_WINDOW").is_some_and(|v| v == "1"))
-}
-
-/// `eprintln!` that only runs (and only formats) when `NOTRINO_DEBUG_WINDOW=1`.
-#[macro_export]
-macro_rules! dlog {
-    ($($t:tt)*) => { if $crate::trace::debug() { eprintln!("[window] {}", format_args!($($t)*)); } };
 }

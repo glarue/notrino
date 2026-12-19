@@ -4,11 +4,11 @@
 //!
 //! It runs again when a `.slint` file changes (slint-build's triggers) and when HEAD moves (a commit, a checkout, a
 //! reset: the git dir's `HEAD`, its reflog and the branch's ref, which a worktree keeps in the common dir). A release
-//! build also checks the tree for uncommitted changes, so it runs again when a source file of this crate or
-//! `notrino-core` changes (those rebuild the app anyway); a debug build skips the check and those triggers, so an edit
-//! costs no Slint compile. Staging changes neither the hash nor the check's answer, so the index is no trigger. Nothing
-//! `cargo test` touches is among them, so a test run that changed nothing rebuilds nothing; git's own reads here take no
-//! lock and never rewrite the index (`GIT_OPTIONAL_LOCKS=0`).
+//! build also checks the tree for uncommitted changes, so it runs again when a source file of this crate, `notrino-app`
+//! or `notrino-core` changes (those rebuild the app anyway); a debug build skips the check and those triggers, so an
+//! edit costs no Slint compile. Staging changes neither the hash nor the check's answer, so the index is no trigger.
+//! Nothing `cargo test` touches is among them, so a test run that changed nothing rebuilds nothing; git's own reads
+//! here take no lock and never rewrite the index (`GIT_OPTIONAL_LOCKS=0`).
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -42,7 +42,7 @@ fn stamp(release: bool) {
     let here = manifest_dir();
     let mut watched = vec![here.join("build.rs")];
     if release {
-        watched.extend([here.join("src"), here.join("ui"), here.join("../notrino-core/src")]);
+        watched.extend([here.join("src"), here.join("ui"), here.join("../notrino-app/src"), here.join("../notrino-core/src")]);
     }
     if let Some(dir) = git(&["rev-parse", "--git-dir"]) {
         // `--git-dir` and `--git-common-dir` may be relative to this folder; a worktree's `.git` is a file naming its

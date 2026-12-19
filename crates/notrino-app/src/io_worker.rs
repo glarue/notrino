@@ -42,7 +42,7 @@ pub struct IoWorker {
     thread: ThreadId,
     shared: Arc<Shared>,
     /// A test rig's worker (`inline`): a job sent while nothing is held or out runs on the caller's thread.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     inline: bool,
 }
 
@@ -54,23 +54,23 @@ struct Shared {
     /// The next job's number.
     next: AtomicU64,
     /// The holds alive (`IoWorker::hold`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     holds: Mutex<usize>,
     /// Jobs sent that haven't started (`IoWorker::queued`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     queued: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     unheld: Condvar,
 }
 
 impl Shared {
     /// Before each job: waits while a hold is alive.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     fn wait_while_held(&self) {
         drop(self.unheld.wait_while(lock(&self.holds), |n| *n > 0).unwrap_or_else(|e| e.into_inner()));
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     fn wait_while_held(&self) {}
 }
 
@@ -183,7 +183,7 @@ impl IoWorker {
             tx,
             thread: handle.thread().id(),
             shared,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             inline: false,
         }
     }
@@ -191,7 +191,7 @@ impl IoWorker {
     /// A test rig's worker (`AppState::open` in tests): a job sent while no `hold` is alive and no job is out runs on
     /// the caller's thread, so it has landed before `send` returns, as a job done in time did when callers waited.
     /// Otherwise it queues on the thread as `new`'s do, in order.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn inline() -> IoWorker {
         IoWorker { inline: true, ..IoWorker::new() }
     }
@@ -210,7 +210,7 @@ impl IoWorker {
         if self.stalled() {
             return Err(Busy);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if self.inline && *lock(&self.shared.holds) == 0 && lock(&self.shared.out).running == 0 {
             slot.finish(panic::catch_unwind(AssertUnwindSafe(job)));
             return Ok(Late { slot });
@@ -223,11 +223,11 @@ impl IoWorker {
             s.finish(outcome);
             drop(sending);
         });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         self.shared.queued.fetch_add(1, Ordering::SeqCst);
         if let Err(mpsc::SendError(run)) = self.tx.send(run) {
             // Never: the thread runs until the worker is dropped, and a job's panic never ends it.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             self.shared.queued.fetch_sub(1, Ordering::SeqCst);
             drop(run);
             return Err(Busy);
@@ -250,22 +250,22 @@ impl IoWorker {
 
     /// Until the `Hold` drops, the thread waits before its next job. A hold is untimed: it never makes the worker
     /// stalled (a job waiting behind it does, once it is out past its limit).
-    #[cfg(test)]
-    pub(crate) fn hold(&self) -> Hold {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold(&self) -> Hold {
         *lock(&self.shared.holds) += 1;
         Hold(self.shared.clone())
     }
 
     /// How many jobs were sent and haven't started: a test sees a caller waiting on the worker.
-    #[cfg(test)]
-    pub(crate) fn queued(&self) -> usize {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn queued(&self) -> usize {
         self.shared.queued.load(Ordering::SeqCst)
     }
 
     /// Waits until the queue is empty and every job sent has run, its `then` too (a hold was dropped, and what it held
     /// finished). Tests drop the hold, settle, then assert.
-    #[cfg(test)]
-    pub(crate) fn settle(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn settle(&self) {
         assert!(self.drain(Duration::from_secs(60)), "the I/O worker never settled: a hold is still alive?");
     }
 }
@@ -274,7 +274,7 @@ impl IoWorker {
 fn work(rx: mpsc::Receiver<Job>, shared: &Shared) {
     for job in rx {
         shared.wait_while_held();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         shared.queued.fetch_sub(1, Ordering::SeqCst);
         // A result's `then` runs here too: a panic in it is logged by the panic hook, and the thread goes on.
         let _ = panic::catch_unwind(AssertUnwindSafe(job));
@@ -341,7 +341,7 @@ impl<R: Send + 'static> Late<R> {
     }
 
     /// Waits for the result.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn wait(self) -> R {
         let st = lock(&self.slot.state);
         let mut st = self.slot.filled.wait_while(st, |s| s.outcome.is_none()).unwrap_or_else(|e| e.into_inner());
@@ -370,10 +370,10 @@ impl<R: Send + 'static> Promise<R> {
 }
 
 /// Holds the worker before its next job until dropped (`IoWorker::hold`).
-#[cfg(test)]
-pub(crate) struct Hold(Arc<Shared>);
+#[cfg(any(test, feature = "test-support"))]
+pub struct Hold(Arc<Shared>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for Hold {
     fn drop(&mut self) {
         *lock(&self.0.holds) -= 1;
@@ -385,23 +385,23 @@ impl Drop for Hold {
 /// the hop (an inline worker's job, landing in place) runs at once, as a job done in time did; one pushed on any other
 /// thread (the worker's) waits in the queue until `run_queued`, which runs it on the test's thread. What runs the
 /// deliveries stays on that thread (it holds the window's `Rc`s): the hop keeps only its number.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub struct TestHop<D> {
     maker: ThreadId,
     id: u64,
     queued: Mutex<Vec<D>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// What runs each test hop's deliveries, by its number: an `Rc<dyn Fn(D)>` each.
     static TEST_HOP_RUNS: std::cell::RefCell<std::collections::HashMap<u64, Box<dyn std::any::Any>>> = Default::default();
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 static TEST_HOP_IDS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl<D: 'static> TestHop<D> {
     /// A hop whose deliveries `run` runs, on this thread.
     pub fn new(run: impl Fn(D) + 'static) -> Arc<TestHop<D>> {

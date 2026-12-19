@@ -1,6 +1,4 @@
-pub const APP_NAME: &str = "notrino";
-/// User-visible name.
-pub const DISPLAY_NAME: &str = "Nōtrino";
+pub use notrino_app::{dlog, APP_NAME, DISPLAY_NAME};
 
 pub mod app;
 pub mod appstate;
@@ -11,22 +9,22 @@ pub mod draft_writer;
 pub mod editor;
 pub mod error;
 pub mod fetch;
-pub mod file_drop;
-pub mod folder;
+pub use notrino_app::file_drop;
+pub use notrino_app::folder;
 pub mod follow;
 pub mod health;
 pub mod hotkey;
-pub mod instance;
-pub mod io_worker;
+pub use notrino_app::instance;
+pub use notrino_app::io_worker;
 pub(crate) mod lines;
 pub mod linkpick;
-pub mod logfile;
-pub mod motion;
+pub use notrino_app::logfile;
+pub use notrino_app::motion;
 pub mod note_actions;
 pub mod ocrjob;
 pub mod panel;
 pub mod picture_decode;
-pub mod placement;
+pub use notrino_app::placement;
 pub mod platform;
 pub mod projects;
 pub mod recently_deleted;
@@ -34,11 +32,11 @@ pub mod sandbox;
 pub mod service;
 pub mod settings;
 pub mod shell;
-pub mod sizer;
-pub mod spell;
+pub use notrino_app::sizer;
+pub use notrino_app::spell;
 #[cfg(test)]
-mod stall;
-pub mod statefile;
+use notrino_app::stall;
+pub use notrino_app::statefile;
 #[cfg(test)]
 mod styled_probe;
 pub mod sync;
@@ -46,7 +44,7 @@ pub mod theme;
 pub mod thumbs;
 pub mod toast;
 pub mod trash_wait;
-pub mod trace;
+pub use notrino_app::trace;
 pub mod update;
 pub mod viewer;
 pub mod watch;
@@ -57,10 +55,10 @@ slint::include_modules!();
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
+    /// `cargo test -p notrino` builds the shared crate with `test-support` on, so `main` refuses to run that binary.
     #[test]
-    fn app_name_is_distinct() {
-        assert_ne!(APP_NAME, "jot");
+    #[allow(clippy::assertions_on_constants, reason = "the constant is what this build was made with")]
+    fn a_cargo_test_build_has_test_support_on() {
+        assert!(notrino_app::TEST_SUPPORT);
     }
 }

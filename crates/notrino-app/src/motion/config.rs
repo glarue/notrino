@@ -1,5 +1,5 @@
 //! All motion tunables in one serde struct, loaded from `motion.toml`. Compiled defaults are the tuned values; the
-//! shipped `crates/notrino/motion.toml` is `render()` of them. Nothing else in the crate hard-codes a feel value.
+//! shipped `crates/notrino-app/motion.toml` is `render()` of them. Nothing else in the crate hard-codes a feel value.
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -694,8 +694,8 @@ impl IndicatorCfg {
 /// A preset until 2026-11-19 (`FORMER_PRESETS`) as the `custom` config it was over the defaults: `today` is the
 /// defaults as written (the original indicator). Their rules are reachable through `custom` only now, and the tests
 /// keep them exercised.
-#[cfg(test)]
-pub(crate) fn former_preset(name: &str) -> IndicatorCfg {
+#[cfg(any(test, feature = "test-support"))]
+pub fn former_preset(name: &str) -> IndicatorCfg {
     let shutter = IndicatorCfg::default().with_preset("shutter");
     let split = IndicatorCfg { arm_line: "fade".into(), open_chevron: "stroke".into(), ..shutter.clone() };
     let c = match name {

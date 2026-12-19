@@ -160,8 +160,8 @@ pub fn install_panic_hook() {
 
 /// Runs `f`, and returns what it gave with the messages it logged at `warn` or above on this thread. The first call
 /// sets a logger that keeps each thread's messages while it is asked to (the app's own is never set in tests).
-#[cfg(test)]
-pub(crate) fn warnings_from<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn warnings_from<R>(f: impl FnOnce() -> R) -> (R, Vec<String>) {
     use std::cell::RefCell;
     thread_local! {
         static KEPT: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };

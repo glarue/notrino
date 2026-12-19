@@ -1,16 +1,8 @@
-//! The in-app picture viewer: its pure geometry and zoom model, the worker that decodes its pictures, and the controller
-//! that drives its window.
-use std::path::PathBuf;
+//! The in-app picture viewer: [`notrino_app::viewer`], and its geometry, decode worker, GPU upload and controller, which
+//! stay here.
+pub use notrino_app::viewer::*;
 
 pub mod ctl;
 pub mod decode;
 pub mod geometry;
 pub mod gpu;
-pub mod zoom;
-
-/// One of a note's pictures, as the viewer steps through them: its file and its accessible label.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ViewPicture {
-    pub path: PathBuf,
-    pub label: String,
-}

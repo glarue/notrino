@@ -8,7 +8,7 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-pub(crate) use notrino_core::seams::{BOUND, STALL};
+pub use notrino_core::seams::{BOUND, STALL};
 
 /// How long a stall is kept while the call hasn't returned: `STALL` when measuring, else `BOUND`.
 fn kept() -> Duration {
@@ -20,7 +20,7 @@ fn kept() -> Duration {
 }
 
 /// `BOUND` scaled by `NOTRINO_TIME_SCALE`.
-pub(crate) fn bound() -> Duration {
+pub fn bound() -> Duration {
     time_limit(BOUND.as_millis() as u64)
 }
 
@@ -34,7 +34,7 @@ fn report(name: &str, took: Duration) {
 /// Holds the stall `make_stall` makes (here) while `call` runs on a helper thread, timed from its start; lets the
 /// stall go once `call` returns or `BOUND` passes (`STALL` when measuring), then reports (`report`). Returns what
 /// `call` returned.
-pub(crate) fn off_thread<S, R: Send>(name: &str, make_stall: impl FnOnce() -> S, call: impl FnOnce() -> R + Send) -> R {
+pub fn off_thread<S, R: Send>(name: &str, make_stall: impl FnOnce() -> S, call: impl FnOnce() -> R + Send) -> R {
     let stall = make_stall();
     let (took, r) = std::thread::scope(|sc| {
         let (done, returned) = mpsc::channel::<()>();
@@ -56,7 +56,7 @@ pub(crate) fn off_thread<S, R: Send>(name: &str, make_stall: impl FnOnce() -> S,
 /// Runs `call` here, timed, while a helper thread holds the stall `make_stall` makes (there): it lets the stall go
 /// once `call` returns or `BOUND` passes from its start (`STALL` when measuring). Then reports (`report`). Returns what
 /// `call` returned.
-pub(crate) fn on_window<S, R>(name: &str, make_stall: impl FnOnce() -> S + Send, call: impl FnOnce() -> R) -> R {
+pub fn on_window<S, R>(name: &str, make_stall: impl FnOnce() -> S + Send, call: impl FnOnce() -> R) -> R {
     let (took, r) = std::thread::scope(|sc| {
         let (held, stalled) = mpsc::channel::<()>();
         let (started, start_seen) = mpsc::channel::<()>();

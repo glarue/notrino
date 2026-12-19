@@ -8,6 +8,11 @@ use notrino::{app, appstate::AppState, logfile, platform, sandbox};
 use notrino_core::config;
 
 fn main() -> ExitCode {
+    // A binary `cargo test` built runs on the shared crate's fakes (`test-support`): it never runs as the app.
+    if let Some(why) = notrino_app::launch_refusal(notrino_app::TEST_SUPPORT) {
+        eprintln!("notrino: {why}");
+        std::process::exit(78);
+    }
     // Helper mode: `notrino --ocr <png>` prints recognized text and exits, before any app state or UI starts.
     // (`SubprocessOcr` spawns `app_paths().exe --ocr`.)
     let mut args = std::env::args_os().skip(1);
@@ -61,7 +66,7 @@ fn main() -> ExitCode {
     let rec = notrino::update::record::load(&record_path);
     let placement = platform::app_paths().bundle.as_deref().map_or(Placement::Writable, |b| place::classify(b, &place::MacProbe));
     let auto_apply = notrino::update::apply_at_launch(instance::held_elsewhere(&instance::lock_path()), &placement, &rec);
-    let recorded = notrino::update::velo::note_launch_apply(&record_path, &rec, auto_apply);
+    let recorded = notrino::update::velo::note_launch_apply(&record_path, &rec, auto_apply, env!("CARGO_PKG_VERSION"));
     velopack::VelopackApp::build().set_auto_apply_on_startup(auto_apply && recorded).run();
     // One Nōtrino per user. A second launch hands off to the running one (which opens Settings, as opening it again
     // does) and exits; a relaunch waits for the old one to quit. Kept until `main` returns; the OS lets go on any exit.

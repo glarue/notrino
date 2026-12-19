@@ -25,6 +25,7 @@ skia = ["slint/renderer-skia"]
 [dependencies]
 log = "0.4"
 notrino-core = { path = "../notrino-core" }
+notrino-app = { path = "../notrino-app" }
 slint = { version = "1.18.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "unstable-winit-030", "renderer-femtovg", "raw-window-handle-06", "accessibility"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -76,6 +77,8 @@ chrono = "0.4"
 [dev-dependencies]
 # The stall tests' seams (`notrino_core::seams`, `stall`).
 notrino-core = { path = "../notrino-core", features = ["test-seams"] }
+# The shared crate's fakes and helpers (`any(test, feature = "test-support")`); `main` refuses to run a binary built so.
+notrino-app = { path = "../notrino-app", features = ["test-support"] }
 i-slint-backend-testing = "1.18.1"
 tempfile = "3"
 proptest = "1"

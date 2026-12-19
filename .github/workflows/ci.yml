@@ -30,6 +30,7 @@ jobs:
       - run: bash scripts/tests/cask-test.sh
       - run: bash scripts/tests/bundle-test.sh
       - run: cargo test -p notrino-core
+      - run: cargo test -p notrino-app
       - run: cargo test -p notrino
   cross:
     # Windows and Linux: build and unit tests only. Never for a release: release.yml calls this workflow for a tag.
@@ -48,4 +49,5 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libfontconfig1-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libx11-dev
       - run: cargo test -p notrino-core
+      - run: cargo test -p notrino-app
       - run: cargo test -p notrino

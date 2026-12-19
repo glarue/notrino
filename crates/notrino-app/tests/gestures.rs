@@ -1,8 +1,8 @@
 //! Feel regression tests: every `tests/gestures/*.jsonl` replays headless through the motion rules and must meet its label.
 //! `tests/gestures/README.md` says how to record and label a gesture.
-use notrino::motion::config::MotionConfig;
-use notrino::motion::record::{parse_jsonl, replay, to_jsonl, Expect, Meta, Start};
-use notrino::motion::scroll::{Phase, ScrollEv};
+use notrino_app::motion::config::MotionConfig;
+use notrino_app::motion::record::{parse_jsonl, replay, to_jsonl, Expect, Meta, Start};
+use notrino_app::motion::scroll::{Phase, ScrollEv};
 use std::path::PathBuf;
 
 fn dir() -> PathBuf {
@@ -42,7 +42,7 @@ fn every_recorded_gesture_meets_its_expectation() {
     assert!(failures.is_empty(), "{} of {} gestures failed:\n{}", failures.len(), files.len(), failures.join("\n"));
 }
 
-// ---- seed generation: `cargo test -p notrino --test gestures -- --ignored write_seed_gestures` ----
+// ---- seed generation: `cargo test -p notrino-app --test gestures -- --ignored write_seed_gestures` ----
 
 fn ev(t: f64, dy: f64, phase: Phase, mom: Phase, precise: bool) -> ScrollEv {
     ScrollEv { t, dy, phase, mom, precise, alt: false }

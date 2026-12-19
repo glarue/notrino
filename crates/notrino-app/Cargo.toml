@@ -1,0 +1,66 @@
+[package]
+name = "notrino-app"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+# The dependencies of the modules still in the Slint crate are here already (they move in, in dependency order); until
+# then cargo would warn that they are unused.
+[lints.cargo]
+unused_dependencies = "allow"
+
+[features]
+# What the Slint crate's tests use from this one: the fakes and helpers under `any(test, feature = "test-support")`.
+# A binary built with it refuses to launch (`launch_refusal`).
+test-support = ["notrino-core/test-seams"]
+
+[dependencies]
+# `std`: `logfile` installs a boxed logger. (In the Slint crate another dependency turns it on.)
+log = { version = "0.4", features = ["std"] }
+notrino-core = { path = "../notrino-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+dirs = "5"
+chrono = "0.4"
+ulid = "1"
+global-hotkey = "0.9"
+tray-icon = "0.26"
+raw-window-handle = "0.6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+blake3 = "1"
+base64 = "0.22"
+velopack = "=1.2.161"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tempfile = "3"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSEvent", "NSPanel", "NSWindow", "NSResponder", "NSView", "NSScreen", "NSApplication", "NSAlert", "NSButton", "NSControl", "NSRunningApplication", "NSWorkspace", "NSColor", "NSHapticFeedback", "block2", "NSSpellChecker", "NSMenu", "NSPasteboard", "NSPasteboardItem", "NSVisualEffectView", "NSImage", "NSBezierPath", "NSGraphics"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventManager", "NSBundle", "NSNotification", "NSOperation", "NSArray", "NSData", "NSDictionary", "NSError", "NSObject", "NSProcessInfo", "NSString", "NSURL", "NSValue", "NSFileManager", "NSFileVersion", "NSDate", "FoundationErrors"] }
+block2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFUUID", "CFString", "CFDictionary", "CFNumber", "CFURL", "CFData", "CFArray"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGDirectDisplay", "CGEvent", "CGImage", "CGWindow"] }
+objc2-screen-capture-kit = { version = "0.3", default-features = false, features = ["std", "block2", "libc", "objc2-core-graphics", "objc2-core-foundation", "SCScreenshotManager", "SCShareableContent", "SCStream"] }
+objc2-vision = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNTypes"] }
+objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "objc2", "objc2-foundation", "SMAppService"] }
+objc2-image-io = { version = "0.3.2", default-features = false, features = ["std", "CGImageSource", "CGImageProperties", "CGImageDestination", "objc2-core-graphics"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "CAAnimation", "CAMediaTiming", "CATransaction", "objc2-core-foundation", "objc2-core-graphics"] }
+
+[target.'cfg(windows)'.dependencies]
+# Copy Info's clipboard (`platform::copy_text`); arboard's, already in the lockfile.
+clipboard-win = { version = "5.4", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+rfd = { version = "0.17.2", default-features = false }
+
+[dev-dependencies]
+# The stall tests' seams (`notrino_core::seams`, `stall`).
+notrino-core = { path = "../notrino-core", features = ["test-seams"] }
+tempfile = "3"
+proptest = "1"
+# Writes large test pictures a row at a time; the `image` crate's, already in the lockfile.
+png = "0.18"

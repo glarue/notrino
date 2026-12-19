@@ -86,7 +86,7 @@ impl PlaceProbe for MacProbe {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) mod mac {
+pub mod mac {
     use objc2_core_foundation::{CFRetained, CFURL};
     use std::ffi::{c_void, CString};
     use std::os::unix::ffi::OsStrExt;
@@ -128,7 +128,7 @@ pub(super) mod mac {
     }
 
     /// Whether this user may write `path` (`access(W_OK)`, which a read-only mount refuses too).
-    pub(in crate::update) fn may_write(path: &Path) -> bool {
+    pub fn may_write(path: &Path) -> bool {
         let Ok(c) = CString::new(path.as_os_str().as_bytes()) else { return false };
         // SAFETY: `access` on a live C string.
         unsafe { libc::access(c.as_ptr(), libc::W_OK) == 0 }

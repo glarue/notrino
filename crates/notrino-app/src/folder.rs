@@ -10,8 +10,6 @@ use std::path::{Path, PathBuf};
 use chrono::Local;
 use notrino_core::{cache, fsutil, hidden};
 
-use crate::settings::rows::tilde;
-
 /// Why a notes folder can't be opened at launch. `Display` is the log form, with the OS error; [`short`](Self::short)
 /// is the alert's, without it.
 #[derive(Debug)]
@@ -154,6 +152,15 @@ pub fn open_first<T, E>(
         }
     }
     Err(why)
+}
+
+/// `p` as a folder row shows it: `~` for `home` itself, `~/rest` under it, otherwise the path as it is.
+pub fn tilde(p: &Path, home: Option<&Path>) -> String {
+    match home.and_then(|h| p.strip_prefix(h).ok()) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".into(),
+        Some(rest) => format!("~/{}", rest.display()),
+        None => p.display().to_string(),
+    }
 }
 
 /// The folder row's note after a fallback: `wanted` (configured) isn't available, `used` is the folder in use.

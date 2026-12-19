@@ -1,0 +1,49 @@
+//! What Nōtrino is without its UI toolkit: the app's state, its workers, the platform and the motion rules. The Slint
+//! app builds on it, and so can another UI.
+
+pub const APP_NAME: &str = "notrino";
+/// User-visible name.
+pub const DISPLAY_NAME: &str = "Nōtrino";
+
+/// Whether this build has the `test-support` feature: the fakes and test seams in place of the real thing. `cargo test`
+/// of the Slint crate turns it on, and builds its binary with it too.
+pub const TEST_SUPPORT: bool = cfg!(feature = "test-support");
+
+/// Why a build may not launch the app, if it may not: one with `test_support` ([`TEST_SUPPORT`]) would run on the
+/// fakes.
+pub fn launch_refusal(test_support: bool) -> Option<&'static str> {
+    test_support.then_some("this binary was built by cargo test; build the app with cargo build")
+}
+
+pub mod browse;
+pub mod file_drop;
+pub mod folder;
+pub mod instance;
+pub mod io_worker;
+pub mod logfile;
+pub mod motion;
+pub mod placement;
+pub mod sizer;
+pub mod spell;
+#[cfg(any(test, feature = "test-support"))]
+pub mod stall;
+pub mod statefile;
+pub mod trace;
+pub mod update;
+pub mod viewer;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_name_is_distinct() {
+        assert_ne!(APP_NAME, "jot");
+    }
+
+    #[test]
+    fn a_test_support_build_refuses_to_launch() {
+        assert_eq!(launch_refusal(false), None);
+        assert!(launch_refusal(true).unwrap().contains("cargo test"));
+    }
+}

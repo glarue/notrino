@@ -73,7 +73,7 @@ fn hook_applies(auto_apply: bool, args: &[String], restarted: bool, debug: bool)
 /// The version of the newest update downloaded and waiting (a full package newer than this version in Velopack's
 /// packages folder, as its startup hook finds it), or `None`: nothing waits, a development build, or under test.
 pub fn pending_at_launch() -> Option<String> {
-    if cfg!(test) {
+    if cfg!(any(test, feature = "test-support")) {
         return None;
     }
     let manager = UpdateManager::new(NoneSource {}, None, None).ok()?;
@@ -83,15 +83,15 @@ pub fn pending_at_launch() -> Option<String> {
 /// Just before Velopack's startup hook runs with `auto_apply`: when it will apply a downloaded update, the record at
 /// `path` (`rec` as loaded) names the version first (`record::record_launch_apply`), as Restart's hand-off does, so an
 /// apply that fails is settled at the next launch and not tried again. Whether the hook may go on and apply (`recorded`):
-/// not when that record can't be written. Doesn't touch Velopack's variables.
-pub fn note_launch_apply(path: &Path, rec: &record::Record, auto_apply: bool) -> bool {
+/// not when that record can't be written. `current` is this build's version. Doesn't touch Velopack's variables.
+pub fn note_launch_apply(path: &Path, rec: &record::Record, auto_apply: bool, current: &str) -> bool {
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
     // As Velopack reads them (`env::var(..).is_ok()`).
     let restarted = std::env::var(RESTARTED_ENV).is_ok();
     let debug = std::env::var(DEBUG_ENV).is_ok();
     let will_apply = hook_applies(auto_apply, &args, restarted, debug);
     let pending = if will_apply { pending_at_launch() } else { None };
-    let after = record::record_launch_apply(rec, will_apply, pending.as_deref(), env!("CARGO_PKG_VERSION"));
+    let after = record::record_launch_apply(rec, will_apply, pending.as_deref(), current);
     recorded(path, after.as_ref(), record::save)
 }
 
@@ -114,7 +114,7 @@ fn recorded(path: &Path, after: Option<&record::Record>, save: impl FnOnce(&Path
 
 /// The updater for this run, or `None` in a development build (no Velopack updater in the bundle) and under test.
 pub fn velopack_backend() -> Option<Arc<dyn Backend>> {
-    if cfg!(test) {
+    if cfg!(any(test, feature = "test-support")) {
         return None;
     }
     let manager = UpdateManager::new(HttpSource::new(FEED_URL), None, None).ok()?;
