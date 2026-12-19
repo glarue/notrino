@@ -39,6 +39,8 @@ sandbox is removed; with `--keep` it stays (its notes, settings, trace and the a
 remove it when you're done. Ctrl+C stops the app and removes the sandbox. No permission is needed: you press the keys.
 
 ### Windows
+The Slint app has no Windows panel host yet, so this hand check applies from phase 1, when the GPUI app's Windows panel exists.
+
 `scripts/handcheck.ps1` runs beside `notrino-bench.exe`, which seeds the notes. From the repo:
 ```powershell
 cargo build -p notrino --release --features bench
@@ -69,7 +71,7 @@ after the build; leave the computer alone meanwhile.
 - Exit 0 done, 1 a round failed (the run stops there, after printing the app's last output lines), 2 not started.
 - It warns in Low Power Mode (the numbers come out slower).
 - It refuses to start while a process from `target/bench/` runs: an earlier run's app (a SIGKILL skips its cleanup) or
-  a hand check would take the test hotkeys too. To clear one: `ps -axo pid=,ppid=,comm= | grep -F "$(pwd -P)/target/bench/"`,
+  a hand check would take the test hotkeys too. To clear one: `ps -axww -o pid=,ppid=,comm= | grep -F "$(pwd -P)/target/bench/"`,
   check that its working folder is a sandbox (`lsof -a -p <pid> -d cwd -Fn` names a `notrino-bench.XXXXXX` folder),
   then quit it with `kill <pid>`.
 

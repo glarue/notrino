@@ -10,6 +10,7 @@ lock was `held` or `free` while the read was stuck, the two §6 tests print `cou
 
 ```zsh
 NOTRINO_STALL_MEASURE=1 cargo test -p notrino stall_ -- --nocapture --test-threads=1
+NOTRINO_STALL_MEASURE=1 cargo test -p notrino-app stall_ -- --nocapture --test-threads=1
 NOTRINO_STALL_MEASURE=1 cargo test -p notrino-core stall_ -- --nocapture --test-threads=1
 cargo test -p notrino-core -- an_asset_without base_choice_diffs --nocapture
 ```

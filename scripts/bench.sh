@@ -35,13 +35,13 @@ for app in $APPS; do
   case "$app" in *[!a-z0-9-]*) not_started "APPS: '$app' isn't a label ([a-z0-9-]+)" ;; esac
 done
 
-# An app from target/bench/ that still runs (an earlier run's, whose traps a SIGKILL skipped, or a hand check's) would
+# An app from any checkout's target/bench/ that still runs (an earlier run's, whose traps a SIGKILL skipped, or a hand check's) would
 # take the test hotkeys too. It is matched by the executable path in the process list; nothing is signaled.
-PROCS="$(ps -axo pid=,comm= 2>/dev/null)"
+PROCS="$(ps -axww -o pid=,comm= 2>/dev/null)"
 [ -n "$PROCS" ] || not_started "can't list the processes (ps) to look for a bench app that still runs"
 while read -r pid path; do
   case "$path" in
-    "$SANDBOX_ROOT"/target/bench/*) not_started "refusing: pid $pid runs $path from target/bench/; quit it first" ;;
+    "$SANDBOX_ROOT"/target/bench/*|*/target/bench/notrino-*) not_started "refusing: pid $pid runs $path from target/bench/; quit it first" ;;
   esac
 done <<EOF
 $PROCS

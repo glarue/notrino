@@ -31,7 +31,7 @@ Updates arrive in the app: Nōtrino › About › Check for Updates, or leave "A
 ## Requirements
 
 - macOS 13 (Ventura) or later
-- Rust, stable
+- Rust, pinned by `rust-toolchain.toml` (rustup picks it up)
 - Xcode command line tools (`xcode-select --install`)
 - An `Apple Development` code-signing identity (Xcode › Settings › Accounts › add an Apple ID, a free one works › Manage Certificates › + › Apple Development; check with `security find-identity -v -p codesigning`); see [docs/notes/signing.md](docs/notes/signing.md)
 
@@ -57,6 +57,7 @@ scripts/fresh-start.sh
 
 ```
 cargo test -p notrino-core
+cargo test -p notrino-app
 cargo test -p notrino
 ```
 
