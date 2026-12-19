@@ -15,6 +15,7 @@ use super::{BrowseCtl, Fit, Load, Thumb, ThumbKey, PICTURE_CAP, ROW_THUMB_H, ROW
 use crate::browse::model::{Item, Picture, Row, RowKind};
 use crate::browse::nav::Anchor;
 use crate::panel::column_ctl::shown_size;
+use crate::pixels::SlintPixels;
 
 /// Within this many px of the stream's end (and with older notes to come), the next older chunk is asked for.
 const OLDER_MARGIN: f32 = 600.0;
@@ -225,7 +226,10 @@ impl BrowseCtl {
             self.asked.borrow_mut().push((path.clone(), px_w));
             let hop = self.hop();
             let key = (path.clone(), fit);
-            let deliver = Box::new(move |px| hop(Box::new(move |b: &BrowseCtl| b.on_thumb(n, key, px))));
+            let deliver = Box::new(move |px: Option<SlintPixels>| {
+                let px = px.map(|p| p.0);
+                hop(Box::new(move |b: &BrowseCtl| b.on_thumb(n, key, px)))
+            });
             self.st.thumbs.request_while(path, px_w, (self.openings.clone(), n), deliver);
         }
     }

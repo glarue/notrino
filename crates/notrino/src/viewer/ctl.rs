@@ -737,6 +737,7 @@ fn gpu_handle(_: &slint::GraphicsAPI<'_>, _: u64) -> Option<GpuHandle> {
 mod tests {
     use super::*;
     use crate::app::key_tests::{backend, chord};
+    use crate::pixels::SlintPixels;
     use crate::thumbs::{ThumbCache, THUMB_CACHE_BYTES};
     use crate::viewer::decode::Fail;
     use crate::viewer::gpu::GpuHandle;
@@ -1320,7 +1321,7 @@ mod tests {
     fn cache_big(v: &Rig) {
         let cache = ThumbCache::new(v.dir.path().join("cache"), THUMB_CACHE_BYTES);
         let (tx, made) = mpsc::channel();
-        cache.request(v.dir.path().join("big.png"), 200, Box::new(move |b| tx.send(b.is_some()).unwrap()));
+        cache.request(v.dir.path().join("big.png"), 200, Box::new(move |b: Option<SlintPixels>| tx.send(b.is_some()).unwrap()));
         assert!(made.recv_timeout(WAIT).unwrap());
     }
 

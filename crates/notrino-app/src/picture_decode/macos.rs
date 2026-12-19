@@ -1,5 +1,5 @@
 //! The macOS decoder: ImageIO, which reads every picture type, and vImage, which converts its pixels from the file's
-//! profile to sRGB straight into the buffer Slint takes. Animated pictures give their first frame. ImageIO decodes as much
+//! profile to sRGB straight into the caller's buffer. Animated pictures give their first frame. ImageIO decodes as much
 //! of a file cut short as there is without saying so; a PNG cut short is found here and is `Damaged`, and other types cut
 //! short show what was read.
 //!
@@ -24,9 +24,8 @@ use objc2_image_io::{
     kCGImagePropertyOrientation, kCGImagePropertyPixelHeight, kCGImagePropertyPixelWidth, kCGImageSourceCreateThumbnailFromImageAlways,
     kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceShouldCache, kCGImageSourceThumbnailMaxPixelSize, CGImageSource,
 };
-use slint::{Rgba8Pixel, SharedPixelBuffer};
-
 use super::DecodeError;
+use crate::pixels::{Pixels, Rgba8};
 
 /// The bytes every PNG file starts with.
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
@@ -250,12 +249,12 @@ fn convert(image: &CGImage, bytes: &mut [u8], (w, h): (u32, u32)) -> bool {
 }
 
 /// Mirrors rows of `w` pixels left to right.
-fn mirror(px: &mut [Rgba8Pixel], w: u32) {
+fn mirror(px: &mut [Rgba8], w: u32) {
     px.chunks_exact_mut(w as usize).for_each(<[_]>::reverse);
 }
 
 /// Turns rows of `w` pixels upside down.
-fn flip(px: &mut [Rgba8Pixel], w: u32) {
+fn flip(px: &mut [Rgba8], w: u32) {
     let w = w as usize;
     let rows = px.len() / w;
     for top in 0..rows / 2 {
@@ -270,7 +269,7 @@ fn flip(px: &mut [Rgba8Pixel], w: u32) {
 /// before they run makes three full-size copies at once; converting into scratch nobody has touched keeps it at two. One
 /// mirrored or turned a half is then set upright in place; one turned a quarter is turned into the buffer. `None` when it
 /// can't be.
-fn upright(image: &CGImage, turn: u8, (w, h): (u32, u32)) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+fn upright<B: Pixels>(image: &CGImage, turn: u8, (w, h): (u32, u32)) -> Option<B> {
     if turn > 4 {
         return upright_quarter(image, turn, (w, h));
     }
@@ -278,7 +277,7 @@ fn upright(image: &CGImage, turn: u8, (w, h): (u32, u32)) -> Option<SharedPixelB
     if !convert(image, stored.bytes(), (w, h)) {
         return None;
     }
-    let mut buf = SharedPixelBuffer::clone_from_slice(stored.bytes(), w, h);
+    let mut buf = B::clone_from_slice(stored.bytes(), w, h);
     drop(stored);
     let px = buf.make_mut_slice();
     match turn {
@@ -292,12 +291,12 @@ fn upright(image: &CGImage, turn: u8, (w, h): (u32, u32)) -> Option<SharedPixelB
 
 /// `upright` for an image stored turned a quarter (`turn` 5 to 8): stored `h` wide and `w` tall, converted into scratch,
 /// then turned into the buffer.
-fn upright_quarter(image: &CGImage, turn: u8, (w, h): (u32, u32)) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+fn upright_quarter<B: Pixels>(image: &CGImage, turn: u8, (w, h): (u32, u32)) -> Option<B> {
     let mut stored = Scratch::new(w as usize * h as usize * 4)?;
     if !convert(image, stored.bytes(), (h, w)) {
         return None;
     }
-    let mut buf = SharedPixelBuffer::new(w, h);
+    let mut buf = B::new(w, h);
     let src = VImageBuffer { data: stored.ptr.as_ptr().cast(), height: w as usize, width: h as usize, row_bytes: h as usize * 4 };
     let dest = VImageBuffer { data: buf.make_mut_bytes().as_mut_ptr().cast(), height: h as usize, width: w as usize, row_bytes: w as usize * 4 };
     // 5 to 7 are turned back a quarter clockwise (5 and 7 then mirrored), 8 a quarter the other way.
@@ -318,7 +317,7 @@ fn upright_quarter(image: &CGImage, turn: u8, (w, h): (u32, u32)) -> Option<Shar
 
 /// Draws `image` into `buf`, cleared first, by CoreGraphics, fitted to its size, which converts its colors from its
 /// profile to sRGB: 8-bit RGBA, not premultiplied. For an image `convert` can't take.
-fn draw(image: &CGImage, buf: &mut SharedPixelBuffer<Rgba8Pixel>) -> Result<(), DecodeError> {
+fn draw<B: Pixels>(image: &CGImage, buf: &mut B) -> Result<(), DecodeError> {
     let (w, h) = (buf.width(), buf.height());
     // SAFETY: CoreGraphics's own constant string.
     let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB })).ok_or(DecodeError::Damaged)?;
@@ -353,14 +352,14 @@ fn unpremultiply(bytes: &mut [u8]) {
 /// RGBA, not premultiplied. One at its own size is decoded once, into scratch memory, copied into the buffer and set
 /// upright there (see `upright` for why the buffer isn't filled first); one smaller is first made by ImageIO at that size
 /// and orientation. `Damaged` when ImageIO can't decode it.
-fn decode(source: &CGImageSource, size: (u32, u32), shown: Shown) -> Result<SharedPixelBuffer<Rgba8Pixel>, DecodeError> {
+fn decode<B: Pixels>(source: &CGImageSource, size: (u32, u32), shown: Shown) -> Result<B, DecodeError> {
     if size == shown.size {
         if let Some(buf) = shown.turn.zip(stored(source)).and_then(|(turn, image)| upright(&image, turn, size)) {
             return Ok(buf);
         }
     }
     let image = made(source, size).ok_or(DecodeError::Damaged)?;
-    let mut buf = SharedPixelBuffer::new(size.0, size.1);
+    let mut buf = B::new(size.0, size.1);
     if !convert(&image, buf.make_mut_bytes(), size) {
         draw(&image, &mut buf)?;
     }
@@ -378,7 +377,7 @@ pub fn size(path: &Path) -> Option<(u32, u32)> {
 }
 
 /// The picture at `path` fitted within `max_w` × `max_h`, never enlarged. The flag says it was shrunk.
-pub fn thumbnail(path: &Path, max_w: u32, max_h: u32) -> Result<(SharedPixelBuffer<Rgba8Pixel>, bool), DecodeError> {
+pub fn thumbnail<B: Pixels>(path: &Path, max_w: u32, max_h: u32) -> Result<(B, bool), DecodeError> {
     autoreleasepool(|_| {
         let source = open_to_decode(path)?;
         let shown = shown(&source).ok_or(DecodeError::Damaged)?;
@@ -390,7 +389,7 @@ pub fn thumbnail(path: &Path, max_w: u32, max_h: u32) -> Result<(SharedPixelBuff
 }
 
 /// The picture at `path` with no side longer than `max_side`, and its own size (EXIF orientation applied) before that cap.
-pub fn full(path: &Path, max_side: u32) -> Result<(SharedPixelBuffer<Rgba8Pixel>, (u32, u32)), DecodeError> {
+pub fn full<B: Pixels>(path: &Path, max_side: u32) -> Result<(B, (u32, u32)), DecodeError> {
     autoreleasepool(|_| {
         let source = open_to_decode(path)?;
         let shown = shown(&source).ok_or(DecodeError::Damaged)?;
@@ -401,6 +400,7 @@ pub fn full(path: &Path, max_side: u32) -> Result<(SharedPixelBuffer<Rgba8Pixel>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pixels::VecPixels;
     use crate::thumbs;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -446,35 +446,35 @@ mod tests {
         gradient(w, h).save(path).unwrap();
     }
 
-    fn dims(b: &SharedPixelBuffer<Rgba8Pixel>) -> (u32, u32) {
+    fn dims(b: &VecPixels) -> (u32, u32) {
         (b.width(), b.height())
     }
 
-    fn rgba(p: &Rgba8Pixel) -> [u8; 4] {
+    fn rgba(p: &Rgba8) -> [u8; 4] {
         [p.r, p.g, p.b, p.a]
     }
 
     /// The pixel at the middle of the picture at `path`, decoded whole.
     fn center(path: &Path) -> [u8; 4] {
-        let (img, _) = full(path, 16_384).unwrap();
+        let (img, _) = full::<VecPixels>(path, 16_384).unwrap();
         rgba(&img.as_slice()[(img.height() / 2 * img.width() + img.width() / 2) as usize])
     }
 
     /// The picture at `path` at its own size as ImageIO makes it, drawn by CoreGraphics: how pictures were decoded before
     /// vImage, which `full` still matches.
-    fn drawn(path: &Path) -> Result<SharedPixelBuffer<Rgba8Pixel>, DecodeError> {
+    fn drawn(path: &Path) -> Result<VecPixels, DecodeError> {
         autoreleasepool(|_| {
             let source = open_to_decode(path)?;
             let size = shown(&source).ok_or(DecodeError::Damaged)?.size;
             let image = made(&source, size).ok_or(DecodeError::Damaged)?;
-            let mut buf = SharedPixelBuffer::new(size.0, size.1);
+            let mut buf = VecPixels::new(size.0, size.1);
             draw(&image, &mut buf)?;
             Ok(buf)
         })
     }
 
     /// The largest difference of any channel of any pixel of `a` and `b`, which are the same size.
-    fn max_diff(a: &SharedPixelBuffer<Rgba8Pixel>, b: &SharedPixelBuffer<Rgba8Pixel>) -> u8 {
+    fn max_diff(a: &VecPixels, b: &VecPixels) -> u8 {
         assert_eq!(dims(a), dims(b));
         a.as_bytes().iter().zip(b.as_bytes()).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0)
     }
@@ -525,7 +525,7 @@ mod tests {
         let colors = [[200, 100, 50, 255], [10, 20, 30, 255], [255, 255, 255, 255], [0, 128, 64, 255], [17, 230, 140, 255]];
         let img = RgbaImage::from_fn(colors.len() as u32, 1, |x, _| Rgba(colors[x as usize]));
         img.save(&p).unwrap();
-        let (img, _) = full(&p, 16_384).unwrap();
+        let (img, _) = full::<VecPixels>(&p, 16_384).unwrap();
         for (got, want) in img.as_slice().iter().map(rgba).zip(colors) {
             assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 1), "{got:?} for {want:?}");
         }
@@ -587,11 +587,11 @@ mod tests {
         let p = d.path().join("a.png");
         write_with_imageio(&p, "public.png", &RgbaImage::from_pixel(9, 9, Rgba([200, 100, 50, 128])), "kCGColorSpaceSRGB");
         let image = made(&open_to_decode(&p).unwrap(), (9, 9)).unwrap();
-        let (mut fresh, mut used) = (SharedPixelBuffer::new(9, 9), SharedPixelBuffer::<Rgba8Pixel>::new(9, 9));
+        let (mut fresh, mut used) = (VecPixels::new(9, 9), VecPixels::new(9, 9));
         used.make_mut_bytes().fill(255);
         draw(&image, &mut fresh).unwrap();
         draw(&image, &mut used).unwrap();
-        let first = |b: &SharedPixelBuffer<Rgba8Pixel>| rgba(&b.as_slice()[0]);
+        let first = |b: &VecPixels| rgba(&b.as_slice()[0]);
         assert!(fresh.as_bytes() == used.as_bytes(), "what a failed conversion left shows through: {:?}, not {:?}", first(&used), first(&fresh));
     }
 
@@ -613,7 +613,7 @@ mod tests {
     #[test]
     fn errors_map_to_decode_errors() {
         let d = tempfile::tempdir().unwrap();
-        let fails = |p: &Path| (thumbnail(p, 64, 64).err(), full(p, 16_384).err());
+        let fails = |p: &Path| (thumbnail::<VecPixels>(p, 64, 64).err(), full::<VecPixels>(p, 16_384).err());
         let missing = d.path().join("missing.png");
         assert_eq!(fails(&missing), (Some(DecodeError::Gone), Some(DecodeError::Gone)));
         assert_eq!(size(&missing), None);

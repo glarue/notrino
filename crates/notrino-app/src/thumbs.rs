@@ -12,9 +12,9 @@ use std::time::SystemTime;
 use image::codecs::png::PngDecoder;
 use image::{ColorType, DynamicImage, ExtendedColorType, ImageDecoder, ImageFormat};
 use notrino_core::cloud;
-use slint::{Rgba8Pixel, SharedPixelBuffer};
 
 use crate::picture_decode;
+use crate::pixels::Pixels;
 
 /// The most the thumbnail cache keeps on disk.
 pub const THUMB_CACHE_BYTES: u64 = 200 * 1024 * 1024;
@@ -23,13 +23,26 @@ const BUCKET: u32 = 64;
 /// The widest bucket `largest_cached` looks for.
 const LARGEST_BUCKET: u32 = 4096;
 
-type Deliver = Box<dyn FnOnce(Option<SharedPixelBuffer<Rgba8Pixel>>) + Send>;
+type Deliver<B> = Box<dyn FnOnce(Option<B>) + Send>;
 
 /// A count of openings, shared with the worker, and the one a job is for (`request_while`).
 type Gen = (Arc<AtomicU64>, u64);
 
+/// What the worker keeps between jobs.
+struct WorkerState {
+    dir: Option<PathBuf>,
+    total: u64,
+    max_bytes: u64,
+    decodes: Arc<AtomicUsize>,
+}
+
+/// A job's decode, of whatever buffer type it was asked for.
+type Run = Box<dyn FnOnce(Option<&mut WorkerState>) + Send>;
+
+/// The worker is one thread for every buffer type, so a job carries its own decode.
 enum Job {
-    Decode { path: PathBuf, px_w: u32, gen: Option<Gen>, deliver: Deliver },
+    /// `run(Some(state))` decodes, caches and delivers; `run(None)` delivers `None` at once.
+    Decode { gen: Option<Gen>, run: Run },
     Prune,
 }
 
@@ -92,21 +105,21 @@ fn cache_name(path: &Path, bucket: u32) -> Option<String> {
 }
 
 /// The widest thumbnail of `path` (as it is now) in the cache folder `dir`, if any: buckets from 4096 px down.
-pub fn largest_cached(dir: &Path, path: &Path) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+pub fn largest_cached<B: Pixels>(dir: &Path, path: &Path) -> Option<B> {
     let stamp = stamp(path)?;
     (1..=LARGEST_BUCKET / BUCKET).rev().find_map(|i| read_cached(&dir.join(stamped_name(path, stamp, i * BUCKET))))
 }
 
-/// The cache file `file`, decoded. Thumbnails are cached as 8-bit RGBA PNGs, which decode straight into the buffer Slint
-/// takes; any other file is converted.
-fn read_cached(file: &Path) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+/// The cache file `file`, decoded. Thumbnails are cached as 8-bit RGBA PNGs, which decode straight into the caller's
+/// buffer; any other file is converted.
+fn read_cached<B: Pixels>(file: &Path) -> Option<B> {
     let decoder = PngDecoder::new(BufReader::new(fs::File::open(file).ok()?)).ok()?;
     let (w, h) = decoder.dimensions();
     if decoder.color_type() != ColorType::Rgba8 {
         let img = DynamicImage::from_decoder(decoder).ok()?.into_rgba8();
-        return Some(SharedPixelBuffer::clone_from_slice(img.as_raw(), w, h));
+        return Some(B::clone_from_slice(img.as_raw(), w, h));
     }
-    let mut buf = SharedPixelBuffer::new(w, h);
+    let mut buf = B::new(w, h);
     decoder.read_image(buf.make_mut_bytes()).ok()?;
     Some(buf)
 }
@@ -142,14 +155,14 @@ fn prune_dir(dir: &Path, max_bytes: u64) -> u64 {
     total
 }
 
-fn make(dir: &Option<PathBuf>, total: &mut u64, max_bytes: u64, decodes: &AtomicUsize, path: &Path, px_w: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+fn make<B: Pixels>(dir: &Option<PathBuf>, total: &mut u64, max_bytes: u64, decodes: &AtomicUsize, path: &Path, px_w: u32) -> Option<B> {
     let target = bucket(px_w);
     let file = dir.as_ref().and_then(|d| Some(d.join(cache_name(path, target)?)));
     if let Some(b) = file.as_deref().and_then(read_cached) {
         return Some(b);
     }
     decodes.fetch_add(1, Ordering::SeqCst);
-    let (img, shrunk) = match picture_decode::thumbnail(path, target, MAX_HEIGHT) {
+    let (img, shrunk) = match picture_decode::thumbnail::<B>(path, target, MAX_HEIGHT) {
         Ok(t) => t,
         Err(e) => {
             log::debug!("thumbnail: can't decode {}: {e:?}", path.display());
@@ -177,31 +190,36 @@ fn make(dir: &Option<PathBuf>, total: &mut u64, max_bytes: u64, decodes: &Atomic
 }
 
 fn worker(dir: Option<PathBuf>, max_bytes: u64, decodes: Arc<AtomicUsize>, rx: std::sync::mpsc::Receiver<Job>) {
-    let mut total = dir.as_deref().map_or(0, |d| prune_dir(d, max_bytes)); // once per launch
+    let total = dir.as_deref().map_or(0, |d| prune_dir(d, max_bytes)); // once per launch
+    let mut state = WorkerState { dir, total, max_bytes, decodes };
     for job in rx {
         match job {
             Job::Prune => {
-                if let Some(d) = &dir {
-                    total = prune_dir(d, max_bytes);
+                if let Some(d) = &state.dir {
+                    state.total = prune_dir(d, max_bytes);
                 }
             }
-            Job::Decode { path, px_w, gen, deliver } => {
+            Job::Decode { gen, run } => {
                 // A job for an opening that ended is never read: its delivery comes at once, empty (and is dropped there).
                 let stale = gen.is_some_and(|(now, asked)| now.load(Ordering::SeqCst) != asked);
-                // A decoder, the encoder or the callback that panics costs that picture, not the worker.
-                let out = if stale {
-                    None
-                } else {
-                    catch_unwind(AssertUnwindSafe(|| make(&dir, &mut total, max_bytes, &decodes, &path, px_w))).unwrap_or_else(|_| {
-                        log::warn!("thumbnail: decoding {} panicked", path.display());
-                        None
-                    })
-                };
-                if catch_unwind(AssertUnwindSafe(|| deliver(out))).is_err() {
-                    log::warn!("thumbnail: the callback for {} panicked", path.display());
-                }
+                run(if stale { None } else { Some(&mut state) });
             }
         }
+    }
+}
+
+/// Decodes `path` at `px_w` with the worker's state and hands the result to `deliver`; without the state (a job that is
+/// stale, or never reached the worker) hands it `None`.
+fn decode_job<B: Pixels>(state: Option<&mut WorkerState>, path: &Path, px_w: u32, deliver: Deliver<B>) {
+    // A decoder, the encoder or the callback that panics costs that picture, not the worker.
+    let out = state.and_then(|s| {
+        catch_unwind(AssertUnwindSafe(|| make::<B>(&s.dir, &mut s.total, s.max_bytes, &s.decodes, path, px_w))).unwrap_or_else(|_| {
+            log::warn!("thumbnail: decoding {} panicked", path.display());
+            None
+        })
+    });
+    if catch_unwind(AssertUnwindSafe(|| deliver(out))).is_err() {
+        log::warn!("thumbnail: the callback for {} panicked", path.display());
     }
 }
 
@@ -226,20 +244,21 @@ impl ThumbCache {
 
     /// Decodes `path` at no more than `px_w` (rounded up to 64) wide, off the main thread, never upscaling. `deliver` runs
     /// on the worker thread: `None` for an image that can't be read.
-    pub fn request(&self, path: PathBuf, px_w: u32, deliver: Deliver) {
+    pub fn request<B: Pixels>(&self, path: PathBuf, px_w: u32, deliver: Deliver<B>) {
         self.send(path, px_w, None, deliver);
     }
 
     /// As `request`, for opening `gen.1` of a count of openings (`gen.0`): a job that reaches the worker after the count
     /// moved on reads nothing, and `deliver` gets `None` at once.
-    pub fn request_while(&self, path: PathBuf, px_w: u32, gen: (Arc<AtomicU64>, u64), deliver: Deliver) {
+    pub fn request_while<B: Pixels>(&self, path: PathBuf, px_w: u32, gen: (Arc<AtomicU64>, u64), deliver: Deliver<B>) {
         self.send(path, px_w, Some(gen), deliver);
     }
 
-    fn send(&self, path: PathBuf, px_w: u32, gen: Option<Gen>, deliver: Deliver) {
-        if let Err(e) = self.tx.send(Job::Decode { path, px_w, gen, deliver }) {
-            if let Job::Decode { deliver, .. } = e.0 {
-                deliver(None);
+    fn send<B: Pixels>(&self, path: PathBuf, px_w: u32, gen: Option<Gen>, deliver: Deliver<B>) {
+        let run = Box::new(move |state: Option<&mut WorkerState>| decode_job(state, &path, px_w, deliver));
+        if let Err(e) = self.tx.send(Job::Decode { gen, run }) {
+            if let Job::Decode { run, .. } = e.0 {
+                run(None);
             }
         }
     }
@@ -257,16 +276,16 @@ impl ThumbCache {
 }
 
 /// A blank `w` × `h` PNG's bytes, for tests that write pictures beside notes.
-#[cfg(test)]
-pub(crate) fn test_png(w: u32, h: u32) -> Vec<u8> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_png(w: u32, h: u32) -> Vec<u8> {
     let mut out = std::io::Cursor::new(Vec::new());
     image::RgbaImage::new(w, h).write_to(&mut out, image::ImageFormat::Png).unwrap();
     out.into_inner()
 }
 
 /// A `w` × `h` PNG's bytes whose first pixels hold `mark`'s bytes, the rest blank: PNGs of other marks are other files.
-#[cfg(test)]
-pub(crate) fn test_png_marked(w: u32, h: u32, mark: &[u8]) -> Vec<u8> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_png_marked(w: u32, h: u32, mark: &[u8]) -> Vec<u8> {
     let mut picture = image::RgbaImage::new(w, h);
     assert!(mark.len() <= picture.len(), "a {w} x {h} PNG holds {} bytes, not {}", picture.len(), mark.len());
     picture.iter_mut().zip(mark).for_each(|(px, b)| *px = *b);
@@ -276,13 +295,13 @@ pub(crate) fn test_png_marked(w: u32, h: u32, mark: &[u8]) -> Vec<u8> {
 }
 
 /// Writes a `w` × `h` JPEG to `path` whose EXIF says `orientation`, for tests of turned pictures.
-#[cfg(test)]
-pub(crate) fn test_jpeg_with_orientation(path: &Path, w: u32, h: u32, orientation: u16) {
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_jpeg_with_orientation(path: &Path, w: u32, h: u32, orientation: u16) {
     test_jpeg_of(path, &image::RgbImage::from_pixel(w, h, image::Rgb([200, 30, 30])), orientation);
 }
 
 /// Writes `img` to `path` as a JPEG whose EXIF says `orientation`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_jpeg_of(path: &Path, img: &image::RgbImage, orientation: u16) {
     let mut jpg = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg).unwrap();
@@ -304,6 +323,7 @@ pub(crate) fn test_jpeg_of(path: &Path, img: &image::RgbImage, orientation: u16)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pixels::VecPixels;
     use std::fs::File;
     use std::sync::mpsc;
     use std::time::Duration;
@@ -316,7 +336,7 @@ mod tests {
         File::options().write(true).open(path).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
     }
 
-    fn get(c: &ThumbCache, p: &Path, w: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+    fn get(c: &ThumbCache, p: &Path, w: u32) -> Option<VecPixels> {
         let (tx, rx) = mpsc::channel();
         c.request(p.to_path_buf(), w, Box::new(move |b| tx.send(b).unwrap()));
         rx.recv().unwrap()
@@ -398,7 +418,7 @@ mod tests {
         let p = d.path().join("a.png");
         png(&p, 100, 50);
         let c = ThumbCache::new(d.path().join("cache"), THUMB_CACHE_BYTES);
-        c.request(p.clone(), 64, Box::new(|_| panic!("a bad callback")));
+        c.request(p.clone(), 64, Box::new(|_: Option<VecPixels>| panic!("a bad callback")));
         assert!(get(&c, &p, 64).is_some());
     }
 
@@ -515,7 +535,7 @@ mod tests {
         let held = d.path().join("held.png");
         png(&held, 100, 50);
         let (go, wait) = mpsc::channel::<()>();
-        c.request(held, 64, Box::new(move |_| {
+        c.request(held, 64, Box::new(move |_: Option<VecPixels>| {
             let _ = wait.recv();
         }));
         let mut got = Vec::new();
@@ -523,7 +543,7 @@ mod tests {
             let p = d.path().join(format!("a{i}.png"));
             png(&p, 800, 400);
             let (tx, rx) = mpsc::channel();
-            c.request_while(p, 300, (gen.clone(), 1), Box::new(move |b| tx.send(b).unwrap()));
+            c.request_while(p, 300, (gen.clone(), 1), Box::new(move |b: Option<VecPixels>| tx.send(b).unwrap()));
             got.push(rx);
         }
         gen.store(2, Ordering::SeqCst); // note A was left
@@ -536,7 +556,7 @@ mod tests {
         let p = d.path().join("b.png");
         png(&p, 800, 400);
         let (tx, rx) = mpsc::channel();
-        c.request_while(p, 300, (gen.clone(), 2), Box::new(move |b| tx.send(b).unwrap()));
+        c.request_while(p, 300, (gen.clone(), 2), Box::new(move |b: Option<VecPixels>| tx.send(b).unwrap()));
         assert!(rx.recv().unwrap().is_some());
         assert_eq!(c.decode_count(), 2);
     }
@@ -552,11 +572,11 @@ mod tests {
         assert_eq!(ThumbCache::with_dir(None, THUMB_CACHE_BYTES).dir(), None);
         get(&c, &p, 200).unwrap();
         get(&c, &p, 900).unwrap();
-        assert_eq!(largest_cached(&cache, &p).map(|b| b.width()), Some(960));
+        assert_eq!(largest_cached::<VecPixels>(&cache, &p).map(|b| b.width()), Some(960));
         let other = d.path().join("b.png");
         fs::write(&other, test_png(3000, 2000)).unwrap();
-        assert!(largest_cached(&cache, &other).is_none(), "a picture never asked for");
+        assert!(largest_cached::<VecPixels>(&cache, &other).is_none(), "a picture never asked for");
         set_mtime(&p, 1000);
-        assert!(largest_cached(&cache, &p).is_none(), "the picture changed");
+        assert!(largest_cached::<VecPixels>(&cache, &p).is_none(), "the picture changed");
     }
 }

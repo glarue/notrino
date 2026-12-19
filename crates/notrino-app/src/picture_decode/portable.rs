@@ -7,9 +7,8 @@ use std::path::Path;
 use image::imageops::{self, FilterType};
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageReader, RgbaImage};
-use slint::{Rgba8Pixel, SharedPixelBuffer};
-
 use super::DecodeError;
+use crate::pixels::Pixels;
 
 /// The types this decoder reads, lowercase; a name matches in any case.
 pub const DECODES: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff"];
@@ -102,7 +101,7 @@ fn decode(path: &Path) -> Result<DynamicImage, DecodeError> {
 }
 
 /// The picture at `path` fitted within `max_w` × `max_h`, never enlarged. The flag says it was shrunk.
-pub fn thumbnail(path: &Path, max_w: u32, max_h: u32) -> Result<(SharedPixelBuffer<Rgba8Pixel>, bool), DecodeError> {
+pub fn thumbnail<B: Pixels>(path: &Path, max_w: u32, max_h: u32) -> Result<(B, bool), DecodeError> {
     let mut img = decode(path)?;
     let (w, h) = (img.width(), img.height());
     let shrunk = w > max_w || h > max_h;
@@ -114,7 +113,7 @@ pub fn thumbnail(path: &Path, max_w: u32, max_h: u32) -> Result<(SharedPixelBuff
 
 /// The picture at `path` with no side longer than `max_side`, shrunk with the Catmull-Rom filter (which averages over the
 /// pixels it shrinks), and its own size before that cap.
-pub fn full(path: &Path, max_side: u32) -> Result<(SharedPixelBuffer<Rgba8Pixel>, (u32, u32)), DecodeError> {
+pub fn full<B: Pixels>(path: &Path, max_side: u32) -> Result<(B, (u32, u32)), DecodeError> {
     let img = decode(path)?.into_rgba8();
     let px = img.dimensions();
     let (w, h) = super::capped(px, max_side);
@@ -122,14 +121,15 @@ pub fn full(path: &Path, max_side: u32) -> Result<(SharedPixelBuffer<Rgba8Pixel>
     Ok((buffer(&img), px))
 }
 
-/// `img`'s pixels in the buffer Slint takes: a copy, as the `image` crate decodes into buffers of its own.
-fn buffer(img: &RgbaImage) -> SharedPixelBuffer<Rgba8Pixel> {
-    SharedPixelBuffer::clone_from_slice(img.as_raw(), img.width(), img.height())
+/// `img`'s pixels in the caller's buffer: a copy, as the `image` crate decodes into buffers of its own.
+fn buffer<B: Pixels>(img: &RgbaImage) -> B {
+    B::clone_from_slice(img.as_raw(), img.width(), img.height())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pixels::VecPixels;
     use std::cell::Cell;
     use std::fs;
 
@@ -220,9 +220,9 @@ mod tests {
             let p = d.path().join(name);
             image::RgbImage::from_fn(30, 20, |x, y| image::Rgb([(x * 8) as u8, (y * 12) as u8, 90])).save(&p).unwrap();
             assert_eq!(size(&p), Some((30, 20)), "{name}");
-            let (thumb, shrunk) = thumbnail(&p, 15, 2048).unwrap();
+            let (thumb, shrunk) = thumbnail::<VecPixels>(&p, 15, 2048).unwrap();
             assert_eq!((thumb.width(), shrunk), (15, true), "{name}");
-            let (img, px) = full(&p, 16_384).unwrap();
+            let (img, px) = full::<VecPixels>(&p, 16_384).unwrap();
             assert_eq!(((img.width(), img.height()), px), ((30, 20), (30, 20)), "{name}");
         }
     }
@@ -232,12 +232,12 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("x.heic");
         image::RgbImage::from_pixel(30, 20, image::Rgb([9, 90, 200])).save_with_format(&p, image::ImageFormat::Jpeg).unwrap();
-        assert_eq!(thumbnail(&p, 64, 64).err(), Some(DecodeError::Unsupported));
-        assert_eq!(full(&p, 16_384).err(), Some(DecodeError::Unsupported));
+        assert_eq!(thumbnail::<VecPixels>(&p, 64, 64).err(), Some(DecodeError::Unsupported));
+        assert_eq!(full::<VecPixels>(&p, 16_384).err(), Some(DecodeError::Unsupported));
         assert_eq!(size(&p), None);
         let missing = d.path().join("y.heic");
-        assert_eq!(thumbnail(&missing, 64, 64).err(), Some(DecodeError::Gone));
-        assert_eq!(full(&missing, 16_384).err(), Some(DecodeError::Gone));
+        assert_eq!(thumbnail::<VecPixels>(&missing, 64, 64).err(), Some(DecodeError::Gone));
+        assert_eq!(full::<VecPixels>(&missing, 16_384).err(), Some(DecodeError::Gone));
     }
 
     #[test]
@@ -245,7 +245,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("a.png");
         png(&p, 300, 100);
-        let (img, px) = full(&p, 150).unwrap();
+        let (img, px) = full::<VecPixels>(&p, 150).unwrap();
         assert_eq!(((img.width(), img.height()), px), ((150, 50), (300, 100)));
     }
 }

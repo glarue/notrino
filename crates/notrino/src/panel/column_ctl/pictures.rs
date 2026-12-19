@@ -10,6 +10,7 @@ use slint::{Model, Rgba8Pixel, SharedPixelBuffer};
 
 use super::model::{tail_of, Merge};
 use super::{ColumnCtl, ColumnUi, Preview, CAP_SHARE, MIN_STORED};
+use crate::pixels::SlintPixels;
 use crate::thumbs::image_size;
 use crate::viewer::ViewPicture;
 use crate::{PictureAction, PieceRow};
@@ -149,7 +150,10 @@ impl ColumnCtl {
 
     pub(super) fn request(&self, gen: u64, id: u64, path: PathBuf, px_w: u32) {
         let hop = self.hop.borrow().clone();
-        let deliver = Box::new(move |px| hop(Box::new(move |c: &ColumnCtl, ui: &dyn ColumnUi| c.thumb_arrived(ui, gen, id, px))));
+        let deliver = Box::new(move |px: Option<SlintPixels>| {
+            let px = px.map(|p| p.0);
+            hop(Box::new(move |c: &ColumnCtl, ui: &dyn ColumnUi| c.thumb_arrived(ui, gen, id, px)))
+        });
         self.st.thumbs.request_while(path, px_w, (self.gen.clone(), gen), deliver);
     }
 

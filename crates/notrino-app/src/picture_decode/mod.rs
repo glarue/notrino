@@ -1,12 +1,12 @@
 //! Decoding pictures: their size, a thumbnail and the full picture, through one interface whatever decoder is behind it.
 //! Every decoder follows the same rules: a path that doesn't exist is `Gone`; a type it has no decoder for, judged by the
 //! file's extension, is `Unsupported`; a file that can't be opened is `Unreadable`; and a file of a supported type whose
-//! content doesn't decode, a truncated one included, is `Damaged`. Pixels come in the buffer Slint takes: 8-bit sRGB
-//! RGBA, not premultiplied.
+//! content doesn't decode, a truncated one included, is `Damaged`. Pixels come in the buffer the caller names (`Pixels`):
+//! 8-bit sRGB RGBA, not premultiplied.
 
 use std::path::Path;
 
-use slint::{Rgba8Pixel, SharedPixelBuffer};
+use crate::pixels::Pixels;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -38,12 +38,12 @@ pub fn size(path: &Path) -> Option<(u32, u32)> {
 }
 
 /// The picture at `path` fitted within `max_w` × `max_h`, never enlarged. The flag says it was shrunk.
-pub fn thumbnail(path: &Path, max_w: u32, max_h: u32) -> Result<(SharedPixelBuffer<Rgba8Pixel>, bool), DecodeError> {
+pub fn thumbnail<B: Pixels>(path: &Path, max_w: u32, max_h: u32) -> Result<(B, bool), DecodeError> {
     imp::thumbnail(path, max_w, max_h)
 }
 
 /// The picture at `path` with no side longer than `max_side`, and its own size (EXIF orientation applied) before that cap.
-pub fn full(path: &Path, max_side: u32) -> Result<(SharedPixelBuffer<Rgba8Pixel>, (u32, u32)), DecodeError> {
+pub fn full<B: Pixels>(path: &Path, max_side: u32) -> Result<(B, (u32, u32)), DecodeError> {
     imp::full(path, max_side)
 }
 

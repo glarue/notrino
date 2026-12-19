@@ -15,6 +15,7 @@ use std::time::Duration;
 use image::codecs::jpeg::JpegEncoder;
 use image::{GenericImageView, ImageEncoder, Rgb};
 use notrino::picture_decode;
+use notrino::pixels::SlintPixels;
 use notrino::thumbs::{ThumbCache, THUMB_CACHE_BYTES};
 use notrino::viewer::decode::{Decoded, Decoder};
 use objc2_core_graphics::CGColorSpace;
@@ -162,7 +163,7 @@ fn view_in_box(d: &Decoder, rx: &Receiver<String>, id: u64, (path, shown): (&Pat
 /// A thumbnail of `path` at `px_w` wide through the app's thumbnail queue, dropped on arrival.
 fn thumb_once(c: &ThumbCache, path: &Path, px_w: u32) {
     let (tx, rx) = mpsc::channel();
-    c.request(path.to_path_buf(), px_w, Box::new(move |b| tx.send(b.map(|b| b.width())).unwrap()));
+    c.request(path.to_path_buf(), px_w, Box::new(move |b: Option<SlintPixels>| tx.send(b.map(|b| b.0.width())).unwrap()));
     assert!(rx.recv_timeout(WAIT).unwrap().is_some());
 }
 
@@ -256,7 +257,7 @@ fn opening_a_large_picture_holds_few_full_size_copies_and_keeps_none() {
     view_once(&d, &rx, 1, (&small, (64, 48)), &missing);
     view_once(&d, &rx, 2, (&small_turned, (48, 64)), &missing);
     thumb_once(&thumbs, &small, 32);
-    picture_decode::full(&small, 16_384).unwrap();
+    picture_decode::full::<SlintPixels>(&small, 16_384).unwrap();
 
     let peak = Peak::start();
     let id = std::cell::Cell::new(10);
@@ -273,15 +274,15 @@ fn opening_a_large_picture_holds_few_full_size_copies_and_keeps_none() {
         measure("viewer, untagged", COPY, COPY * 5 / 2, COPY / 2, &peak, || view(&plain, (W, H))),
         measure("viewer, Display P3", COPY, COPY * 5 / 2, COPY / 2, &peak, || view(&p3, (W, H))),
         measure("viewer, JPEG turned", COPY, COPY * 5 / 2, COPY / 2, &peak, || view(&turned, (H, W))),
-        measure("picture_decode::full", COPY, COPY * 5 / 2, COPY / 2, &peak, || drop(picture_decode::full(&p3, 16_384).unwrap())),
+        measure("picture_decode::full", COPY, COPY * 5 / 2, COPY / 2, &peak, || drop(picture_decode::full::<SlintPixels>(&p3, 16_384).unwrap())),
         measure("thumbnail 1792, untagged", COPY, COPY * 5 / 2, COPY / 2, &peak, || thumb_once(&thumbs, &plain, 1792)),
         measure("thumbnail 1792, Display P3", COPY, COPY * 5 / 2, COPY / 2, &peak, || thumb_once(&thumbs, &p3, 1792)),
         // The thumbnail ImageIO makes at the fit size leaves one copy of that size in the purgeable zone.
         measure("viewer open, panorama", fit_copy, OPEN_PEAK, fit_copy * 3 / 2, &peak, || view_pano(None)),
         // A full decode holds the picture twice: ImageIO's hardware decoder and the buffer, not a third.
         measure("viewer zoom, panorama", full_copy, full_copy * 5 / 2, full_copy / 2, &peak, || view_pano(Some(PANO))),
-        measure("picture_decode::full, JPEG turned a half", COPY, COPY * 5 / 2, COPY / 2, &peak, || drop(picture_decode::full(&half, 16_384).unwrap())),
-        measure("picture_decode::full, JPEG turned a quarter", COPY, COPY * 5 / 2, COPY / 2, &peak, || drop(picture_decode::full(&turned, 16_384).unwrap())),
+        measure("picture_decode::full, JPEG turned a half", COPY, COPY * 5 / 2, COPY / 2, &peak, || drop(picture_decode::full::<SlintPixels>(&half, 16_384).unwrap())),
+        measure("picture_decode::full, JPEG turned a quarter", COPY, COPY * 5 / 2, COPY / 2, &peak, || drop(picture_decode::full::<SlintPixels>(&turned, 16_384).unwrap())),
     ];
     let table = costs.iter().map(Cost::line).collect::<Vec<_>>().join("\n");
     eprintln!("{table}");

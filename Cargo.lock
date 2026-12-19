@@ -3622,6 +3622,7 @@ dependencies = [
  "proptest",
  "raw-window-handle",
  "rfd",
+ "rgb",
  "serde",
  "serde_json",
  "tempfile",

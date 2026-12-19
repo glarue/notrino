@@ -14,6 +14,7 @@ use slint::{Rgba8Pixel, SharedPixelBuffer};
 use super::geometry::MAX_TEXTURE;
 use super::gpu::{GpuHandle, GpuPicture, UploadError};
 use crate::picture_decode::{self, DecodeError};
+use crate::pixels::SlintPixels;
 use crate::thumbs;
 
 /// Why a picture can't be shown.
@@ -94,12 +95,12 @@ fn decoded(
 
 /// The copy of `path` shown at fit: within `w` × `h` device px, never enlarged.
 fn fit(path: &Path, (w, h): (u32, u32)) -> Result<SharedPixelBuffer<Rgba8Pixel>, Fail> {
-    decoded(path, || picture_decode::thumbnail(path, w, h).map(|(buf, _)| buf))
+    decoded(path, || picture_decode::thumbnail::<SlintPixels>(path, w, h).map(|(buf, _)| buf.0))
 }
 
 /// `path` at full size, capped to one texture.
 fn full(path: &Path) -> Result<SharedPixelBuffer<Rgba8Pixel>, Fail> {
-    decoded(path, || picture_decode::full(path, MAX_TEXTURE).map(|(buf, _)| buf))
+    decoded(path, || picture_decode::full::<SlintPixels>(path, MAX_TEXTURE).map(|(buf, _)| buf.0))
 }
 
 /// `buf` uploaded on `gpu`'s device. An upload that panics costs that texture, not the worker: it is an error.
@@ -147,7 +148,7 @@ impl<F: Fn(Decoded)> Worker<F> {
             return;
         }
         // A decoder that panics costs that picture, not the worker.
-        let cached = self.thumbs_dir.as_deref().and_then(|d| catch_unwind(|| thumbs::largest_cached(d, path)).ok().flatten());
+        let cached = self.thumbs_dir.as_deref().and_then(|d| catch_unwind(|| thumbs::largest_cached::<SlintPixels>(d, path).map(|b| b.0)).ok().flatten());
         if let Some(buf) = cached {
             self.send(id, Decoded::Placeholder { id, buf });
         }
@@ -390,7 +391,7 @@ mod tests {
         let c = ThumbCache::new(cache.clone(), THUMB_CACHE_BYTES);
         for w in [200, 900] {
             let (tx, made) = mpsc::channel();
-            c.request(p.clone(), w, Box::new(move |b| tx.send(b.is_some()).unwrap()));
+            c.request(p.clone(), w, Box::new(move |b: Option<SlintPixels>| tx.send(b.is_some()).unwrap()));
             assert!(made.recv_timeout(WAIT).unwrap());
         }
         let (d, rx) = rig(Some(cache));
