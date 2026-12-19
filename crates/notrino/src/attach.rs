@@ -13,6 +13,7 @@ use notrino_core::store::{AttachOutcome, PictureSource, StoreError};
 
 use crate::appstate::AppState;
 use crate::error::Notice;
+use crate::uiloop::Ui;
 
 /// The line while pictures are being attached and what would follow waits for them: a save carrying them in the panel
 /// (`service::run_save_on_copy_thread`), a Browse edit's note being created with them, or their copies into it.
@@ -96,13 +97,13 @@ fn start_copy_thread() -> mpsc::Sender<Job> {
     tx
 }
 
-/// Runs `job` on the copy thread (`AppState::copies`), and hands what it gives to `land` on the event loop
-/// (`slint::invoke_from_event_loop`).
-pub fn on_copy_thread<T: Send + 'static>(st: &Arc<AppState>, job: impl FnOnce(&AppState) -> T + Send + 'static, land: impl FnOnce(T) + Send + 'static) {
-    let worker = st.clone();
+/// Runs `job` on the copy thread (`AppState::copies`), and hands what it gives to `land` on the event loop `ui`
+/// (`UiLoop::post`).
+pub fn on_copy_thread<T: Send + 'static>(st: &Arc<AppState>, ui: &Ui, job: impl FnOnce(&AppState) -> T + Send + 'static, land: impl FnOnce(T) + Send + 'static) {
+    let (worker, ui) = (st.clone(), ui.clone());
     st.copies.send(move || {
         let out = job(&worker);
-        let _ = slint::invoke_from_event_loop(move || land(out));
+        ui.post(Box::new(move || land(out)));
     });
 }
 
@@ -282,9 +283,9 @@ pub fn copy_pictures(st: &AppState, note_rel: &Path, sources: &[PictureSource]) 
 }
 
 /// Copies `sources` into the `.assets` folder of the note at `note_rel` on the copy thread (`copy_pictures`), without
-/// waiting for it; `done` gets the outcome on the event loop (`on_copy_thread`).
-pub fn attach_to_note(st: &Arc<AppState>, note_rel: PathBuf, sources: Vec<PictureSource>, done: impl FnOnce(AttachOutcome) + Send + 'static) {
-    on_copy_thread(st, move |st| copy_pictures(st, &note_rel, &sources), done);
+/// waiting for it; `done` gets the outcome on the event loop `ui` (`on_copy_thread`).
+pub fn attach_to_note(st: &Arc<AppState>, ui: &Ui, note_rel: PathBuf, sources: Vec<PictureSource>, done: impl FnOnce(AttachOutcome) + Send + 'static) {
+    on_copy_thread(st, ui, move |st| copy_pictures(st, &note_rel, &sources), done);
 }
 
 /// An outcome with no lines, every source in `failed` with `kind`.

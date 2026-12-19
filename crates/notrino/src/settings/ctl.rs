@@ -2964,7 +2964,7 @@ pub(crate) mod tests {
         let (r, about) = rig_with_about_window();
         let fake = FakeBackend::new(checks);
         let record = r._sd.path().join(crate::update::record::FILE);
-        let u = UpdateCtl::new(Some(fake.clone()), Placement::Writable, record, r.ctl.st.settings.get().check_updates);
+        let u = UpdateCtl::new(Some(fake.clone()), Placement::Writable, record, r.ctl.st.settings.get().check_updates, env!("CARGO_PKG_VERSION"), crate::slint_loop::ui());
         crate::app::connect_updates(&u, &r.sc);
         (r, about, u, fake)
     }
@@ -3005,7 +3005,7 @@ pub(crate) mod tests {
         use crate::update::mover::fakes::{FakeOps, ON_DMG};
         let (r, about) = rig_with_about_window();
         let record = r._sd.path().join(crate::update::record::FILE);
-        let u = UpdateCtl::new(Some(FakeBackend::new(Vec::new())), Placement::DiskImage, record, false);
+        let u = UpdateCtl::new(Some(FakeBackend::new(Vec::new())), Placement::DiskImage, record, false, env!("CARGO_PKG_VERSION"), crate::slint_loop::ui());
         let ops = Rc::new(FakeOps::new());
         ops.fail_on("copy");
         u.set_mover(ON_DMG.into(), ops.clone());
@@ -3141,7 +3141,7 @@ pub(crate) mod tests {
     fn release_notes_only_with_an_updater() {
         let (r, about) = rig_with_about_window();
         let record = r._sd.path().join(crate::update::record::FILE);
-        let u = UpdateCtl::new(None, Placement::Writable, record, true);
+        let u = UpdateCtl::new(None, Placement::Writable, record, true, env!("CARGO_PKG_VERSION"), crate::slint_loop::ui());
         crate::app::connect_updates(&u, &r.sc);
         about.show().unwrap();
         assert_eq!(u.status(), Status::Off);

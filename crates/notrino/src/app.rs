@@ -3523,7 +3523,7 @@ impl Ctl {
         // Pictures attached to the note being edited copy on the copy thread, and land through the event loop.
         let st = self.st.clone();
         self.note.set_copier(move |job| {
-            crate::attach::on_copy_thread(&st, job, |landed| {
+            crate::attach::on_copy_thread(&st, &crate::slint_loop::ui(), job, |landed| {
                 if let Some(ctl) = CTL.with(|c| c.borrow().clone()) {
                     landed(&ctl.note);
                 }
@@ -4221,7 +4221,7 @@ fn updater(st: &AppState) -> Rc<UpdateCtl> {
     use crate::update::place::{classify, MacProbe, Placement};
     let bundle = crate::platform::app_paths().bundle.clone();
     let placement = bundle.as_deref().map_or(Placement::Writable, |b| classify(b, &MacProbe));
-    let u = UpdateCtl::new(crate::update::velo::velopack_backend(), placement, crate::update::record::path(), st.settings.get().check_updates);
+    let u = UpdateCtl::new(crate::update::velo::velopack_backend(), placement, crate::update::record::path(), st.settings.get().check_updates, env!("CARGO_PKG_VERSION"), crate::slint_loop::ui());
     u.set_quit_hook(|| dispatch_later(Input::Quit));
     #[cfg(target_os = "macos")]
     if let Some(b) = bundle {
@@ -4348,7 +4348,7 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
     // through the event loop.
     let copier = st.clone();
     browse.set_copier(move |job| {
-        crate::attach::on_copy_thread(&copier, job, |landed| {
+        crate::attach::on_copy_thread(&copier, &crate::slint_loop::ui(), job, |landed| {
             if let Some(b) = BROWSE.with(|b| b.borrow().clone()) {
                 landed(&b);
             }
@@ -4703,7 +4703,7 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
         // A degraded toast holds a switched-off icon on until it ends; a plain save pulses the icon.
         let ts = ts2.clone();
         let pulse = save_pulse(icon.as_ref(), &ctl2);
-        *toaster.borrow_mut() = Some(crate::toast::Toaster::new(icon, Rc::new(move |on| ts.hold(on)), pulse));
+        *toaster.borrow_mut() = Some(crate::toast::Toaster::new(icon, Rc::new(move |on| ts.hold(on)), pulse, crate::slint_loop::ui()));
         // Drafts waiting in memory pin their warning on the icon, held on, until they are written.
         let pin = toaster.clone();
         ctl2.set_waiting_sink(move |line| {
@@ -4836,7 +4836,7 @@ pub(crate) mod key_tests {
         tray.set_sink(move |on| l.borrow_mut().push(on));
         tray.sync_unattached(&notrino_core::Settings { menu_bar_icon: false, ..Default::default() }, false);
         let t = tray.clone();
-        let toaster = crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), None);
+        let toaster = crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), None, crate::slint_loop::ui());
         toaster.show(&Notice::Degraded("Couldn't append · saved as a new note".into()));
         assert_eq!(*log.borrow(), [false, true], "the icon shows for it");
         mock_elapsed_time(Duration::from_millis(1000));
@@ -7369,7 +7369,7 @@ pub(crate) mod key_tests {
         tray.set_sink(move |on| l.borrow_mut().push(on));
         tray.sync_unattached(&notrino_core::Settings { menu_bar_icon: false, ..Default::default() }, false);
         let t = tray.clone();
-        let toaster = Rc::new(crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), None));
+        let toaster = Rc::new(crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), None, crate::slint_loop::ui()));
         let pin = toaster.clone();
         ctl.set_waiting_sink(move |line| pin.pin(line));
         (toaster, log)
@@ -7470,7 +7470,7 @@ pub(crate) mod key_tests {
         tray.set_sink(move |on| l.borrow_mut().push(on));
         tray.sync_unattached(&notrino_core::Settings { menu_bar_icon: false, ..Default::default() }, false);
         let t = tray.clone();
-        let toaster = crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), None);
+        let toaster = crate::toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), None, crate::slint_loop::ui());
         toaster.pin(Some("waiting"));
         assert_eq!((log.borrow().clone(), toaster.text().as_deref()), (vec![false, true], Some("waiting")));
         toaster.show(&Notice::Degraded("Screenshot failed · the note saves without it".into()));
@@ -11241,7 +11241,7 @@ pub(crate) mod key_tests {
     /// found and downloaded what `fake` answers first.
     fn ready_updater(fake: &Arc<FakeBackend>, dir: &std::path::Path) -> (Rc<UpdateCtl>, Rc<Cell<u32>>) {
         backend();
-        let u = UpdateCtl::new(Some(fake.clone()), UpdatePlacement::Writable, dir.join(crate::update::record::FILE), false);
+        let u = UpdateCtl::new(Some(fake.clone()), UpdatePlacement::Writable, dir.join(crate::update::record::FILE), false, env!("CARGO_PKG_VERSION"), crate::slint_loop::ui());
         let quits = Rc::new(Cell::new(0));
         let q = quits.clone();
         u.set_quit_hook(move || q.set(q.get() + 1));
@@ -11328,7 +11328,7 @@ pub(crate) mod key_tests {
             backend();
             let (menu, routes, offer) = tray_rig();
             let d = tempfile::tempdir().unwrap();
-            let u = UpdateCtl::new(Some(FakeBackend::new(Vec::new())), placement.clone(), d.path().join(crate::update::record::FILE), false);
+            let u = UpdateCtl::new(Some(FakeBackend::new(Vec::new())), placement.clone(), d.path().join(crate::update::record::FILE), false, env!("CARGO_PKG_VERSION"), crate::slint_loop::ui());
             let ops = Rc::new(FakeOps::new());
             u.set_mover(bundle.into(), ops.clone());
             let quits = Rc::new(Cell::new(0));

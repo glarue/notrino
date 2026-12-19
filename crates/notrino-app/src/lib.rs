@@ -37,6 +37,7 @@ pub mod statefile;
 pub mod theme;
 pub mod thumbs;
 pub mod trace;
+pub mod uiloop;
 pub mod update;
 pub mod viewer;
 pub mod window;

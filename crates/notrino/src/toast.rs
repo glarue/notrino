@@ -8,6 +8,7 @@ use std::time::Duration;
 use tray_icon::TrayIcon;
 
 use crate::error::{Notice, DEGRADED_MS};
+use crate::uiloop::Ui;
 
 /// Shown (a success) when a dismiss kept a draft.
 pub const DRAFT_KEPT: &str = "Draft kept · ⌥⌘Z to restore";
@@ -67,9 +68,12 @@ fn set_text(tray: &TrayIcon, msg: Option<&str>) {
 }
 
 /// Shows notices on one tray icon, each for its policy time (`Notice::lasts`), over a line that may be pinned there
-/// (`pin`); a plain save pulses the icon instead where it can (`Pulse`). Main thread only (it uses `slint::Timer`).
+/// (`pin`); a plain save pulses the icon instead where it can (`Pulse`). Main thread only (it times toasts on the
+/// `UiLoop`).
 pub struct Toaster {
     inner: Rc<Inner>,
+    /// Ends each toast when its time is up.
+    ui: Ui,
 }
 
 struct Inner {
@@ -94,7 +98,7 @@ struct Inner {
 }
 
 impl Toaster {
-    pub fn new(tray: Option<TrayIcon>, hold: Rc<dyn Fn(bool)>, pulse: Option<Rc<dyn Pulse>>) -> Self {
+    pub fn new(tray: Option<TrayIcon>, hold: Rc<dyn Fn(bool)>, pulse: Option<Rc<dyn Pulse>>, ui: Ui) -> Self {
         let inner = Inner {
             tray,
             hold,
@@ -106,7 +110,7 @@ impl Toaster {
             text: RefCell::new(None),
             pulse,
         };
-        Toaster { inner: Rc::new(inner) }
+        Toaster { inner: Rc::new(inner), ui }
     }
 
     /// Shows `n` until it ends or a later toast replaces it. Anything but a success holds the icon on (a degraded
@@ -134,7 +138,7 @@ impl Toaster {
         inner.sync_hold();
         let lasts = n.lasts().unwrap_or(Duration::from_millis(DEGRADED_MS));
         let inner = inner.clone();
-        slint::Timer::single_shot(lasts, move || inner.expire(gen));
+        self.ui.once(lasts, Box::new(move || inner.expire(gen)));
     }
 
     /// Pins `line` on the icon until it is unpinned (`None`): it shows whenever no toast does, and holds a switched-off
@@ -199,6 +203,8 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uiloop::ManualLoop;
+    use std::sync::Arc;
 
     #[test]
     fn latest_toast_wins() {
@@ -222,32 +228,33 @@ mod tests {
         }
     }
 
-    /// A toaster with no icon and a pulse (as on macOS), and what its hold and its pulse heard.
-    fn toaster() -> (Toaster, Rc<RefCell<Vec<bool>>>, Rc<RefCell<Vec<&'static str>>>) {
-        i_slint_backend_testing::init_no_event_loop();
+    /// A toaster with no icon and a pulse (as on macOS), what its hold and its pulse heard, and the loop it times its
+    /// toasts on.
+    fn toaster() -> (Toaster, Rc<RefCell<Vec<bool>>>, Rc<RefCell<Vec<&'static str>>>, Arc<ManualLoop>) {
+        let l = ManualLoop::new();
         let (holds, pulses) = (Rc::new(RefCell::new(vec![])), Rc::new(RefCell::new(vec![])));
         let h = holds.clone();
-        let t = Toaster::new(None, Rc::new(move |on| h.borrow_mut().push(on)), Some(Rc::new(Recording(pulses.clone()))));
-        (t, holds, pulses)
+        let t = Toaster::new(None, Rc::new(move |on| h.borrow_mut().push(on)), Some(Rc::new(Recording(pulses.clone()))), l.ui());
+        (t, holds, pulses, l)
     }
 
     /// Without a pulse (off macOS), a plain save says "Saved" for a success's time, as before, and doesn't hold the
     /// icon on.
     #[test]
     fn without_a_pulse_a_save_says_saved() {
-        i_slint_backend_testing::init_no_event_loop();
+        let l = ManualLoop::new();
         let holds = Rc::new(RefCell::new(vec![]));
         let h = holds.clone();
-        let t = Toaster::new(None, Rc::new(move |on| h.borrow_mut().push(on)), None);
+        let t = Toaster::new(None, Rc::new(move |on| h.borrow_mut().push(on)), None, l.ui());
         t.show(&Notice::Saved);
         assert_eq!(t.text().as_deref(), Some("Saved"));
-        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(crate::error::SUCCESS_MS + 100));
+        l.advance(Duration::from_millis(crate::error::SUCCESS_MS + 100));
         assert_eq!((t.text(), holds.borrow().clone()), (None, vec![]), "it ends, and never held the icon");
     }
 
     #[test]
     fn a_save_pulses_instead_of_saying_saved() {
-        let (t, holds, pulses) = toaster();
+        let (t, holds, pulses, _) = toaster();
         t.show(&Notice::Saved);
         assert_eq!(t.text(), None);
         assert_eq!(*pulses.borrow(), ["play"]);
@@ -258,23 +265,23 @@ mod tests {
     /// warning and the pulse).
     #[test]
     fn a_save_leaves_a_text_toast_to_its_own_time() {
-        let (t, holds, pulses) = toaster();
+        let (t, holds, pulses, l) = toaster();
         t.show(&Notice::Degraded("x".into()));
         assert_eq!((t.text().as_deref(), holds.borrow().clone()), (Some("x"), vec![true]));
         pulses.borrow_mut().clear();
         t.show(&Notice::Saved);
         assert_eq!(*pulses.borrow(), ["play"], "the pulse plays");
         assert_eq!((t.text().as_deref(), holds.borrow().clone()), (Some("x"), vec![true]), "the toast and its hold stay");
-        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(DEGRADED_MS - 100));
+        l.advance(Duration::from_millis(DEGRADED_MS - 100));
         assert_eq!((t.text().as_deref(), holds.borrow().clone()), (Some("x"), vec![true]), "for the toast's whole time");
-        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(200));
+        l.advance(Duration::from_millis(200));
         assert_eq!((t.text(), holds.borrow().clone()), (None, vec![true, false]), "then they end on its timer");
         assert_eq!(*pulses.borrow(), ["play"]);
     }
 
     #[test]
     fn a_save_keeps_a_pinned_line() {
-        let (t, _, pulses) = toaster();
+        let (t, _, pulses, _) = toaster();
         t.pin(Some("waiting"));
         pulses.borrow_mut().clear();
         t.show(&Notice::Saved);
@@ -284,11 +291,11 @@ mod tests {
 
     #[test]
     fn a_text_toast_or_pin_stops_the_pulse() {
-        let (t, _, pulses) = toaster();
+        let (t, _, pulses, l) = toaster();
         t.show(&Notice::Saved);
         t.show(&Notice::Degraded("x".into()));
         assert_eq!(*pulses.borrow(), ["play", "stop"]);
-        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(DEGRADED_MS + 100)); // the toast ends
+        l.advance(Duration::from_millis(DEGRADED_MS + 100)); // the toast ends
         t.show(&Notice::Saved);
         t.pin(Some("w"));
         assert_eq!(*pulses.borrow(), ["play", "stop", "play", "stop"]);
@@ -297,7 +304,7 @@ mod tests {
 
     #[test]
     fn a_second_save_restarts_the_pulse() {
-        let (t, _, pulses) = toaster();
+        let (t, _, pulses, _) = toaster();
         t.show(&Notice::Saved);
         t.show(&Notice::Saved);
         assert_eq!(*pulses.borrow(), ["play", "play"]);

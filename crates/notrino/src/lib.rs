@@ -34,6 +34,7 @@ pub mod service;
 pub mod settings;
 pub use notrino_app::shell;
 pub use notrino_app::sizer;
+pub mod slint_loop;
 pub use notrino_app::spell;
 #[cfg(test)]
 use notrino_app::stall;
@@ -46,6 +47,7 @@ pub use notrino_app::thumbs;
 pub mod toast;
 pub mod trash_wait;
 pub use notrino_app::trace;
+pub use notrino_app::uiloop;
 pub mod update;
 pub mod viewer;
 pub mod watch;

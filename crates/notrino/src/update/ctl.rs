@@ -4,7 +4,7 @@
 //! version downloads it, and the update is then ready for a restart (`restart`): it is handed to the updater, and
 //! Nōtrino quits as Quit does. The next launch settles that restart (`record::launch_outcome`): an update that didn't
 //! apply shows as Failed, and isn't fetched again by an automatic check that day. The backend's checks and downloads
-//! run on a worker thread, and what they give lands back here through the event loop (`slint::invoke_from_event_loop`).
+//! run on a worker thread, and what they give lands back here through the event loop (`UiLoop::post`).
 //! Each change of status goes to whoever listens (`on_change`), worded for the About card by `status_line`
 //! (`UpdateCtl::line`, which also says why a move to Applications failed) and `status_action`, for the panel's footer
 //! once by `take_ready_hint`.
@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime};
 use super::mover::{self, Moved, MoveOps};
 use super::place::Placement;
 use super::{due, record, Backend, Status, FIRST_CHECK_DELAY, TICK};
+use crate::uiloop::{TimerGuard, Ui};
 
 /// The reason a backend call gives when it panicked.
 const STOPPED: &str = "the updater stopped unexpectedly";
@@ -181,10 +182,12 @@ pub struct UpdateCtl {
     started: Cell<SystemTime>,
     /// When this run last asked the feed, answered or not: a failed check waits for the next due time too.
     asked: Cell<Option<SystemTime>>,
+    /// The event loop: the timers below run on it, and what the worker gives lands through it.
+    ui: Ui,
     /// The first look, `FIRST_CHECK_DELAY` after `start` ...
-    first: slint::Timer,
+    first: RefCell<Option<TimerGuard>>,
     /// ... then one every `TICK`.
-    ticker: slint::Timer,
+    ticker: RefCell<Option<TimerGuard>>,
     listeners: RefCell<Vec<Listener>>,
     /// What the worker gave, waiting to land here.
     tx: mpsc::Sender<Done>,
@@ -195,14 +198,15 @@ pub struct UpdateCtl {
 
 impl UpdateCtl {
     /// The updater over `backend` (none: a development build) for an app at `placement`, its record at
-    /// `record_path`, with the `check_updates` setting `auto`. With a backend, it settles the restart the record hands
-    /// off to, if any (`settle_launch`). Nothing else runs until `start`.
-    pub fn new(backend: Option<Arc<dyn Backend>>, placement: Placement, record_path: PathBuf, auto: bool) -> Rc<Self> {
-        Self::with_clock(backend, placement, record_path, auto, Rc::new(SystemTime::now), env!("CARGO_PKG_VERSION"))
+    /// `record_path`, with the `check_updates` setting `auto`, `current` the running version, on the event loop `ui`.
+    /// With a backend, it settles the restart the record hands off to, if any (`settle_launch`). Nothing else runs until
+    /// `start`.
+    pub fn new(backend: Option<Arc<dyn Backend>>, placement: Placement, record_path: PathBuf, auto: bool, current: &str, ui: Ui) -> Rc<Self> {
+        Self::with_clock(backend, placement, record_path, auto, Rc::new(SystemTime::now), current, ui)
     }
 
-    /// `new`, reading the wall clock through `clock`, with `current` the running version.
-    pub(crate) fn with_clock(backend: Option<Arc<dyn Backend>>, placement: Placement, record_path: PathBuf, auto: bool, clock: Clock, current: &str) -> Rc<Self> {
+    /// `new`, reading the wall clock through `clock`.
+    pub(crate) fn with_clock(backend: Option<Arc<dyn Backend>>, placement: Placement, record_path: PathBuf, auto: bool, clock: Clock, current: &str, ui: Ui) -> Rc<Self> {
         let failed = backend.as_ref().and_then(|_| settle_launch(&record_path, current, &local_day(clock())));
         let status = match (&backend, placement, failed) {
             (None, ..) => Status::Off,
@@ -228,8 +232,9 @@ impl UpdateCtl {
             clock,
             started: Cell::new(now),
             asked: Cell::new(None),
-            first: slint::Timer::default(),
-            ticker: slint::Timer::default(),
+            ui,
+            first: RefCell::new(None),
+            ticker: RefCell::new(None),
             listeners: RefCell::new(Vec::new()),
             tx,
             rx,
@@ -248,9 +253,9 @@ impl UpdateCtl {
     pub fn start(&self) {
         self.started.set((self.clock)());
         let w = self.me.clone();
-        self.first.start(slint::TimerMode::SingleShot, FIRST_CHECK_DELAY, move || with(&w, UpdateCtl::tick));
+        self.first.replace(Some(self.ui.timer(false, FIRST_CHECK_DELAY, Box::new(move || with(&w, UpdateCtl::tick)))));
         let w = self.me.clone();
-        self.ticker.start(slint::TimerMode::Repeated, TICK, move || with(&w, UpdateCtl::tick));
+        self.ticker.replace(Some(self.ui.timer(true, TICK, Box::new(move || with(&w, UpdateCtl::tick)))));
     }
 
     /// The `check_updates` setting changed: checks run on their own only while it is on.
@@ -440,10 +445,10 @@ impl UpdateCtl {
     /// Runs `job` with the backend on a worker thread; what it gives lands here through the event loop (`land_all`).
     fn on_worker(&self, job: impl FnOnce(&dyn Backend) -> Done + Send + 'static) {
         let Some(b) = self.backend.clone() else { return };
-        let tx = self.tx.clone();
+        let (tx, ui) = (self.tx.clone(), self.ui.clone());
         let spawned = std::thread::Builder::new().name("notrino-update".into()).spawn(move || {
             let _ = tx.send(job(&*b));
-            let _ = slint::invoke_from_event_loop(land_all);
+            ui.post(Box::new(land_all));
         });
         match spawned {
             Ok(h) => *self.worker.borrow_mut() = Some(h),
@@ -681,6 +686,7 @@ pub(crate) mod fakes {
 mod tests {
     use super::fakes::FakeBackend;
     use super::*;
+    use crate::uiloop::ManualLoop;
     use std::time::UNIX_EPOCH;
     use tempfile::TempDir;
 
@@ -702,6 +708,8 @@ mod tests {
         fake: Arc<FakeBackend>,
         /// The wall clock the ctl reads.
         clock: Rc<Cell<SystemTime>>,
+        /// The event loop the ctl runs on.
+        l: Arc<ManualLoop>,
         u: Rc<UpdateCtl>,
         /// Each status `on_change` reported, in order.
         seen: Rc<RefCell<Vec<Status>>>,
@@ -713,7 +721,7 @@ mod tests {
     /// running `current`, with its record in a temp dir holding `seed` and its wall clock at `launch()`. Its Restart's
     /// quit is counted.
     fn rig_full(fake: Option<Arc<FakeBackend>>, placement: Placement, auto: bool, current: &str, seed: &record::Record) -> Rig {
-        crate::app::key_tests::backend();
+        let l = ManualLoop::new();
         let d = tempfile::tempdir().unwrap();
         let path = d.path().join(record::FILE);
         if *seed != record::Record::default() {
@@ -722,7 +730,7 @@ mod tests {
         let clock = Rc::new(Cell::new(launch()));
         let c = clock.clone();
         let backend = fake.clone().map(|f| f as Arc<dyn Backend>);
-        let u = UpdateCtl::with_clock(backend, placement, path.clone(), auto, Rc::new(move || c.get()), current);
+        let u = UpdateCtl::with_clock(backend, placement, path.clone(), auto, Rc::new(move || c.get()), current, l.ui());
         let seen = Rc::new(RefCell::new(Vec::new()));
         let s = seen.clone();
         u.on_change(move |st| s.borrow_mut().push(st.clone()));
@@ -730,7 +738,7 @@ mod tests {
         let q = quits.clone();
         u.set_quit_hook(move || q.set(q.get() + 1));
         u.start();
-        Rig { _d: d, path, fake: fake.unwrap_or_else(|| FakeBackend::new(Vec::new())), clock, u, seen, quits }
+        Rig { _d: d, path, fake: fake.unwrap_or_else(|| FakeBackend::new(Vec::new())), clock, l, u, seen, quits }
     }
 
     /// `rig_full` running `CURRENT`, with no record.
@@ -754,10 +762,10 @@ mod tests {
     }
 
     impl Rig {
-        /// Lets `d` pass on the wall clock and on Slint's (its timers fire), then lands what the worker gives.
+        /// Lets `d` pass on the wall clock and on the loop's (its timers fire), then lands what the worker gives.
         fn wait(&self, d: Duration) {
             self.clock.set(self.clock.get() + d);
-            i_slint_backend_testing::mock_elapsed_time(d);
+            self.l.advance(d);
             self.u.settle();
         }
 
@@ -1186,11 +1194,11 @@ mod tests {
     /// update would then go unnoticed; the status says why.
     #[test]
     fn restart_without_a_record_hands_nothing_off() {
-        crate::app::key_tests::backend();
+        let l = ManualLoop::new();
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("folder"), "").unwrap();
         let fake = FakeBackend::new(vec![Ok(Some("0.1.1".into()))]);
-        let u = UpdateCtl::with_clock(Some(fake.clone()), Placement::Writable, d.path().join("folder").join(record::FILE), true, Rc::new(launch), CURRENT);
+        let u = UpdateCtl::with_clock(Some(fake.clone()), Placement::Writable, d.path().join("folder").join(record::FILE), true, Rc::new(launch), CURRENT, l.ui());
         let quits = Rc::new(Cell::new(0));
         let q = quits.clone();
         u.set_quit_hook(move || q.set(q.get() + 1));
