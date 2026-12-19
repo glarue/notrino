@@ -9,6 +9,7 @@ use super::palette::{Mode, Roles};
 use super::readable::effective;
 use super::tags::tag_colors;
 use super::tokens::Tokens;
+use super::{opacity_of, ToSlint};
 use crate::PanelWindow;
 
 /// Sets all 34 color tokens of a Slint global that declares them (`Theme`, `PreviewTheme`) from `Tokens`, and its 3 tag
@@ -78,11 +79,6 @@ pub fn apply(t: &crate::Theme<'_>, k: &Tokens) {
 /// own colors).
 pub fn apply_preview(t: &crate::PreviewTheme<'_>, k: &Tokens) {
     set_tokens!(t, k);
-}
-
-/// A stored opacity percent as a fraction, held to the setting's 50..=100 (a hand-edited file may hold any u8).
-pub fn opacity_of(percent: u8) -> f64 {
-    f64::from(percent.clamp(50, 100)) / 100.0
 }
 
 /// Owns the user's appearance and what the panel shows now; refreshes on every show so a system flip while the

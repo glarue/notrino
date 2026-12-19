@@ -27,7 +27,7 @@ use crate::io_worker::Late;
 use crate::lines::Ink;
 use crate::panel::column_ctl::{ColumnCtl, Landing};
 use crate::panel::compose::AUTOSAVE_DELAY;
-use crate::panel::reading::{caret_for, link_to, LinkTo, Reading};
+use crate::panel::reading::{caret_for, lines, link_to, LinkTo, Reading};
 use crate::panel::stack::{self, leave_drafts, unchanged, Bufs, DraftReq, Fetch, Mode, NoteLevel};
 use crate::service::{self, Kept, NoteRead, OpenNoteDto, Resolve, SaveShot, Sent};
 use crate::PanelWindow;
@@ -805,7 +805,7 @@ impl NoteCtl {
 
     /// `r`'s lines as the reading view draws them: inline tags in the theme's ink, pictures as the column shows them.
     fn reading_lines(&self, r: &Reading) -> ModelRc<crate::BLine> {
-        ModelRc::new(VecModel::from(r.lines(&self.ink.borrow(), &self.column.picture_lines())))
+        ModelRc::new(VecModel::from(lines(r, &self.ink.borrow(), &self.column.picture_lines())))
     }
 
     /// The column's pictures changed with its text the same (`ColumnCtl::set_on_pictures`): a note read as a column

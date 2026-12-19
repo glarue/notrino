@@ -365,8 +365,8 @@ mod tests {
     /// both take their shade from it.
     #[test]
     fn the_heat_map_and_the_strip_draw_the_levels_alphas() {
-        let sidebar = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/browse-sidebar.slint"));
-        let page = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/ui/browse-page.slint"));
+        let sidebar = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../notrino/ui/browse-sidebar.slint"));
+        let page = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../notrino/ui/browse-page.slint"));
         let a = LEVEL_ALPHA.map(|x| format!("{x:.2}"));
         let shade = format!("Theme.blue.with-alpha(level == 1 ? {} : level == 2 ? {} : level == 3 ? {} : {})", a[1], a[2], a[3], a[4]);
         assert!(sidebar.contains(&shade), "{shade}");

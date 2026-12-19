@@ -430,7 +430,7 @@ mod tests {
         for g in [Group::General, Group::Capture, Group::Appearance, Group::Motion, Group::Advanced, Group::About] {
             let m = groups().iter().find(|m| m.group == g).unwrap();
             assert!(!m.title.is_empty() && m.description.ends_with('.'));
-            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("ui/icons/settings-{}.svg", m.icon));
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../notrino/ui/icons/settings-{}.svg", m.icon));
             assert!(p.exists(), "{}", p.display());
             assert!(registry().iter().any(|d| d.group == g), "{} has settings", m.title);
         }

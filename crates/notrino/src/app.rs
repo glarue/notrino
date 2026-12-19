@@ -4743,6 +4743,7 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
 pub(crate) mod key_tests {
     use super::*;
     use crate::error::{Cause, Op};
+    use crate::theme::ToSlint;
     use crate::update::ctl::fakes::FakeBackend;
     use crate::update::place::Placement as UpdatePlacement;
     use crate::update::Status;

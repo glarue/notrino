@@ -31,7 +31,7 @@ pub mod recently_deleted;
 pub mod sandbox;
 pub mod service;
 pub mod settings;
-pub mod shell;
+pub use notrino_app::shell;
 pub use notrino_app::sizer;
 pub use notrino_app::spell;
 #[cfg(test)]
@@ -48,7 +48,7 @@ pub use notrino_app::trace;
 pub mod update;
 pub mod viewer;
 pub mod watch;
-pub mod window;
+pub use notrino_app::window;
 
 
 slint::include_modules!();

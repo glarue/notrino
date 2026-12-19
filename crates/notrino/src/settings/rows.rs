@@ -5,7 +5,7 @@ use super::SettingsStore;
 use crate::theme::color::{Rgba, BLACK};
 use crate::theme::palette::{builtins, Mode, Palette, Role, Roles};
 use crate::theme::readable::{effective, Effective, Picked};
-use crate::theme::AUTO;
+use crate::theme::{ToSlint, AUTO};
 use crate::{PaletteCard, SettingChoice, SettingKind, SettingRow, Swatch};
 use slint::{ModelRc, VecModel};
 use std::path::Path;

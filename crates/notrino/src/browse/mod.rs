@@ -5,7 +5,6 @@ pub mod conflicts;
 pub mod ctl;
 pub mod deleted;
 pub mod edit;
-pub mod heat;
 pub mod loader;
 pub mod model;
 pub mod sidebar;

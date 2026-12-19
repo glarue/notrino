@@ -240,8 +240,8 @@ fn release(reg: &dyn Registrar, c: &Chord) {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod fakes {
+#[cfg(any(test, feature = "test-support"))]
+pub mod fakes {
     use super::*;
 
     /// Logs `+<canonical>` per registration and `-<canonical>` per unregistration; refuses the listed chords.

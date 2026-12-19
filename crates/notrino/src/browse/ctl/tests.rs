@@ -19,6 +19,7 @@ use crate::browse::sidebar::rail;
 use crate::capture::fakes::FakeCapture;
 use crate::io_worker::TestHop;
 use crate::platform::Permission;
+use crate::theme::ToSlint;
 use crate::viewer::ViewPicture;
 use crate::{BChip, BHeat, BLine, BRow, BRun};
 

@@ -18,19 +18,25 @@ pub fn launch_refusal(test_support: bool) -> Option<&'static str> {
 pub mod browse;
 pub mod file_drop;
 pub mod folder;
+pub mod hotkey;
 pub mod instance;
 pub mod io_worker;
 pub mod logfile;
 pub mod motion;
+pub mod panel;
 pub mod placement;
+pub mod settings;
+pub mod shell;
 pub mod sizer;
 pub mod spell;
 #[cfg(any(test, feature = "test-support"))]
 pub mod stall;
 pub mod statefile;
+pub mod theme;
 pub mod trace;
 pub mod update;
 pub mod viewer;
+pub mod window;
 
 #[cfg(test)]
 mod tests {

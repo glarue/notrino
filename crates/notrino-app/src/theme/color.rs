@@ -215,8 +215,9 @@ impl Rgba {
         ((a.0 - b.0).powi(2) + (a.1 - b.1).powi(2) + (a.2 - b.2).powi(2)).sqrt()
     }
 
-    pub fn to_slint(self) -> slint::Color {
-        slint::Color::from_argb_u8(byte(self.a), byte(self.r), byte(self.g), byte(self.b))
+    /// Red, green, blue and alpha, each rounded to 8 bits.
+    pub fn to_rgba8(self) -> [u8; 4] {
+        [byte(self.r), byte(self.g), byte(self.b), byte(self.a)]
     }
 }
 
@@ -269,5 +270,9 @@ mod tests {
     #[test] fn sanitized_makes_any_value_usable() {
         let c = Rgba { r: f64::NAN, g: f64::INFINITY, b: -1.0, a: 2.0 }.sanitized();
         assert_eq!((c.r, c.g, c.b, c.a), (0.0, 0.0, 0.0, 1.0));
+    }
+    #[test]
+    fn to_rgba8_is_red_green_blue_alpha() {
+        assert_eq!(Rgba { r: 1.0, g: 0.0, b: 1.0, a: 0.0 }.to_rgba8(), [255, 0, 255, 0]);
     }
 }

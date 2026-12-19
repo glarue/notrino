@@ -30,6 +30,7 @@ use crate::hotkey::{mods_of, token, Chord, Mods, RecKey};
 use crate::theme::palette::{Mode, Roles};
 use crate::theme::readable::Effective;
 use crate::theme::tokens::{derive, Fixed, Tokens};
+use crate::theme::ToSlint;
 use crate::window::Chrome;
 use crate::{PaletteCard, SettingsWindow};
 

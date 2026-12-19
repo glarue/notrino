@@ -266,7 +266,7 @@ pub(super) fn pill_pair(bg0: Rgba, fg0: Rgba, b: Rgba, row: Rgba, pole: Rgba) ->
     (bg0, fg)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// How many times `finish` ran on this thread, for the bound test.
     static FINISHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -276,7 +276,7 @@ thread_local! {
 /// b–f in order, each only where its gate fails, so a passing palette is untouched. The pole is white on a dark B and
 /// black on a light one; the anti-pole is the other.
 fn finish(r: &Roles, f: Fixed, mixes: [f64; 6]) -> Tokens {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     FINISHES.with(|n| n.set(n.get() + 1));
     let mut t = derive_mixed(r, f, mixes);
     let (b, fg) = (r.bg, t.fg);
