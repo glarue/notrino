@@ -156,7 +156,7 @@ impl Toaster {
     }
 
     /// What the icon says now (`None`: its own title).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn text(&self) -> Option<String> {
         self.inner.text.borrow().clone()
     }

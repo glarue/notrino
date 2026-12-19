@@ -65,7 +65,7 @@ enum Msg {
     Want(PathBuf, Why),
     Rescanned(Vec<PathBuf>),
     /// Answered once every file asked for before it is done with (`Fetcher::settle`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Settle(mpsc::Sender<()>),
 }
 
@@ -119,7 +119,7 @@ impl Fetcher {
     }
 
     /// Waits until every file asked for before is done with.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn settle(&self) {
         let (tx, rx) = mpsc::channel();
         self.send(Msg::Settle(tx));
@@ -197,11 +197,11 @@ fn modified(abs: &Path) -> Option<SystemTime> {
 fn serve(weak: &Weak<AppState>, rx: &mpsc::Receiver<Msg>, read: &Read, timeout: Duration, done: &dyn Fn(Fetched)) {
     let mut queue = Queue::default();
     let reads = Arc::new(Reads::default());
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let mut settles: Vec<mpsc::Sender<()>> = Vec::new();
     loop {
         let first = if queue.wanted.is_empty() {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             for s in settles.drain(..) {
                 let _ = s.send(());
             }
@@ -217,7 +217,7 @@ fn serve(weak: &Weak<AppState>, rx: &mpsc::Receiver<Msg>, read: &Read, timeout: 
             match m {
                 Msg::Want(rel, why) => queue.want(st.store.root(), rel, why),
                 Msg::Rescanned(fetch) => queue.rescanned(st.store.root(), fetch),
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-support"))]
                 Msg::Settle(s) => settles.push(s),
             }
         }

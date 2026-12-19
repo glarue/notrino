@@ -15,18 +15,34 @@ pub fn launch_refusal(test_support: bool) -> Option<&'static str> {
     test_support.then_some("this binary was built by cargo test; build the app with cargo build")
 }
 
+pub mod appstate;
+pub mod attach;
 pub mod browse;
+pub mod capture;
+pub mod draft_writer;
+pub mod error;
+pub mod fetch;
 pub mod file_drop;
 pub mod folder;
+pub mod follow;
+pub mod health;
 pub mod hotkey;
 pub mod instance;
 pub mod io_worker;
+pub mod linkpick;
 pub mod logfile;
 pub mod motion;
+pub mod note_actions;
+pub mod ocrjob;
 pub mod panel;
 pub mod picture_decode;
 pub mod pixels;
 pub mod placement;
+pub mod platform;
+pub mod projects;
+pub mod recently_deleted;
+pub mod sandbox;
+pub mod service;
 pub mod settings;
 pub mod shell;
 pub mod sizer;
@@ -34,12 +50,16 @@ pub mod spell;
 #[cfg(any(test, feature = "test-support"))]
 pub mod stall;
 pub mod statefile;
+pub mod sync;
 pub mod theme;
 pub mod thumbs;
+pub mod toast;
 pub mod trace;
+pub mod trash_wait;
 pub mod uiloop;
 pub mod update;
 pub mod viewer;
+pub mod watch;
 pub mod window;
 
 #[cfg(test)]

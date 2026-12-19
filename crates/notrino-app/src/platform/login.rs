@@ -192,8 +192,8 @@ pub fn system() -> Box<dyn LoginItem> {
     Box::new(Unavailable(NOT_AVAILABLE.into()))
 }
 
-#[cfg(test)]
-pub(crate) mod fakes {
+#[cfg(any(test, feature = "test-support"))]
+pub mod fakes {
     use super::*;
     use std::{
         cell::{Cell, RefCell},

@@ -1,7 +1,8 @@
-//! Non-macOS stubs: capture and OCR are unsupported, app context is unknown, and syncing's files have no Trash call
-//! or iCloud.
+//! Non-macOS stubs: capture and OCR are unsupported, app context is unknown, syncing's files have no Trash call or
+//! iCloud, and there are no displays, cursor, click count or focus hand-back.
 // ---- Capture / OCR / app context: not implemented on Windows yet ----
-use super::{CaptureError, Permission, ScreenCapture, TextRecognizer};
+use super::{CaptureError, FocusRestore, Permission, ScreenCapture, TextRecognizer};
+use crate::placement::Display;
 
 #[derive(Default)]
 pub struct Capture;
@@ -56,4 +57,36 @@ pub fn in_icloud(_path: &std::path::Path) -> bool {
 /// Nothing to download: never asked.
 pub fn start_download(_path: &std::path::Path) -> bool {
     false
+}
+
+// ---- The app: no displays, cursor, click count or focus hand-back here ----
+
+pub fn displays() -> Vec<Display> {
+    Vec::new()
+}
+
+/// Click count of the mouse event being handled.
+pub fn click_count() -> i64 {
+    0
+}
+
+pub fn cursor() -> Option<(f64, f64)> {
+    None
+}
+
+#[derive(Default)]
+pub struct Focus;
+
+impl Focus {
+    pub fn record_frontmost(&mut self) {}
+    pub fn recorded_pid(&self) -> Option<i32> {
+        None
+    }
+}
+
+impl FocusRestore for Focus {
+    fn record(&mut self) {}
+    fn restore(&mut self) -> bool {
+        false
+    }
 }

@@ -573,7 +573,7 @@ fn save_shot(st: &AppState, text: &str, target: Option<&NoteRefDto>, shot: SaveS
         SaveShot::Taken(taken) => taken.map(|(s, gen)| (s, Some(gen))),
         SaveShot::Claimed(asked) => asked.take(SHOT_WAIT).map(|s| (s, None)),
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     st.after_shot_taken();
     let (present, pictures_failed) = still_there(pictures);
     if text.trim().is_empty() && shot.is_none() && present.is_empty() {
@@ -680,7 +680,7 @@ pub fn index_saved(st: &AppState, rel: &Path) {
             }
         };
         let ocr = read_ocr(&st.store, &n);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         st.after_index_read();
         let landed = st.with_index(|ix| {
             if !same_stamps(&st.store, &n, &ocr) {
@@ -793,7 +793,7 @@ pub struct EditSaved {
 }
 
 /// Body + hash for editing. Invalid front matter opens read-only (`editable: false`, empty hash).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn open_note_logic(st: &AppState, rel_path: &str) -> Result<OpenNoteDto, AppError> {
     open_note_by_id_logic(st, rel_path, None)
 }
@@ -819,7 +819,7 @@ pub enum NoteRead {
 /// of it (`NavCtl::open_draft`). It runs on the I/O worker. A file still in the cloud is never read (`InCloud`);
 /// otherwise the note is read as `open_note_by_id_logic` reads it, a moved note followed through the index's reader.
 pub fn read_note_logic(st: &AppState, rel_path: &str, id: &str) -> Result<NoteRead, AppError> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(kind) = READ_FAILS.with(std::cell::Cell::take) {
         return Err(AppError::from_io(Op::OpenNote, kind.into(), None));
     }
@@ -832,7 +832,7 @@ pub fn read_note_logic(st: &AppState, rel_path: &str, id: &str) -> Result<NoteRe
 /// `open_note_by_id_logic` for a read that decides a write (`NoteCtl::read_disk`: a save's merge, the merged text the
 /// disk check autosaves; `open_block_logic`; a save's merge on the worker, `read_to_merge`): where the note lives now
 /// is asked of the index's writer (`with_index`), never the reader.
-pub(crate) fn open_note_for_write(st: &AppState, rel_path: &str, id: Option<&str>) -> Result<OpenNoteDto, AppError> {
+pub fn open_note_for_write(st: &AppState, rel_path: &str, id: Option<&str>) -> Result<OpenNoteDto, AppError> {
     open_following(st, rel_path, id, |id| st.with_index(|ix| ix.path_for_id(id)))
 }
 
@@ -1209,11 +1209,11 @@ pub fn open_block_logic(st: &AppState, rel_path: &str, id: &str) -> Result<Block
     Ok(BlockOpen { target, body, base_hash: opened.base_hash, stamp: opened.stamp })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Makes the next `read_note_logic` run on this thread fail with this kind (a test's share that stopped answering:
     /// `TimedOut`). A test rig's inline worker runs the read on the test's thread.
-    pub(crate) static READ_FAILS: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
+    pub static READ_FAILS: std::cell::Cell<Option<std::io::ErrorKind>> = const { std::cell::Cell::new(None) };
 }
 
 /// What Browse's read of a note to edit found (`read_block_logic`).

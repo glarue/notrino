@@ -129,7 +129,7 @@ pub fn start(st: &Arc<AppState>, notify: impl Fn() + Send + Clone + 'static) {
 /// error): a new watcher replaces it first, so what changes during the scan is heard, and the rule files are read
 /// again too. Then `apply`, and one `notify` when the index or the project set changed. Then the sync worker hears of
 /// the batch's copies and notes (`sync::heard`), once the index lists the same-id copies among them.
-pub(crate) fn on_batch(st: &Arc<AppState>, changes: &[Change], notify: impl Fn() + Send + Clone + 'static) {
+pub fn on_batch(st: &Arc<AppState>, changes: &[Change], notify: impl Fn() + Send + Clone + 'static) {
     let rescan = changes.contains(&Change::Rescan);
     if rescan {
         start(st, notify.clone());

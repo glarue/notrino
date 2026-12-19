@@ -17,17 +17,16 @@ use notrino_core::store::{NoteStore, StoreError};
 use notrino_core::syncer::{SyncHooks, Syncer};
 use notrino_core::watcher::WatchHandle;
 use notrino_core::{cache, config, Settings};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 use notrino_core::hidden;
 
 use crate::service::{SaveResultDto, Unsaved};
 use crate::capture::{ShowContext, Shots};
-use crate::folder::{self, Unopenable};
+use crate::folder::{self, tilde, Unopenable};
 use crate::health::{Area, Health};
 use crate::io_worker::{IoWorker, Timeouts};
 use crate::ocrjob::OcrQueue;
 use crate::platform::{self, ScreenCapture, TextRecognizer};
-use crate::settings::rows::tilde;
 use crate::statefile;
 use crate::fetch::Fetcher;
 use crate::sync::SyncWorker;
@@ -91,7 +90,7 @@ pub struct IndexProgress {
     total: AtomicUsize,
     running: AtomicBool,
     /// Each value `set` was given, in order: what the tests read back (`seen`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     log: Mutex<Vec<Option<(usize, usize)>>>,
 }
 
@@ -107,8 +106,8 @@ impl IndexProgress {
         Some((self.done.load(Ordering::SeqCst).min(total), total))
     }
 
-    pub(crate) fn set(&self, v: Option<(usize, usize)>) {
-        #[cfg(test)]
+    pub fn set(&self, v: Option<(usize, usize)>) {
+        #[cfg(any(test, feature = "test-support"))]
         self.log.lock().unwrap_or_else(|e| e.into_inner()).push(v);
         match v {
             Some((done, total)) => {
@@ -245,15 +244,15 @@ pub struct AppState {
     /// The failures in a row of the background work (index, OCR, state file), for the line in Settings.
     pub health: Health,
     /// `open`'s data folder, a temporary one outside the notes folder; removed with the state.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     data_temp: Option<tempfile::TempDir>,
     /// Runs once in the next save, right after it took the pending screenshot: a test blocks it there, as a notes folder
     /// that stops answering mid-save does (`after_shot_taken`).
-    #[cfg(test)]
-    pub(crate) shot_taken_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub shot_taken_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Runs in each try of `service::index_saved`, between its read of the note and the index lock: a test's save or
     /// OCR result lands there (`after_index_read`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) index_read_hook: Mutex<Option<Box<dyn FnMut() + Send>>>,
 }
 
@@ -313,7 +312,7 @@ enum Opened {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Rebuild {
     /// `open_at`, on the calling thread: the tests' `open`, whose index is full once the state exists.
-    #[cfg_attr(not(test), allow(dead_code))] // only the tests' `open` builds at once
+    #[cfg_attr(not(any(test, feature = "test-support")), allow(dead_code))] // only the tests' `open` builds at once
     Now,
     /// The launch catch-up (`watch::catch_up`), on its worker, in batches: `launch`, which must not keep the app from
     /// starting while thousands of notes are read. `index_progress` shows how far it is, from `(0, 0)`.
@@ -322,7 +321,7 @@ enum Rebuild {
 
 /// Marks the index closed cleanly (`Index::mark_closed_clean`), so the next launch skips its `quick_check`. A failure
 /// is logged and ignored: the next launch then checks. An index busy with another thread's work is skipped the same way.
-pub(crate) fn mark_index_closed(st: &AppState) {
+pub fn mark_index_closed(st: &AppState) {
     // Never waits: a rebuild can hold the lock for long, and Quit must not wait on it.
     let ix = match st.index_lock().try_lock() {
         Ok(ix) => ix,
@@ -431,9 +430,9 @@ impl AppState {
             if stub { Err(Unopenable::Missing) } else { folder::check(root, create) }
                 .and_then(|hidden| {
                     // A test's state never reaches the Trash or iCloud; a sandboxed run's trashes go to its folder.
-                    #[cfg(not(test))]
+                    #[cfg(not(any(test, feature = "test-support")))]
                     let hooks: Arc<dyn SyncHooks> = crate::sandbox::launch_hooks(crate::sandbox::trash_dir(), || Arc::new(platform::OsHooks));
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-support"))]
                     let hooks: Arc<dyn SyncHooks> = Arc::new(crate::sync::TestHooks::new());
                     Self::open_at(root, &hidden, cache_home, data_home, settings.clone(), state.opens, Rebuild::Later, hooks)
                 })
@@ -537,7 +536,7 @@ impl AppState {
     /// before this returns (`Rebuild::Now`), as before the launch catch-up filled it. Its hidden folder is
     /// `hidden::prepare`'s, its index cache is under `<root>/.notrino/cache`, never the real cache, and its data folder
     /// (the drafts are there) is a temporary folder outside the notes folder that the state owns. Nothing moves in.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open(settings: Settings) -> Result<AppState, Unopenable> {
         let root = settings.root.clone();
         let hidden = hidden::prepare(&root, Local::now().fixed_offset()).map_err(Unopenable::NotWritable)?;
@@ -550,8 +549,8 @@ impl AppState {
 
     /// For tests: every draft write is refused from now on (`Kept::Nowhere`): the drafts folder goes aside and a file
     /// stands where it was, until `allow_drafts` puts it back.
-    #[cfg(test)]
-    pub(crate) fn refuse_drafts(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn refuse_drafts(&self) {
         let dir = self.drafts_dir();
         if dir.is_dir() {
             std::fs::rename(&dir, self.data_home.join("drafts-aside")).unwrap();
@@ -560,8 +559,8 @@ impl AppState {
     }
 
     /// For tests: draft writes land again, in the drafts folder as `refuse_drafts` found it.
-    #[cfg(test)]
-    pub(crate) fn allow_drafts(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn allow_drafts(&self) {
         let (dir, aside) = (self.drafts_dir(), self.data_home.join("drafts-aside"));
         std::fs::remove_file(&dir).unwrap();
         if aside.is_dir() {
@@ -570,7 +569,7 @@ impl AppState {
     }
 
     /// Runs the hook a test set for this point in a save (`shot_taken_hook`), once.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn after_shot_taken(&self) {
         let hook = self.shot_taken_hook.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(f) = hook {
@@ -580,7 +579,7 @@ impl AppState {
 
     /// Runs the hook a test set between `index_saved`'s read and its lock (`index_read_hook`), each time. It is taken out
     /// while it runs: an `index_saved` it calls runs none.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn after_index_read(&self) {
         let hook = self.index_read_hook.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(mut f) = hook {
@@ -591,16 +590,16 @@ impl AppState {
 
     /// For the stall tests: holds the index's writer as a rescan's commit does, until the hold drops: its lock, with a
     /// write open on it (`Index::begin_held_write`).
-    #[cfg(test)]
-    pub(crate) fn hold_index_write(&self) -> IndexHeld<'_> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_index_write(&self) -> IndexHeld<'_> {
         let ix = self.index();
         ix.begin_held_write().expect("a write held on the index");
         IndexHeld(ix)
     }
 
     /// For the stall tests: the notes folder stops answering until the hold drops (`fsutil::hold_folder`).
-    #[cfg(test)]
-    pub(crate) fn hold_notes_folder(&self) -> notrino_core::fsutil::FolderHold {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_notes_folder(&self) -> notrino_core::fsutil::FolderHold {
         notrino_core::fsutil::hold_folder(self.store.root())
     }
 
@@ -691,9 +690,9 @@ impl AppState {
             unsaved_retry: Mutex::new(()),
             draft_writer: crate::draft_writer::DraftWriter::inline(),
             // Tests: a write sent with nothing held lands before the send returns (`IoWorker::inline`).
-            #[cfg(not(test))]
+            #[cfg(not(any(test, feature = "test-support")))]
             io: IoWorker::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             io: IoWorker::inline(),
             copies: Default::default(),
             timeouts: Timeouts::default(),
@@ -716,11 +715,11 @@ impl AppState {
             settings_unreadable: false,
             state_path: None,
             health: Health::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             data_temp: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             shot_taken_hook: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             index_read_hook: Mutex::new(None),
         };
         st.store.set_picture_table(st.index.clone());
@@ -877,15 +876,28 @@ impl AppState {
     pub fn parse_file(&self, rel: &Path) -> std::io::Result<ParsedNote> {
         notrino_core::reconcile::read_note(&self.store, rel)
     }
+
+    /// Marks show `gen` live (synchronously, so stale contexts cannot attach) and returns the shots generation.
+    pub fn show_ctx_begin(&self, gen: u64) -> u64 {
+        self.show_ctx.begin(gen);
+        self.shots.gen()
+    }
+}
+
+/// Whether the menu-bar icon shows: when the settings ask for it, and whatever they say while Open Nōtrino isn't
+/// working (`open_error`: the icon is then the only way in) or something else needs it for the session (`forced`: the
+/// app fell back to another notes folder at launch, so its toast is seen).
+pub fn tray_wanted(s: &Settings, open_error: bool, forced: bool) -> bool {
+    s.menu_bar_icon || open_error || forced
 }
 
 /// The index's writer held by a test (`AppState::hold_index_write`): its lock, with a write open on it, until this
 /// drops; the write is then rolled back (`Index::end_held_write`).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 #[must_use = "the hold ends when it drops"]
-pub(crate) struct IndexHeld<'a>(MutexGuard<'a, Index>);
+pub struct IndexHeld<'a>(MutexGuard<'a, Index>);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 impl Drop for IndexHeld<'_> {
     fn drop(&mut self) {
         self.0.end_held_write();
@@ -1007,7 +1019,7 @@ mod tests {
         st.settings_unreadable = true;
         assert!(st.forces_icon());
         let off = Settings { menu_bar_icon: false, ..Default::default() };
-        assert!(crate::app::tray_wanted(&off, false, st.forces_icon()));
+        assert!(tray_wanted(&off, false, st.forces_icon()));
     }
 
     #[test]

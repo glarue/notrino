@@ -13,7 +13,7 @@ unused_dependencies = "allow"
 [features]
 # What the Slint crate's tests use from this one: the fakes and helpers under `any(test, feature = "test-support")`.
 # A binary built with it refuses to launch (`launch_refusal`).
-test-support = ["notrino-core/test-seams"]
+test-support = ["notrino-core/test-seams", "dep:tempfile"]
 
 [dependencies]
 # `std`: `logfile` installs a boxed logger. (In the Slint crate another dependency turns it on.)
@@ -34,6 +34,9 @@ rgb = "0.8"
 blake3 = "1"
 base64 = "0.22"
 velopack = "=1.2.161"
+# The test-support fakes' temp folders (`AppState::open`'s data home, `sync::TestHooks`' Trash) off the Mac too, where
+# it is no normal dependency.
+tempfile = { version = "3", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tempfile = "3"

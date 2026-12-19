@@ -105,7 +105,7 @@ const OLDER_HITS: u32 = 100;
 /// Chars: a shorter query searches only the pool (`top_up`).
 pub const TOP_UP_MIN: usize = 2;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// How many times `top_up` asked the index for labels on this thread.
     static LABEL_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -125,7 +125,7 @@ pub fn top_up(st: &AppState, src: &mut Sources, query: &str) -> Result<(), AppEr
     if !src.pool_full || query.chars().count() < TOP_UP_MIN {
         return Ok(());
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     LABEL_SEARCHES.with(|n| n.set(n.get() + 1));
     let pooled: HashSet<&str> = src.notes.iter().map(|n| n.rel_path.as_str()).collect();
     // The pool is the newest notes (`recent_logic`): its last is its oldest.

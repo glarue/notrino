@@ -263,7 +263,7 @@ pub fn trash_note_logic(st: &AppState, rel: &Path, seen: &Stamp) -> Result<Trash
             .map_err(|e| AppError::new(Op::TrashNote, Cause::Other).at(&abs).because(e))?
             .resolve(root)
     };
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(f) = BEFORE_TRASH.with(|h| h.borrow_mut().take()) {
         f();
     }
@@ -306,7 +306,7 @@ fn not_as_seen(abs: &Path, seen: &Stamp) -> io::Result<Option<Trashed>> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     /// Run once by a delete's commit on this thread once it knows which pictures to keep, before it looks at the note
     /// again (`trash_note_logic`): a test's edit or removal lands in that window.
@@ -369,8 +369,8 @@ fn trash_pictures(st: &AppState, assets: &Path, going: &Pictures) {
 
 /// Every file waiting in Recently Deleted (`deleted::entries` of `st.hidden`), as its slash path from its entry (the
 /// note's from the root), all sorted: the tests' look at what commits moved there.
-#[cfg(test)]
-pub(crate) fn waiting(st: &AppState) -> Vec<String> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn waiting(st: &AppState) -> Vec<String> {
     fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) {
         for e in fs::read_dir(dir).unwrap().map(Result::unwrap) {
             let name = e.file_name().to_string_lossy().into_owned();

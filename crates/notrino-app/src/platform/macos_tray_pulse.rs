@@ -164,7 +164,7 @@ mod tests {
     #[test]
     fn the_dot_matches_the_menu_bar_image() {
         const PX: usize = 44;
-        let rgba = include_bytes!("../../assets/menubar-icon-44.rgba");
+        let rgba = include_bytes!("../../../notrino/assets/menubar-icon-44.rgba");
         let alpha = |x: usize, y: usize| f64::from(rgba[(y * PX + x) * 4 + 3]);
         let bottom = (0..PX).rev().find(|&y| (0..PX).any(|x| alpha(x, y) > 0.0)).unwrap();
         let (vx, vy) = (DOT_IN_IMAGE.0 * PX as f64, DOT_IN_IMAGE.1 * PX as f64);

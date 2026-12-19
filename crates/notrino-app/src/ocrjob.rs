@@ -156,7 +156,7 @@ enum Job {
     /// `sweep` up to `SWEEP_CAP`.
     Sweep,
     /// Answers once the jobs sent before it have run (`OcrQueue::settle`).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     Settle(mpsc::Sender<()>),
 }
 
@@ -213,7 +213,7 @@ impl OcrQueue {
     }
 
     /// Waits until the jobs queued before have run.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn settle(&self) {
         let (tx, rx) = mpsc::channel();
         self.tx.send(Job::Settle(tx)).unwrap();
@@ -225,7 +225,7 @@ impl OcrQueue {
 /// again (a sweep that read any screenshot counts). A job's panic is logged and never ends it.
 fn serve(st: &Weak<AppState>, rx: mpsc::Receiver<Job>, on_indexed: &OnIndexed) {
     for job in rx {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-support"))]
         if let Job::Settle(done) = job {
             let _ = done.send(());
             continue;
@@ -234,7 +234,7 @@ fn serve(st: &Weak<AppState>, rx: mpsc::Receiver<Job>, on_indexed: &OnIndexed) {
         let ran = panic::catch_unwind(AssertUnwindSafe(|| match job {
             Job::Note(rel) => run_up_to(&st, &rel, usize::MAX).reindexed,
             Job::Sweep => sweep(&st, SWEEP_CAP) > 0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-support"))]
             Job::Settle(_) => false,
         }));
         match ran {

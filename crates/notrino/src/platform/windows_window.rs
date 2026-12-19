@@ -1,9 +1,11 @@
-//! Windows stub with the same API as macos_window. Compiles; the real host is a later task.
+//! Windows stub with the same API as macos_window. Compiles; the real host is a later task. The app-level stubs (the
+//! displays, the cursor, the click count, `Focus`) are `notrino_app::platform`'s, re-exported here.
 use notrino_core::WindowBehavior;
 
-use super::{Backdrop, FocusRestore};
+pub use super::{click_count, cursor, displays, Focus};
+use super::Backdrop;
 use crate::panel::frame_ctl::WindowOps;
-use crate::placement::{Display, Rect};
+use crate::placement::Rect;
 use crate::window::DockPolicy;
 use crate::PanelWindow;
 
@@ -92,34 +94,4 @@ impl ViewerHost {
     }
     /// Never calls `f`.
     pub fn observe_resign(&self, _f: impl Fn(bool) + 'static) {}
-}
-
-pub fn displays() -> Vec<Display> {
-    Vec::new()
-}
-
-/// Click count of the mouse event being handled.
-pub fn click_count() -> i64 {
-    0
-}
-
-pub fn cursor() -> Option<(f64, f64)> {
-    None
-}
-
-#[derive(Default)]
-pub struct Focus;
-
-impl Focus {
-    pub fn record_frontmost(&mut self) {}
-    pub fn recorded_pid(&self) -> Option<i32> {
-        None
-    }
-}
-
-impl FocusRestore for Focus {
-    fn record(&mut self) {}
-    fn restore(&mut self) -> bool {
-        false
-    }
 }

@@ -642,14 +642,6 @@ fn browse_colors(theme: &ThemeCtl) -> (crate::theme::tokens::Tokens, window::Chr
     (k, window::Chrome { dark: k.dark(), background: k.head_bg })
 }
 
-impl AppState {
-    /// Marks show `gen` live (synchronously, so stale contexts cannot attach) and returns the shots generation.
-    fn show_ctx_begin(&self, gen: u64) -> u64 {
-        self.show_ctx.begin(gen);
-        self.shots.gen()
-    }
-}
-
 struct App {
     shell: Shell,
     host: AppHost,
@@ -1024,12 +1016,7 @@ fn take_back(h: &HotkeyCtl, tray: &TraySwitch, s: &notrino_core::Settings, force
     tray.sync(s, h, forced);
 }
 
-/// Whether the menu-bar icon shows: when the settings ask for it, and whatever they say while Open Nōtrino isn't
-/// working (`open_error`: the icon is then the only way in) or something else needs it for the session (`forced`: the
-/// app fell back to another notes folder at launch, so its toast is seen).
-pub(crate) fn tray_wanted(s: &notrino_core::Settings, open_error: bool, forced: bool) -> bool {
-    s.menu_bar_icon || open_error || forced
-}
+pub(crate) use crate::appstate::tray_wanted;
 
 /// Shows or hides the menu-bar icon through its sink (the tray icon in the app, a log in tests), telling it only when
 /// that changes. It shows while the last `show` (`sync`) asked for it (the setting, a broken Open Nōtrino, or an icon
