@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak as RcWeak};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,6 +101,10 @@ struct AppHost {
 
 /// Set after a show once the editor has focus; the next rendered frame logs `frame` (NOTRINO_TRACE only).
 static AWAIT_FRAME: AtomicBool = AtomicBool::new(false);
+
+/// The editor's text length (characters) after the latest edit no rendered frame has shown yet, or -1: the next frame
+/// logs `typed_frame` with it (NOTRINO_TRACE only).
+static AWAIT_TYPED: AtomicI64 = AtomicI64::new(-1);
 
 /// Set by Settings' Relaunch once the new Nōtrino is started, before this one quits: from then on the state file is the
 /// new one's, a hide of Settings keeps nothing in it (`hide_settings`), and Relaunch does nothing (`relaunch_now`).
@@ -1959,6 +1963,10 @@ impl Ctl {
             self.groups.borrow_mut().forget();
         }
         let text = ui.get_text();
+        if trace::enabled() {
+            trace::log_text(&text);
+            AWAIT_TYPED.store(text.chars().count() as i64, Ordering::SeqCst);
+        }
         self.spelling.on_edit();
         // Not for our own edits (an accepted tag, a spelling pick): those settle the popup themselves.
         if !self.applying.get() {
@@ -4545,6 +4553,11 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
             if trace::enabled() && AWAIT_FRAME.swap(false, Ordering::SeqCst) {
                 trace::log("frame");
             }
+            if trace::enabled() {
+                if let Ok(len) = usize::try_from(AWAIT_TYPED.swap(-1, Ordering::SeqCst)) {
+                    trace::log_typed_frame(len);
+                }
+            }
         }
         _ => {}
     }) {
@@ -4726,7 +4739,9 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
         ts2.sync(&settings, &hk2, st2.forces_icon());
         *keep2.borrow_mut() = Some((p2.clone_strong(), tray));
         pump(); // inputs queued before the app existed (an early Esc or Quit) run now, not at some later dispatch
-        trace::log_at("ready", trace::now_us(), &format!(",\"pid\":{}", std::process::id()));
+        if trace::enabled() {
+            trace::log_ready(std::process::id(), crate::platform::caret_blink_cycle().as_millis() as u64);
+        }
     });
     let r = slint::run_event_loop_until_quit();
     drop(poll);

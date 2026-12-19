@@ -90,3 +90,15 @@ impl FocusRestore for Focus {
         false
     }
 }
+
+/// The caret's whole visible-hidden cycle by Slint's rule on Windows: `GetCaretBlinkTime()` is the half cycle; INFINITE
+/// means no blink, 0 means 1000 ms.
+#[cfg(windows)]
+pub fn caret_blink_cycle() -> std::time::Duration {
+    use std::time::Duration;
+    match unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCaretBlinkTime() } {
+        u32::MAX => Duration::ZERO,
+        0 => Duration::from_millis(1000),
+        ms => Duration::from_millis(ms as u64 * 2),
+    }
+}

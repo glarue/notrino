@@ -1,6 +1,21 @@
 //! NOTRINO_TRACE=1 (or, with it unset, the older JOT_TRACE=1): JSONL timing events, written to
 //! ~/Library/Logs/jot-spike/notrino.jsonl. That is the log path an older measuring tool used; it is kept so that
 //! tool's readers still find the file.
+//!
+//! The log contract (the bench measures the app through these eight events):
+//!
+//! | ev | fields | when |
+//! |----|--------|------|
+//! | `ready` | `pid`, `blink_cycle_ms` | once, the app up (`log_ready`) |
+//! | `hotkey` | | the global hotkey fired |
+//! | `shown` | | the panel is shown |
+//! | `focused` | | the editor has focus after a show |
+//! | `frame` | | the first frame drawn after `focused` |
+//! | `text` | `len` (characters) | the editor's text changed (`log_text`) |
+//! | `typed_frame` | `len` | the first frame drawn after a `text` (`log_typed_frame`) |
+//! | `hidden` | | the panel is hidden |
+//!
+//! Other events (`caret`, `shot-hotkey`, ...) may appear too.
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -66,6 +81,21 @@ pub fn log_with(ev: &str, extra: impl FnOnce() -> serde_json::Value) {
     if cfg!(any(test, feature = "test-support")) || enabled() {
         log_at(ev, now_us(), &extra_fragment(&extra()));
     }
+}
+
+/// `text`: the editor's text changed; `len` is its length in characters.
+pub fn log_text(text: &str) {
+    log_with("text", || serde_json::json!({"len": text.chars().count()}));
+}
+
+/// `typed_frame`: the first frame drawn after a `text`; `len` is the text's length as of the latest edit it shows.
+pub fn log_typed_frame(len: usize) {
+    log_with("typed_frame", || serde_json::json!({"len": len}));
+}
+
+/// `ready`: the app is up; `blink_cycle_ms` is the caret's whole visible-hidden cycle (0: it doesn't blink).
+pub fn log_ready(pid: u32, blink_cycle_ms: u64) {
+    log_with("ready", || serde_json::json!({"pid": pid, "blink_cycle_ms": blink_cycle_ms}));
 }
 
 /// One file open, one write, one line per timestamp.
@@ -199,6 +229,17 @@ mod tests {
         assert_eq!(mine(take_logged()), 0, "taken");
         log_at("capture-test", now_us(), &format!(",\"tag\":\"{tag}\""));
         assert_eq!(mine(take_logged_by(by)), 0, "not that thread's");
+    }
+
+    #[test]
+    fn text_and_typed_frame_carry_a_length_in_characters() {
+        let me = std::thread::current().id();
+        let _ = take_logged_by(me);
+        log_text("añ😀");
+        log_typed_frame(3);
+        log_ready(7, 1000);
+        let got: Vec<_> = take_logged_by(me).into_iter().map(|v| (v["ev"].as_str().unwrap().to_string(), v["len"].as_u64(), v["blink_cycle_ms"].as_u64())).collect();
+        assert_eq!(got, [("text".into(), Some(3), None), ("typed_frame".into(), Some(3), None), ("ready".into(), None, Some(1000))]);
     }
 
     #[test]

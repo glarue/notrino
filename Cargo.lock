@@ -3626,6 +3626,7 @@ dependencies = [
  "tray-icon",
  "ulid",
  "velopack",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

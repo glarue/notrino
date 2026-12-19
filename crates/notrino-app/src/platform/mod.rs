@@ -188,6 +188,17 @@ impl notrino_core::syncer::SyncHooks for OsHooks {
     }
 }
 
+/// The caret's whole visible-hidden cycle, as the toolkit's own rule has it; `ZERO` when it doesn't blink. Logged on
+/// `ready` as `blink_cycle_ms`. One second where the system has no setting.
+pub fn caret_blink_cycle() -> std::time::Duration {
+    #[cfg(target_os = "macos")]
+    return macos_app::caret_blink_cycle();
+    #[cfg(windows)]
+    return windows::caret_blink_cycle();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    return std::time::Duration::from_secs(1);
+}
+
 // ---- Scroll phases, haptics and Reduce Motion (S2) ----
 
 /// A haptic alignment tick.

@@ -35,7 +35,7 @@ tempfile = { version = "3", optional = true }
 tempfile = "3"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", features = ["NSAppearance", "NSEvent", "NSPanel", "NSWindow", "NSResponder", "NSView", "NSScreen", "NSApplication", "NSAlert", "NSButton", "NSControl", "NSRunningApplication", "NSWorkspace", "NSColor", "NSHapticFeedback", "block2", "NSSpellChecker", "NSMenu", "NSPasteboard", "NSPasteboardItem", "NSVisualEffectView", "NSImage", "NSBezierPath", "NSGraphics"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventManager", "NSBundle", "NSNotification", "NSOperation", "NSArray", "NSData", "NSDictionary", "NSError", "NSObject", "NSProcessInfo", "NSString", "NSURL", "NSValue", "NSFileManager", "NSFileVersion", "NSDate", "FoundationErrors"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAppleEventManager", "NSBundle", "NSNotification", "NSOperation", "NSArray", "NSData", "NSDictionary", "NSError", "NSObject", "NSProcessInfo", "NSString", "NSURL", "NSValue", "NSFileManager", "NSFileVersion", "NSDate", "NSUserDefaults", "FoundationErrors"] }
 block2 = "0.6"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFUUID", "CFString", "CFDictionary", "CFNumber", "CFURL", "CFData", "CFArray"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGDataProvider", "CGDirectDisplay", "CGEvent", "CGImage", "CGWindow"] }
@@ -48,6 +48,8 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["st
 [target.'cfg(windows)'.dependencies]
 # Copy Info's clipboard (`platform::copy_text`); arboard's, already in the lockfile.
 clipboard-win = { version = "5.4", default-features = false }
+# `platform::caret_blink_cycle` (`GetCaretBlinkTime`); 0.59 is already in the lockfile.
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

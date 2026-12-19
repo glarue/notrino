@@ -7,7 +7,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{sel, AnyThread, DefinedClass, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSApplicationActivationOptions, NSEvent, NSRunningApplication, NSScreen, NSWorkspace};
-use objc2_foundation::NSAppleEventManager;
+use objc2_foundation::{NSAppleEventManager, NSString, NSUserDefaults};
 
 use super::FocusRestore;
 use crate::placement::{Display, Rect};
@@ -268,6 +268,30 @@ impl FocusRestore for Focus {
             }
             None => false,
         }
+    }
+}
+
+/// The caret's whole visible-hidden cycle by Slint's rule on macOS: none when Accessibility asks for a non-blinking
+/// caret, else `NSTextInsertionPointBlinkPeriod` from the user defaults, else 1000 ms.
+pub fn caret_blink_cycle() -> std::time::Duration {
+    use std::time::Duration;
+    extern "C" {
+        fn dlopen(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> *mut std::ffi::c_void;
+        fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+    }
+    let prefers_steady = unsafe {
+        let fw = dlopen(c"/System/Library/Frameworks/Accessibility.framework/Accessibility".as_ptr(), 1);
+        let sym = if fw.is_null() { std::ptr::null_mut() } else { dlsym(fw, c"AXPrefersNonBlinkingTextInsertionIndicator".as_ptr()) };
+        !sym.is_null() && std::mem::transmute::<*mut std::ffi::c_void, unsafe extern "C" fn() -> objc2::runtime::Bool>(sym)().as_bool()
+    };
+    if prefers_steady {
+        return Duration::ZERO;
+    }
+    let period = NSUserDefaults::standardUserDefaults().integerForKey(&NSString::from_str("NSTextInsertionPointBlinkPeriod"));
+    match period {
+        p if p < 0 => Duration::ZERO,
+        0 => Duration::from_millis(1000),
+        p => Duration::from_millis(p as u64),
     }
 }
 
