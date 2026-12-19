@@ -2761,7 +2761,7 @@ pub(crate) mod tests {
         assert_eq!(places, want);
         let shown: Vec<crate::AboutPlace> = r.win.get_about().places.iter().collect();
         assert_eq!(shown.len(), 4);
-        let home = dirs::home_dir();
+        let home = notrino_core::places::home_dir();
         for ((label, path), s) in want.iter().zip(&shown) {
             let full = abbreviate(path, home.as_deref());
             assert_eq!((s.label.as_str(), s.full.as_str(), s.path.as_str()), (*label, full.as_str(), elide_middle(&full, PATH_CHARS).as_str()));

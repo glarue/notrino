@@ -335,7 +335,7 @@ pub struct Settings {
 
 /// `~/Notrino`: ASCII, so it is easy to type in a terminal. A stored `root` is never rewritten to it.
 fn default_root() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("Notrino")
+    crate::places::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("Notrino")
 }
 fn default_hotkey() -> String {
     "CmdOrCtrl+Shift+Space".into()
@@ -564,7 +564,7 @@ impl Settings {
     }
 }
 
-/// The per-user config folder in `dirs::config_dir()` (`~/Library/Application Support/Notrino`
+/// The per-user config folder in `places::config_dir()` (`~/Library/Application Support/Notrino`
 /// on macOS): settings, Nōtrino's state, panel positions and motion tuning.
 pub const HOME: &str = "Notrino";
 /// The config folder older builds (and the Tauri app) use. [`migrate_home`] copies it to [`HOME`]
@@ -578,7 +578,7 @@ pub const MIGRATING_STALE: std::time::Duration = std::time::Duration::from_secs(
 
 /// The folder [`home`] looks in. [`migrate_home`] copies nothing without a config dir.
 fn config_base() -> PathBuf {
-    dirs::config_dir().unwrap_or_else(|| PathBuf::from("."))
+    crate::places::config_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// The config home in `base`: `base/Notrino`, unless that is not a folder and `base/jot` is still
@@ -612,7 +612,7 @@ pub fn home() -> PathBuf {
 /// [`home`], or `None` when the OS gives no config dir (where [`home`] would use the working
 /// directory). Launch checks it before anything reads [`home`].
 pub fn try_home() -> Option<PathBuf> {
-    dirs::config_dir().map(|base| home_in(&base))
+    crate::places::config_dir().map(|base| home_in(&base))
 }
 
 /// Copies `base/jot` to `base/Notrino` once. `Ok(false)` when there is nothing to do: something
@@ -680,7 +680,7 @@ fn migrate_home_in_at(base: &Path, now: std::time::SystemTime) -> std::io::Resul
 
 /// [`migrate_home_in`] the config dir. Launch runs it before anything reads the config home.
 pub fn migrate_home() -> std::io::Result<bool> {
-    migrate_home_from(dirs::config_dir().as_deref())
+    migrate_home_from(crate::places::config_dir().as_deref())
 }
 
 /// [`migrate_home_in`] `base`, then says on stderr when `jot` stays in use for good
@@ -851,7 +851,7 @@ mod tests {
 
     fn defaults() -> Settings {
         Settings {
-            root: dirs::home_dir().unwrap().join("Notrino"),
+            root: crate::places::home_dir().unwrap().join("Notrino"),
             hotkey: "CmdOrCtrl+Shift+Space".into(),
             drafts_keep: 10,
             drafts_days: 7,
@@ -879,7 +879,7 @@ mod tests {
 
     #[test]
     fn the_default_notes_folder_is_notrino() {
-        assert_eq!(Settings::default().root, dirs::home_dir().unwrap().join("Notrino"));
+        assert_eq!(Settings::default().root, crate::places::home_dir().unwrap().join("Notrino"));
     }
 
     #[test]

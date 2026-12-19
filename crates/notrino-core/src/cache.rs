@@ -8,7 +8,7 @@ pub const INDEX_FILE: &str = "index.sqlite";
 
 /// `<cache dir>/Notrino` (`~/Library/Caches/Notrino` on macOS).
 pub fn home() -> PathBuf {
-    dirs::cache_dir().unwrap_or_else(std::env::temp_dir).join(HOME)
+    crate::places::cache_dir().unwrap_or_else(std::env::temp_dir).join(HOME)
 }
 
 /// First 16 hex chars of blake3 over the canonical path (or the path as given).

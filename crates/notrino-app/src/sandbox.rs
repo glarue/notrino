@@ -448,11 +448,11 @@ fn decide_with(
     check(env, &places, &loaded, release)
 }
 
-/// The process's path-only places, from the env (`dirs`), given the canonical `sandbox`. Nothing is read, and only the
+/// The process's path-only places, from the env (`places`), given the canonical `sandbox`. Nothing is read, and only the
 /// config home looks at anything: it asks whether `Notrino` or `jot` is a folder in its folder, so it is asked only
 /// once that folder is inside the sandbox (outside, the path alone is enough for the check to refuse).
 fn process_places(sandbox: &Path) -> Places {
-    let base = dirs::config_dir().unwrap_or_default();
+    let base = notrino_core::places::config_dir().unwrap_or_default();
     let config_home = if inside("", &base, sandbox).is_ok() { config::home() } else { base.join(config::HOME) };
     Places {
         config_home,

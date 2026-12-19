@@ -885,7 +885,7 @@ impl crate::settings::Apply for AppApply {
                     return Some(RELAUNCH_FAILED_NOTE.into());
                 }
                 let st = &self.ctl.st;
-                Some(crate::folder::note(fallen_back_from(st)?, st.store.root(), dirs::home_dir().as_deref()))
+                Some(crate::folder::note(fallen_back_from(st)?, st.store.root(), notrino_core::places::home_dir().as_deref()))
             }
             "hotkey" => self.hotkeys.error(Slot::Open),
             "hotkey_screenshot" => self.hotkeys.error(Slot::Shot),
@@ -954,7 +954,7 @@ pub(crate) fn about_info(st: &AppState) -> crate::settings::about::AboutInfo {
         system: system_line(os.name, &os.version, os.arch),
         places,
         repository: env!("CARGO_PKG_REPOSITORY").into(),
-        home: dirs::home_dir(),
+        home: notrino_core::places::home_dir(),
     }
 }
 
@@ -4700,7 +4700,7 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
         });
         ctl2.sync_waiting();
         if let (Some(wanted), Some(t)) = (st2.unavailable_root.as_deref(), toaster.borrow().as_ref()) {
-            t.show(&Notice::Degraded(crate::folder::toast(wanted, st2.store.root(), dirs::home_dir().as_deref())));
+            t.show(&Notice::Degraded(crate::folder::toast(wanted, st2.store.root(), notrino_core::places::home_dir().as_deref())));
         } else if let (true, Some(t)) = (st2.settings_unreadable, toaster.borrow().as_ref()) {
             t.show(&Notice::Degraded("Settings file has errors · using defaults for now".into()));
         }

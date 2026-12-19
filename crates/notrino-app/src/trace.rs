@@ -16,7 +16,7 @@ fn wanted(var: impl Fn(&str) -> Option<String>) -> bool {
 
 /// The trace's folder, `~/Library/Logs/jot-spike`, whether or not the trace is on; `None` without a home.
 pub fn dir() -> Option<PathBuf> {
-    Some(dirs::home_dir()?.join("Library/Logs/jot-spike"))
+    Some(notrino_core::places::home_dir()?.join("Library/Logs/jot-spike"))
 }
 
 fn log_file() -> Option<&'static PathBuf> {

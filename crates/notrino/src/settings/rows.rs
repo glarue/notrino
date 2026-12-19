@@ -134,7 +134,7 @@ fn row(store: &SettingsStore, picked: &Picked, eff: &Effective, d: &SettingDef, 
             r.display = crate::hotkey::display(&value).into();
             r.can_clear = clearable;
         }
-        Kind::Folder => r.display = tilde(Path::new(&value), dirs::home_dir().as_deref()).into(),
+        Kind::Folder => r.display = tilde(Path::new(&value), notrino_core::places::home_dir().as_deref()).into(),
         Kind::Bool | Kind::Palette => {}
     }
     r.value = value.into();

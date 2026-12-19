@@ -180,7 +180,7 @@ pub fn system() -> Box<dyn LoginItem> {
             log::warn!("launch at login: the app's path is unknown");
             return Box::new(Unavailable("Launch at login isn't available · see the log".into()));
         }
-        let Some(home) = dirs::home_dir() else {
+        let Some(home) = notrino_core::places::home_dir() else {
             return Box::new(Unavailable(NOT_AVAILABLE.into()));
         };
         match choose(exe, &home.join("Library/LaunchAgents")) {

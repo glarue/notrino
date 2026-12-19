@@ -21,9 +21,9 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 /// Where the log lives: `~/Library/Logs/Notrino` on macOS, else `<local data>/Notrino/logs`.
 pub fn default_dir() -> PathBuf {
     if cfg!(target_os = "macos") {
-        dirs::home_dir().unwrap_or_default().join("Library").join("Logs").join("Notrino")
+        notrino_core::places::home_dir().unwrap_or_default().join("Library").join("Logs").join("Notrino")
     } else {
-        dirs::data_local_dir().unwrap_or_default().join("Notrino").join("logs")
+        notrino_core::places::data_local_dir().unwrap_or_default().join("Notrino").join("logs")
     }
 }
 

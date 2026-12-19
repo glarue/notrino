@@ -18,6 +18,7 @@ pub mod hidden;
 pub mod deleted;
 pub mod local;
 pub mod cache;
+pub mod places;
 pub mod store;
 pub mod watcher;
 pub mod index;

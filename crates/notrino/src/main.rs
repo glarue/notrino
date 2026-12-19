@@ -111,7 +111,7 @@ fn main() -> ExitCode {
         Ok(Ok(st)) => st,
         Ok(Err(e)) => {
             log::error!("{e}");
-            return fail("Nōtrino couldn't start", &e.alert_text(dirs::home_dir().as_deref()));
+            return fail("Nōtrino couldn't start", &e.alert_text(notrino_core::places::home_dir().as_deref()));
         }
         Err(_) => return stopped(),
     };

@@ -102,7 +102,7 @@ pub fn status_line(s: &Status) -> String {
     match s {
         Status::Off => "Updates are off in development builds.".into(),
         Status::Paused(Placement::DiskImage) => format!("Updates are paused: {name} is running from the disk image."),
-        Status::Paused(Placement::Translocated { original }) if in_applications(original, dirs::home_dir().as_deref()) => {
+        Status::Paused(Placement::Translocated { original }) if in_applications(original, notrino_core::places::home_dir().as_deref()) => {
             format!("Updates are paused: macOS is running {name} from a temporary copy.")
         }
         Status::Paused(Placement::Translocated { original }) => {

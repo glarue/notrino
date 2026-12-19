@@ -180,7 +180,7 @@ impl MoveOps for MacOps {
     }
 
     fn home_applications(&self) -> PathBuf {
-        dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")).join("Applications")
+        notrino_core::places::home_dir().unwrap_or_else(|| PathBuf::from("/")).join("Applications")
     }
 
     /// Anything, a broken link too.

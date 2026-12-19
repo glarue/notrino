@@ -19,9 +19,9 @@ pub const DRAFTS_MOVED: &str = "drafts-moved";
 /// (`history`): `<folder key>.sqlite`, the key `cache::folder_key`.
 pub const HISTORY: &str = "history";
 
-/// This computer's own data folder: `dirs::data_local_dir()/Notrino` (temp dir + "Notrino" when there is none).
+/// This computer's own data folder: `places::data_local_dir()/Notrino` (temp dir + "Notrino" when there is none).
 pub fn data_home() -> PathBuf {
-    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Notrino")
+    crate::places::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Notrino")
 }
 
 /// The computer id in `<data>/computer-id`, made once with `Ulid::new()` and written atomically; a file that doesn't
