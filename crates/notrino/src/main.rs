@@ -17,6 +17,9 @@ fn main() -> ExitCode {
     // (`SubprocessOcr` spawns `app_paths().exe --ocr`.)
     let mut args = std::env::args_os().skip(1);
     if args.next().is_some_and(|a| a == "--ocr") {
+        // A bench build's helper runs only under the sandbox's env (a sandboxed app never starts it: the guard keeps
+        // OCR off); any other build's runs as it always has.
+        sandbox::enforce_helper(build());
         let code = match args.next() {
             Some(p) => match platform::in_process_recognizer().recognize_path(std::path::Path::new(&p)) {
                 Ok(t) => {

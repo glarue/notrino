@@ -411,15 +411,7 @@ static TRASH: OnceLock<PathBuf> = OnceLock::new();
 /// config migration and the instance lock, once `platform::app_paths` is known. It looks in the order `decide_with`
 /// says.
 pub fn enforce(build: Build) {
-    let env = Env {
-        sandbox: std::env::var_os(SANDBOX),
-        trash_dir: std::env::var_os(TRASH_DIR),
-        home: std::env::var_os("HOME"),
-        cf_home: std::env::var_os("CFFIXED_USER_HOME"),
-        tmpdir: std::env::var_os("TMPDIR"),
-        record_gestures: std::env::var_os(RECORD_GESTURES),
-    };
-    match decide_with(&env, build, account_home, process_places, process_loaded) {
+    match decide_with(&process_env(), build, account_home, process_places, process_loaded) {
         Ok(Verdict::Off) => {}
         Ok(Verdict::Sandboxed { dir, trash_dir }) => {
             let _ = TRASH.set(trash_dir);
@@ -432,6 +424,39 @@ pub fn enforce(build: Build) {
             eprintln!("{}", refusal_line(&why));
             std::process::exit(REFUSED_EXIT);
         }
+    }
+}
+
+/// Whether a helper run (`notrino --ocr <png>`, which `main` starts before `enforce`) may go on: always, as it always
+/// has, except in a bench build, which needs both of the sandbox's variables set (and not empty). The helper reads only
+/// the picture it is given, and a sandboxed app never starts it (the guard keeps OCR off), so a bench build has no
+/// other reason to run it.
+pub fn check_helper(env: &Env, build: Build) -> Result<(), String> {
+    let set = |v: &Option<OsString>| v.as_ref().is_some_and(|v| !v.is_empty());
+    if build != Build::Bench || (set(&env.sandbox) && set(&env.trash_dir)) {
+        return Ok(());
+    }
+    Err(format!("this is a bench build, whose --ocr helper runs only in a sandbox ({SANDBOX} and {TRASH_DIR} aren't both set)"))
+}
+
+/// `check_helper` on the process's env: on Err prints "notrino sandbox: refusing: <why>" to stderr and exits
+/// REFUSED_EXIT. `main` runs it first in its `--ocr` branch.
+pub fn enforce_helper(build: Build) {
+    if let Err(why) = check_helper(&process_env(), build) {
+        eprintln!("{}", refusal_line(&why));
+        std::process::exit(REFUSED_EXIT);
+    }
+}
+
+/// The process env the guard looks at (`Env`).
+fn process_env() -> Env {
+    Env {
+        sandbox: std::env::var_os(SANDBOX),
+        trash_dir: std::env::var_os(TRASH_DIR),
+        home: std::env::var_os("HOME"),
+        cf_home: std::env::var_os("CFFIXED_USER_HOME"),
+        tmpdir: std::env::var_os("TMPDIR"),
+        record_gestures: std::env::var_os(RECORD_GESTURES),
     }
 }
 
@@ -1171,6 +1196,36 @@ mod tests {
         let mut f = fixture();
         f.loaded.0.hotkey = "CmdOrCtrl+Shift+Space".into();
         assert!(check(&f.env, &f.places, &f.loaded, Build::Bench).unwrap_err().contains("hotkey"));
+    }
+
+    /// The env steps are where the build is asked (`check_env`): a bench build runs them all, as a debug build does.
+    #[test]
+    fn a_bench_build_refuses_an_escape_in_the_env() {
+        let bench = |f: &Fixture| check(&f.env, &f.places, &f.loaded, Build::Bench);
+        let mut f = fixture();
+        (f.env.home, f.env.cf_home) = (Some("".into()), Some("".into()));
+        assert!(bench(&f).unwrap_err().contains("HOME"), "an empty HOME: {:?}", bench(&f));
+        let mut f = fixture();
+        f.env.sandbox = None;
+        assert!(bench(&f).unwrap_err().contains(SANDBOX), "the trash alone: {:?}", bench(&f));
+        let mut f = fixture();
+        named_under(&mut f, Path::new("/private/tmp"));
+        assert!(bench(&f).unwrap_err().contains("isn't a folder of its own under"), "a temp root itself: {:?}", bench(&f));
+    }
+
+    #[test]
+    fn a_bench_helper_runs_only_under_the_sandbox_env() {
+        let f = fixture();
+        for build in [Build::Debug, Build::Release] {
+            assert_eq!(check_helper(&Env::default(), build), Ok(()), "{build:?}, bare: as today");
+            assert_eq!(check_helper(&f.env, build), Ok(()), "{build:?}, sandboxed: as today");
+        }
+        let why = check_helper(&Env::default(), Build::Bench).unwrap_err();
+        assert!(why.contains("bench build") && why.contains("--ocr") && why.contains(SANDBOX), "{why}");
+        assert!(check_helper(&Env { trash_dir: None, ..f.env.clone() }, Build::Bench).is_err(), "the sandbox alone");
+        assert!(check_helper(&Env { sandbox: None, ..f.env.clone() }, Build::Bench).is_err(), "the trash alone");
+        assert!(check_helper(&Env { sandbox: Some("".into()), ..f.env.clone() }, Build::Bench).is_err(), "an empty sandbox");
+        assert_eq!(check_helper(&f.env, Build::Bench), Ok(()), "under the sandbox's env");
     }
 
     #[test]

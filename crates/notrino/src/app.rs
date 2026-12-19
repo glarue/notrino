@@ -4716,6 +4716,9 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
                 // Both shortcut rows say so (the error is logged above); the chords are kept for a launch where the
                 // manager starts.
                 hk2.set_unavailable();
+                // A bench build holds no chord even so: Settings can't save one (`BENCH_ONLY`).
+                #[cfg(feature = "bench")]
+                hk2.lock_bench();
                 hk2.sync(&settings);
             }
         }
