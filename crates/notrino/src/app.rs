@@ -9,13 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use global_hotkey::GlobalHotKeyManager;
 use raw_window_handle::HasWindowHandle;
 use slint::winit_030::winit::event::WindowEvent as WinitEvent;
 use slint::winit_030::EventResult;
 use slint::ComponentHandle;
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::TrayIcon;
 
 use notrino_core::pages::PageUri;
 use notrino_core::store::PictureSource;
@@ -971,117 +970,8 @@ pub(crate) fn reveal_target(st: &AppState, stored: &Path) -> PathBuf {
     }
 }
 
-/// What Settings runs as a shortcut recording starts (true) and ends (false): the global shortcuts step aside while one
-/// is being recorded, so pressing a live one records it instead of opening the panel, and come back after. Open
-/// Nōtrino's chord may not come back (another app took it meanwhile), so the menu-bar icon is synced then.
-pub(crate) fn recording_hook(h: Rc<HotkeyCtl>, tray: Rc<TraySwitch>, st: Arc<AppState>) -> impl Fn(bool) {
-    move |on| {
-        if on {
-            h.suspend();
-        } else {
-            h.resume();
-            tray.sync(&st.settings.get(), &h, st.forces_icon());
-        }
-    }
-}
-
-/// Starts a new Nōtrino in this one's place: `prep` stores what is pending and lets go of what the new one takes (the
-/// shortcuts, the icon), then `spawn` starts it. A spawn that fails is logged, and `undo` takes those back, so this
-/// one goes on as before. `Some(true)` when the new one started (`started` is set then, and this one quits next),
-/// `Some(false)` when it didn't. Once `started` is set, a second press does nothing: `None`.
-pub(crate) fn relaunch_now(started: &AtomicBool, prep: impl FnOnce(), spawn: impl FnOnce() -> std::io::Result<()>, undo: impl FnOnce()) -> Option<bool> {
-    if started.load(Ordering::SeqCst) {
-        return None;
-    }
-    prep();
-    match spawn() {
-        Ok(()) => {
-            started.store(true, Ordering::SeqCst);
-            Some(true)
-        }
-        Err(e) => {
-            log::error!("couldn't relaunch: {e}");
-            undo();
-            Some(false)
-        }
-    }
-}
-
-/// A relaunch's last step before the spawn: the new Nōtrino registers the same shortcuts and shows its own icon, so this
-/// one lets go of both. The icon hides through the switch, so `take_back` can show it again.
-fn let_go(h: &HotkeyCtl, tray: &TraySwitch) {
-    h.suspend();
-    tray.show(false);
-}
-
-/// A failed relaunch's undo: the shortcuts come back, then the icon as `TraySwitch::sync` says for `s` and `forced`.
-fn take_back(h: &HotkeyCtl, tray: &TraySwitch, s: &notrino_core::Settings, forced: bool) {
-    h.resume();
-    tray.sync(s, h, forced);
-}
-
-pub(crate) use crate::appstate::tray_wanted;
-
-/// Shows or hides the menu-bar icon through its sink (the tray icon in the app, a log in tests), telling it only when
-/// that changes. It shows while the last `show` (`sync`) asked for it (the setting, a broken Open Nōtrino, or an icon
-/// forced on for the session) or the `Toaster` holds it on (a toast that must be seen, or a pinned line). Main thread.
-pub(crate) struct TraySwitch {
-    sink: RefCell<Option<Box<dyn Fn(bool)>>>,
-    /// What the sink was last told, since it was set.
-    shown: Cell<Option<bool>>,
-    /// What the last `show` asked for.
-    wanted: Cell<bool>,
-    /// The `Toaster` holds the icon on: while a toast that must be seen shows, or a line is pinned (drafts waiting in
-    /// memory).
-    held: Cell<bool>,
-}
-
-impl TraySwitch {
-    /// Nothing is shown or hidden until `set_sink`.
-    pub(crate) fn new() -> Rc<Self> {
-        Rc::new(TraySwitch { sink: RefCell::new(None), shown: Cell::new(None), wanted: Cell::new(false), held: Cell::new(false) })
-    }
-
-    /// Where `show` goes from now on; the next `show` reaches it whatever it asks for.
-    pub(crate) fn set_sink(&self, f: impl Fn(bool) + 'static) {
-        *self.sink.borrow_mut() = Some(Box::new(f));
-        self.shown.set(None);
-    }
-
-    /// Shows (true) or hides the icon, unless the `Toaster` holds it on; the sink hears only a change.
-    pub(crate) fn show(&self, on: bool) {
-        self.wanted.set(on);
-        self.apply();
-    }
-
-    /// The `Toaster` holds the icon on (true) while a toast that must be seen or a pinned line shows, or lets it go back
-    /// to what `show` asked for.
-    pub(crate) fn hold(&self, on: bool) {
-        self.held.set(on);
-        self.apply();
-    }
-
-    fn apply(&self) {
-        let on = self.wanted.get() || self.held.get();
-        if self.shown.replace(Some(on)) == Some(on) {
-            return;
-        }
-        if let Some(f) = self.sink.borrow().as_ref() {
-            f(on);
-        }
-    }
-
-    /// Shows the icon when `tray_wanted` says so for `s`, `h`'s Open Nōtrino and `forced`, else hides it.
-    pub(crate) fn sync(&self, s: &notrino_core::Settings, h: &HotkeyCtl, forced: bool) {
-        self.show(tray_wanted(s, h.error(Slot::Open).is_some(), forced));
-    }
-
-    /// `sync` before the shortcuts are attached, taking Open Nōtrino as working: a switched-off icon hides at once, and
-    /// the `sync` once they are attached shows it again if Open Nōtrino is broken.
-    pub(crate) fn sync_unattached(&self, s: &notrino_core::Settings, forced: bool) {
-        self.show(tray_wanted(s, false, forced));
-    }
-}
+pub(crate) use notrino_app::relaunch::*;
+pub(crate) use notrino_app::tray::*;
 
 /// The system appearance flipped (Dark ↔ Light) — while Settings is open too, not only before a show. The panel
 /// re-resolves (a no-op when nothing changes for it), and under "Theme: System" the Settings window's edit slot follows
@@ -3991,16 +3881,6 @@ fn ignored_link_line(url: &str) -> String {
     }
 }
 
-/// Side of the menu-bar icon in pixels: tray-icon shows it 22 pt tall on macOS, so 44 px is sharp on Retina.
-const TRAY_ICON_PX: u32 = 44;
-/// The Nōtrino mark as a menu-bar template image: black RGBA whose alpha is the drawing (macOS tints it for the
-/// menu bar), rendered from `docs/brand/tracks.json` with the left stem at 75%.
-const TRAY_ICON_RGBA: &[u8] = include_bytes!("../assets/menubar-icon-44.rgba");
-
-fn tray_icon_image() -> Icon {
-    Icon::from_rgba(TRAY_ICON_RGBA.to_vec(), TRAY_ICON_PX, TRAY_ICON_PX).expect("tray icon")
-}
-
 /// The pulse a plain save plays on `icon` (macOS), under the app's Reduce Motion (`HistoryCtl::reduce_motion`, read
 /// at each play); none without an icon, or elsewhere, where a plain save says "Saved" in the tooltip as before.
 fn save_pulse(icon: Option<&TrayIcon>, ctl: &Ctl) -> Option<Rc<dyn crate::toast::Pulse>> {
@@ -4013,151 +3893,6 @@ fn save_pulse(icon: Option<&TrayIcon>, ctl: &Ctl) -> Option<Rc<dyn crate::toast:
     #[cfg(not(target_os = "macos"))]
     let _ = (icon, ctl);
     None
-}
-
-/// The menu-bar menu, top to bottom: each item's title and the input it raises.
-fn tray_items() -> [(String, Input); 6] {
-    [
-        ("New note".into(), Input::TrayNewNote),
-        ("Browse notes".into(), Input::OpenBrowse),
-        (format!("About {}", crate::DISPLAY_NAME), Input::OpenAbout),
-        ("Check for Updates…".into(), Input::CheckForUpdates),
-        ("Settings…".into(), Input::OpenSettings),
-        (format!("Quit {}", crate::DISPLAY_NAME), Input::Quit),
-    ]
-}
-
-/// The menu-bar menu's item for what the updater offers, if anything, which sits just above Quit: Restart to Update
-/// (x.y.z) while an update is ready, Move to Applications… while updates pause on the disk image or translocated.
-fn tray_offer(s: &crate::update::Status) -> Option<(String, Input)> {
-    use crate::update::{place::Placement, Status};
-    match s {
-        Status::Ready(v) => Some((format!("Restart to Update ({v})"), Input::RestartToUpdate)),
-        Status::Paused(Placement::DiskImage | Placement::Translocated { .. }) => Some(("Move to Applications…".into(), Input::MoveToApplications)),
-        _ => None,
-    }
-}
-
-/// What a menu-bar menu item raises, by its id, in menu order: read on any thread (`MenuEvent`'s handler), so an item
-/// added later routes once its id is here.
-type TrayRoutes = Arc<std::sync::Mutex<Vec<(MenuId, Input)>>>;
-
-/// The menu-bar menu's items as they change while the app runs (`TrayOffer`): muda's menu (made and changed on the
-/// main thread only), or a test's list.
-pub(crate) trait TrayMenu {
-    /// Inserts an item titled `title` at `at` (0: the top); its id.
-    fn insert(&mut self, title: &str, at: usize) -> Result<MenuId, String>;
-    /// Removes the item `id`.
-    fn remove(&mut self, id: &MenuId) -> Result<(), String>;
-}
-
-/// muda's menu, with the items inserted while the app runs (a removal takes the item itself).
-struct MudaMenu {
-    menu: Menu,
-    added: Vec<MenuItem>,
-}
-
-impl TrayMenu for MudaMenu {
-    fn insert(&mut self, title: &str, at: usize) -> Result<MenuId, String> {
-        let item = MenuItem::new(title, true, None);
-        self.menu.insert(&item, at).map_err(|e| e.to_string())?;
-        let id = item.id().clone();
-        self.added.push(item);
-        Ok(id)
-    }
-
-    fn remove(&mut self, id: &MenuId) -> Result<(), String> {
-        let at = self.added.iter().position(|item| item.id() == id).ok_or_else(|| format!("no item {}", id.as_ref()))?;
-        let item = self.added.remove(at);
-        self.menu.remove(&item).map_err(|e| e.to_string())
-    }
-}
-
-/// The menu-bar menu while the app runs: the item the updater offers just above Quit (`tray_offer`), each item's route
-/// kept with it in `routes`.
-pub(crate) struct TrayOffer {
-    menu: Box<dyn TrayMenu>,
-    routes: TrayRoutes,
-    /// The item offered now: its id, title and input.
-    shown: Option<(MenuId, String, Input)>,
-}
-
-impl TrayOffer {
-    /// Over `menu`, whose items `routes` lists in order.
-    pub(crate) fn new(menu: Box<dyn TrayMenu>, routes: TrayRoutes) -> TrayOffer {
-        TrayOffer { menu, routes, shown: None }
-    }
-
-    /// Offers `offer` just above Quit in place of what is offered now; none takes that away. The same offer again
-    /// changes nothing. An item the menu won't remove stays, routed as before, and the next offer tries again: the menu
-    /// and its routes never part.
-    pub(crate) fn offer(&mut self, offer: Option<(String, Input)>) {
-        if self.shown.as_ref().map(|(_, title, i)| (title.clone(), *i)) == offer {
-            return;
-        }
-        let Ok(mut routes) = self.routes.lock() else { return };
-        if let Some((id, title, input)) = self.shown.take() {
-            if let Err(e) = self.menu.remove(&id) {
-                log::warn!("couldn't take {title:?} out of the menu-bar menu: {e}");
-                self.shown = Some((id, title, input));
-                return;
-            }
-            routes.retain(|(r, _)| *r != id);
-        }
-        let Some((title, input)) = offer else { return };
-        let at = routes.iter().position(|&(_, i)| i == Input::Quit).unwrap_or(routes.len());
-        match self.menu.insert(&title, at) {
-            Ok(id) => {
-                routes.insert(at, (id.clone(), input));
-                self.shown = Some((id, title, input));
-            }
-            Err(e) => log::warn!("couldn't add {title:?} to the menu-bar menu: {e}"),
-        }
-    }
-}
-
-/// The menu-bar icon and its menu, kept for the app's life; what the updater offers changes the menu while it runs
-/// (`connect_tray`).
-pub(crate) struct Tray {
-    pub(crate) icon: TrayIcon,
-    pub(crate) offer: Rc<RefCell<TrayOffer>>,
-}
-
-fn build_tray() -> Result<Tray, String> {
-    let menu = Menu::new();
-    let items: Vec<(MenuItem, Input)> = tray_items().into_iter().map(|(title, i)| (MenuItem::new(&title, true, None), i)).collect();
-    for (item, _) in &items {
-        menu.append(item).map_err(|e| e.to_string())?;
-    }
-    let routes: TrayRoutes = Arc::new(std::sync::Mutex::new(items.iter().map(|(item, i)| (item.id().clone(), *i)).collect()));
-    let r = routes.clone();
-    // Any thread: the Ctl settings hook is the main thread's, so Settings opens through the dispatch queue.
-    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-        let raised = r.lock().ok().and_then(|r| r.iter().find(|(id, _)| *id == e.id).map(|&(_, i)| i));
-        if let Some(i) = raised {
-            dispatch_later(i);
-        }
-    }));
-    let builder = TrayIconBuilder::new().with_menu(Box::new(menu.clone())).with_tooltip(crate::DISPLAY_NAME);
-    // macOS draws a template from its alpha alone, tinted for the menu bar and its highlight.
-    #[cfg(target_os = "macos")]
-    let builder = builder.with_icon_templated(tray_icon_image());
-    #[cfg(not(target_os = "macos"))]
-    let builder = builder.with_icon(tray_icon_image());
-    let icon = builder.build().map_err(|e| e.to_string())?;
-    let offer = TrayOffer::new(Box::new(MudaMenu { menu, added: Vec::new() }), routes);
-    Ok(Tray { icon, offer: Rc::new(RefCell::new(offer)) })
-}
-
-/// The menu-bar menu follows `u`: what its status offers (`tray_offer`) sits just above Quit, now and at every change.
-pub(crate) fn connect_tray(u: &UpdateCtl, t: &Rc<RefCell<TrayOffer>>) {
-    t.borrow_mut().offer(tray_offer(&u.status()));
-    let w = Rc::downgrade(t);
-    u.on_change(move |s| {
-        if let Some(t) = w.upgrade() {
-            t.borrow_mut().offer(tray_offer(s));
-        }
-    });
 }
 
 /// The panel follows `u`: the first show after an update is ready says so in the footer, once
@@ -4213,37 +3948,12 @@ pub(crate) fn connect_updates(u: &Rc<UpdateCtl>, sc: &Rc<SettingsCtl>) {
 /// Quit once the update is handed off, and its Move to Applications (macOS, from a bundle) once the moved copy started
 /// (`pump`: the drafts and everything else stored, as on any quit).
 fn updater(st: &AppState) -> Rc<UpdateCtl> {
-    use crate::update::place::{classify, MacProbe, Placement};
-    let bundle = crate::platform::app_paths().bundle.clone();
-    let placement = bundle.as_deref().map_or(Placement::Writable, |b| classify(b, &MacProbe));
-    let u = UpdateCtl::new(crate::update::velo::velopack_backend(), placement, crate::update::record::path(), st.settings.get().check_updates, env!("CARGO_PKG_VERSION"), crate::slint_loop::ui());
-    u.set_quit_hook(|| dispatch_later(Input::Quit));
-    #[cfg(target_os = "macos")]
-    if let Some(b) = bundle {
-        u.set_mover(b, Rc::new(crate::update::mover::MacOps));
-    }
-    u
+    crate::update::ctl::for_app(st, env!("CARGO_PKG_VERSION"), crate::slint_loop::ui(), || dispatch_later(Input::Quit))
 }
 
-/// Routes a press of either global shortcut (any thread; once per run: global-hotkey keeps the first handler). Only
-/// `Pressed`: global-hotkey also sends `Released`, which would hide the panel the press just showed.
+/// Routes a press of either global shortcut (`hotkey::ctl::set_event_handler`) into the dispatch queue.
 fn set_hotkey_handler(route: impl Fn(u32) -> Option<Slot> + Send + Sync + 'static) {
-    GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-        if e.state != HotKeyState::Pressed {
-            return;
-        }
-        match route(e.id) {
-            Some(Slot::Open) => {
-                trace::log("hotkey");
-                dispatch_later(Input::Hotkey);
-            }
-            Some(Slot::Shot) => {
-                trace::log("shot-hotkey");
-                dispatch_later(Input::ShotHotkey);
-            }
-            None => {}
-        }
-    }));
+    crate::hotkey::ctl::set_event_handler(route, |slot| dispatch_later(if slot == Slot::Open { Input::Hotkey } else { Input::ShotHotkey }));
 }
 
 /// Installs Slint's winit backend so an unbundled binary starts as an Accessory app that does not
@@ -4687,7 +4397,7 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
         });
         // Built whatever the icon switch says, and hidden at once when the switch is off and there is no fallback (no
         // flash while the shortcuts attach); the sync below shows it again if Open Nōtrino turns out to be broken.
-        let tray = build_tray().map_err(|e| log::warn!("tray failed: {e}")).ok();
+        let tray = build_tray(dispatch_later).map_err(|e| log::warn!("tray failed: {e}")).ok();
         if let Some(t) = &tray {
             connect_tray(&up2, &t.offer);
         }
@@ -4753,12 +4463,14 @@ pub(crate) mod key_tests {
     use super::*;
     use crate::error::{Cause, Op};
     use crate::theme::ToSlint;
+    use crate::tray::fakes::FakeMenu;
     use crate::update::ctl::fakes::FakeBackend;
     use crate::update::place::Placement as UpdatePlacement;
     use crate::update::Status;
     use crate::HRow;
     use slint::platform::WindowEvent;
     use std::cell::Cell;
+    use tray_icon::menu::MenuId;
 
     fn press(w: &slint::Window, x: f32, y: f32, button: slint::platform::PointerEventButton) {
         let position = slint::LogicalPosition::new(x, y);
@@ -4767,55 +4479,6 @@ pub(crate) mod key_tests {
         w.dispatch_event(WindowEvent::PointerMoved { position });
         w.dispatch_event(WindowEvent::PointerPressed { position, button });
         w.dispatch_event(WindowEvent::PointerReleased { position, button });
-    }
-
-    #[test]
-    fn the_menu_bar_icon_is_a_black_template_of_the_mark() {
-        assert_eq!(TRAY_ICON_RGBA.len(), (TRAY_ICON_PX * TRAY_ICON_PX * 4) as usize);
-        let px: Vec<_> = TRAY_ICON_RGBA.chunks(4).collect();
-        assert!(px.iter().all(|p| p[..3] == [0, 0, 0]), "a template image is black; macOS supplies the color");
-        let drawn = px.iter().filter(|p| p[3] > 0).count();
-        assert!((400..1200).contains(&drawn), "{drawn} drawn pixels");
-        let _ = tray_icon_image();
-    }
-
-    #[test]
-    fn the_icon_shows_when_asked_for_or_when_the_main_shortcut_is_broken() {
-        let w = |icon, err, fb| tray_wanted(&notrino_core::Settings { menu_bar_icon: icon, ..Default::default() }, err, fb);
-        assert_eq!([w(true, false, false), w(true, true, false), w(false, false, false), w(false, true, false), w(false, false, true)], [true, true, false, true, true]);
-        let t = TraySwitch::new();
-        let log = Rc::new(RefCell::new(vec![]));
-        let l = log.clone();
-        t.set_sink(move |on| l.borrow_mut().push(on));
-        for on in [true, true, false, false, true] {
-            t.show(on);
-        }
-        assert_eq!(*log.borrow(), [true, false, true]);
-    }
-
-    /// At launch a switched-off icon hides as soon as it is built, before the shortcuts attach (no flash); the sync once
-    /// they have shows it again when Open Nōtrino is broken. Switched on, or after a fallback, it stays.
-    #[test]
-    fn a_switched_off_icon_hides_before_the_shortcuts_attach() {
-        let log = Rc::new(RefCell::new(vec![]));
-        let logged = || {
-            let (t, l) = (TraySwitch::new(), log.clone());
-            t.set_sink(move |on| l.borrow_mut().push(on));
-            t
-        };
-        let s = |icon| notrino_core::Settings { menu_bar_icon: icon, ..Default::default() };
-        let tray = logged();
-        tray.sync_unattached(&s(false), false);
-        assert_eq!(*log.borrow(), [false], "hidden at once");
-        let (reg, _) = crate::hotkey::ctl::fakes::FakeRegistrar::refusing(Rc::new(RefCell::new(vec!["CmdOrCtrl+Shift+Space".into()])));
-        let h = HotkeyCtl::new();
-        h.attach(Box::new(reg), &s(false));
-        tray.sync(&s(false), &h, false);
-        assert_eq!(*log.borrow(), [false, true], "Open Nōtrino is broken: it comes back");
-        log.borrow_mut().clear();
-        logged().sync_unattached(&s(true), false);
-        logged().sync_unattached(&s(false), true);
-        assert_eq!(*log.borrow(), [true, true]);
     }
 
     #[test]
@@ -4862,81 +4525,6 @@ pub(crate) mod key_tests {
         assert_eq!(*log.borrow(), [false, true, false, true]);
         mock_elapsed_time(Duration::from_millis(300));
         assert_eq!(*log.borrow(), [false, true, false, true, false]);
-    }
-
-    /// Relaunch spawns the new Nōtrino only after this one has flushed and let go of its shortcuts and icon. A spawn that
-    /// works ends there (the quit follows); one that fails takes them back, so this Nōtrino goes on as before.
-    #[test]
-    fn relaunch_spawns_after_the_flush_and_undoes_on_failure() {
-        let s = notrino_core::Settings { hotkey: "CmdOrCtrl+Shift+Space".into(), hotkey_screenshot: "Alt+KeyS".into(), menu_bar_icon: true, ..Default::default() };
-        // Attached shortcuts and a shown icon, each logging what the OS hears.
-        let rig = || {
-            let (reg, keys) = crate::hotkey::ctl::fakes::FakeRegistrar::new(&[]);
-            let h = HotkeyCtl::new();
-            h.attach(Box::new(reg), &s);
-            let (tray, shown) = (TraySwitch::new(), Rc::new(RefCell::new(vec![])));
-            let l = shown.clone();
-            tray.set_sink(move |on| l.borrow_mut().push(on));
-            tray.sync(&s, &h, false);
-            keys.borrow_mut().clear();
-            shown.borrow_mut().clear();
-            (h, tray, keys, shown)
-        };
-        let order = RefCell::new(vec![]);
-        let started = AtomicBool::new(false);
-        let go = |h: &HotkeyCtl, tray: &TraySwitch, spawned: std::io::Result<()>| {
-            started.store(false, Ordering::SeqCst);
-            relaunch_now(
-                &started,
-                || {
-                    order.borrow_mut().push("prep");
-                    let_go(h, tray);
-                },
-                || {
-                    order.borrow_mut().push("spawn");
-                    spawned
-                },
-                || {
-                    order.borrow_mut().push("undo");
-                    take_back(h, tray, &s, false);
-                },
-            )
-        };
-
-        let (h, tray, keys, shown) = rig();
-        assert_eq!(go(&h, &tray, Ok(())), Some(true));
-        assert!(started.load(Ordering::SeqCst), "the quit follows");
-        assert_eq!(order.take(), ["prep", "spawn"]);
-        assert_eq!(*keys.borrow(), ["-CmdOrCtrl+Shift+Space", "-Alt+KeyS"], "prep let the shortcuts go");
-        assert_eq!(*shown.borrow(), [false], "and the icon");
-
-        let (h, tray, keys, shown) = rig();
-        assert_eq!(go(&h, &tray, Err(std::io::Error::other("no such file"))), Some(false));
-        assert!(!started.load(Ordering::SeqCst), "a later press tries again");
-        assert_eq!(order.take(), ["prep", "spawn", "undo"]);
-        assert_eq!(*keys.borrow(), ["-CmdOrCtrl+Shift+Space", "-Alt+KeyS", "+CmdOrCtrl+Shift+Space", "+Alt+KeyS"], "the shortcuts come back");
-        assert_eq!(*shown.borrow(), [false, true], "and the icon");
-    }
-
-    /// A second Relaunch press before the quit runs does nothing: the new Nōtrino was started already, and this one has
-    /// let go of its shortcuts and icon.
-    #[test]
-    fn a_second_relaunch_press_before_the_quit_does_nothing() {
-        let (started, order) = (AtomicBool::new(false), RefCell::new(vec![]));
-        let press = || {
-            relaunch_now(
-                &started,
-                || order.borrow_mut().push("prep"),
-                || {
-                    order.borrow_mut().push("spawn");
-                    Ok(())
-                },
-                || order.borrow_mut().push("undo"),
-            )
-        };
-        assert_eq!(press(), Some(true));
-        assert_eq!(press(), None);
-        assert_eq!(order.take(), ["prep", "spawn"], "started once");
     }
 
     /// Open Nōtrino's chord taken by another app while a shortcut was being recorded: with the switch off, the icon comes
@@ -11216,34 +10804,6 @@ pub(crate) mod key_tests {
         Shell::new(notrino_core::WindowBehavior::Normal).handle(inputs[3], &mut host);
         assert_eq!(host.0, ["show_about", "check_for_updates"]);
         assert_eq!(r.win.get_ledger_scroll(), 0.0, "Settings stays at the top");
-    }
-
-    /// A menu-bar menu in a test (`TrayMenu`): its items' ids and titles, in order. While `refuse` is set, a removal
-    /// fails.
-    #[derive(Clone, Default)]
-    struct FakeMenu {
-        items: Rc<RefCell<Vec<(MenuId, String)>>>,
-        added: Rc<Cell<u32>>,
-        refuse: Rc<Cell<bool>>,
-    }
-
-    impl TrayMenu for FakeMenu {
-        fn insert(&mut self, title: &str, at: usize) -> Result<MenuId, String> {
-            self.added.set(self.added.get() + 1);
-            let id = MenuId::new(format!("added {}", self.added.get()));
-            self.items.borrow_mut().insert(at, (id.clone(), title.to_owned()));
-            Ok(id)
-        }
-
-        fn remove(&mut self, id: &MenuId) -> Result<(), String> {
-            if self.refuse.get() {
-                return Err("refused".into());
-            }
-            let mut items = self.items.borrow_mut();
-            let at = items.iter().position(|(x, _)| x == id).ok_or("no such item")?;
-            items.remove(at);
-            Ok(())
-        }
     }
 
     /// An updater over `fake`, its record in `dir`, its Restart's quit counted, with an update ready: Check for Updates

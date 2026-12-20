@@ -21,6 +21,7 @@ use std::time::{Duration, SystemTime};
 use super::mover::{self, Moved, MoveOps};
 use super::place::Placement;
 use super::{due, record, Backend, Status, FIRST_CHECK_DELAY, TICK};
+use crate::appstate::AppState;
 use crate::uiloop::{TimerGuard, Ui};
 
 /// The reason a backend call gives when it panicked.
@@ -607,6 +608,24 @@ fn with(w: &Weak<UpdateCtl>, f: impl FnOnce(&UpdateCtl)) {
     if let Some(u) = w.upgrade() {
         f(&u);
     }
+}
+
+/// This run's updater: Velopack's (none in a development build), for the bundle where it runs (outside a bundle,
+/// where it is), its record beside `settings.toml`, checking on its own as the setting says, `version` the running
+/// version. Its Restart quits through `quit` once the update is handed off, and its Move to Applications (macOS, from a
+/// bundle) once the moved copy started (`pump`: the drafts and everything else stored, as on any quit).
+pub fn for_app(st: &AppState, version: &str, ui: Ui, quit: impl Fn() + 'static) -> Rc<UpdateCtl> {
+    use super::mover::MacOps;
+    use super::place::{classify, MacProbe};
+    let bundle = crate::platform::app_paths().bundle.clone();
+    let placement = bundle.as_deref().map_or(Placement::Writable, |b| classify(b, &MacProbe));
+    let u = UpdateCtl::new(super::velo::velopack_backend(), placement, record::path(), st.settings.get().check_updates, version, ui);
+    u.set_quit_hook(quit);
+    #[cfg(target_os = "macos")]
+    if let Some(b) = bundle {
+        u.set_mover(b, Rc::new(MacOps));
+    }
+    u
 }
 
 #[cfg(any(test, feature = "test-support"))]

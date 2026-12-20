@@ -5,10 +5,11 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use global_hotkey::hotkey::HotKey;
-use global_hotkey::GlobalHotKeyManager;
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use notrino_core::Settings;
 
 use super::Chord;
+use crate::trace;
 
 /// The OS side of a global shortcut (the global-hotkey manager in the app, `FakeRegistrar` in tests).
 pub trait Registrar {
@@ -153,7 +154,7 @@ impl HotkeyCtl {
 
     /// Gives `slot` the chord `accel` (`""` removes it: the screenshot shortcut's only, as Open Nōtrino always needs
     /// one). Before `attach` or while suspended it only remembers it; otherwise the new chord is registered before the
-    /// old one goes, and a refused one leaves the old one live. After `attach_bench`, always `Err(BENCH_ONLY)`.
+    /// old one goes, and a refused one leaves the old one live. After the bench lock, always `Err(BENCH_ONLY)`.
     pub fn set(&self, slot: Slot, accel: &str) -> Result<(), String> {
         if self.bench.get() {
             return Err(BENCH_ONLY.into());
@@ -312,6 +313,32 @@ fn release(reg: &dyn Registrar, c: &Chord) {
     }
 }
 
+/// The slot a key event routes to: `None` unless it is a press. global-hotkey also sends `Released`, which would hide
+/// the panel the press just showed.
+pub fn pressed_slot(route: &impl Fn(u32) -> Option<Slot>, id: u32, pressed: bool) -> Option<Slot> {
+    if pressed {
+        route(id)
+    } else {
+        None
+    }
+}
+
+/// Routes a press of either global shortcut (any thread; once per run: global-hotkey keeps the first handler). Only
+/// `Pressed` (`pressed_slot`). The trace logs the press (`hotkey`, or `shot-hotkey`) before `raise` gets its slot.
+pub fn set_event_handler(route: impl Fn(u32) -> Option<Slot> + Send + Sync + 'static, raise: impl Fn(Slot) + Send + Sync + 'static) {
+    GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| match pressed_slot(&route, e.id, e.state == HotKeyState::Pressed) {
+        Some(Slot::Open) => {
+            trace::log("hotkey");
+            raise(Slot::Open);
+        }
+        Some(Slot::Shot) => {
+            trace::log("shot-hotkey");
+            raise(Slot::Shot);
+        }
+        None => {}
+    }));
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub mod fakes {
     use super::*;
@@ -357,6 +384,15 @@ mod tests {
     use super::*;
     use crate::hotkey::Chord;
     use notrino_core::Settings;
+
+    /// global-hotkey sends Released too: routing it would hide the panel the press just showed.
+    #[test]
+    fn a_release_routes_nothing() {
+        let route = |id: u32| (id == 7).then_some(Slot::Open);
+        assert_eq!(pressed_slot(&route, 7, true), Some(Slot::Open));
+        assert_eq!(pressed_slot(&route, 7, false), None);
+        assert_eq!(pressed_slot(&route, 8, true), None);
+    }
 
     /// A `HotkeyCtl` attached, with the OS refusing ⌃⌥T, to a settings file holding these two shortcuts.
     fn rig(open: &str, shot: &str) -> (Rc<HotkeyCtl>, Rc<RefCell<Vec<String>>>) {
