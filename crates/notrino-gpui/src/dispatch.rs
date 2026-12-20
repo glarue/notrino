@@ -74,10 +74,11 @@ thread_local! {
     static DEFERRED: RefCell<Deferred> = RefCell::default();
 }
 
-/// Makes the channel and keeps its sender for `dispatch_later`, `post` and `defer_native`. Once per process.
+/// Makes the channel and keeps its sender for `dispatch_later`, `post` and `defer_native`.
 ///
-/// On the main thread, where the job task runs: `defer_native` wakes it from this thread. The app calls it once; a
-/// later call replaces the sender (a test binary installs more than once).
+/// The app calls it once, on the main thread, where the job task runs: `defer_native` wakes that task from the thread
+/// that installed. A later call replaces the sender (a test binary installs more than once); a test that installs holds
+/// `exclusive()` first.
 pub fn install() -> UnboundedReceiver<Job> {
     let (tx, rx) = unbounded();
     DEFERRED.with(|d| d.borrow_mut().wake = Some(tx.clone()));
@@ -90,6 +91,8 @@ pub fn dispatch_later(i: Input) {
     DISPATCHER.dispatch_later(i)
 }
 
+/// From any thread. Dropped when the loop doesn't exist yet or has ended. A test that sends through it holds
+/// `exclusive()`.
 pub fn post(f: Box<dyn FnOnce() + Send>) {
     DISPATCHER.post(f)
 }
@@ -150,7 +153,7 @@ impl<H: Host> Queue<H> {
     }
 
     /// `None` while an input is being handled. An input pushed from inside `f` waits for it, and is handled once it
-    /// returns.
+    /// returns, before `with` does: the host calls that input makes may run before `with` returns.
     pub fn with<R>(&self, f: impl FnOnce(&mut Shell, &mut H) -> R) -> Option<R> {
         let r = {
             let mut st = self.state.try_borrow_mut().ok()?;
@@ -184,7 +187,8 @@ impl<H: Host> Queue<H> {
 }
 
 /// The job task's body: takes jobs until the sender is gone. `Input` → `queue.push`, `Run` → runs it, then
-/// `run_deferred`.
+/// `run_deferred`. It ends only once both senders are gone: the global one and the installing thread's copy that
+/// `defer_native` wakes it with. So a second `install` on another thread (tests only) leaves the first loop running.
 pub async fn run_jobs<H: Host>(mut rx: UnboundedReceiver<Job>, queue: Rc<Queue<H>>) {
     while let Some(job) = rx.next().await {
         match job {
