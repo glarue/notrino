@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/notrino-core", "crates/notrino-app", "crates/notrino", "tools/bench"]
+members = ["crates/notrino-core", "crates/notrino-app", "crates/notrino", "crates/notrino-gpui", "tools/bench"]
 # A bare `cargo build`/`cargo test` here leaves out tools/bench, which builds only on macOS and Windows.
-default-members = ["crates/notrino-core", "crates/notrino-app", "crates/notrino"]
+default-members = ["crates/notrino-core", "crates/notrino-app", "crates/notrino", "crates/notrino-gpui"]
 exclude = ["vendor/i-slint-backend-winit", "vendor/i-slint-core"]
 
 # Proc-macro dylibs: with a MACOSX_DEPLOYMENT_TARGET of 14.0 or so,

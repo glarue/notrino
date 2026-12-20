@@ -1,0 +1,56 @@
+//! The GPUI port of Nōtrino. It runs only in a sandbox until cut-over.
+
+/// The Slint app's version (`build.rs` reads it): the updater compares versions, and this crate's own stays `0.0.0`
+/// until it takes the app's name.
+pub const VERSION: &str = env!("NOTRINO_VERSION");
+
+/// Why this launch is refused, if it is: the port runs only in a sandbox until cut-over.
+pub fn port_refusal(sandboxed: bool) -> Option<&'static str> {
+    (!sandboxed).then_some(
+        "this is the GPUI port, which runs only in a sandbox until cut-over (NOTRINO_SANDBOX and NOTRINO_TRASH_DIR aren't set)",
+    )
+}
+
+/// What kind of build this is, for the sandbox guard: a bench build (the `bench` feature) runs only in a sandbox, a
+/// release build never in one.
+pub fn build() -> notrino_app::sandbox::Build {
+    use notrino_app::sandbox::Build;
+    if cfg!(feature = "bench") {
+        Build::Bench
+    } else if cfg!(debug_assertions) {
+        Build::Debug
+    } else {
+        Build::Release
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_launch_outside_a_sandbox_is_refused() {
+        assert!(port_refusal(false).unwrap().contains("only in a sandbox"));
+        assert_eq!(port_refusal(true), None);
+    }
+
+    /// The updater is told the app's version, which is the Slint app's until this crate takes its name.
+    #[test]
+    fn the_version_is_the_slint_apps() {
+        let toml = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../notrino/Cargo.toml")).unwrap();
+        assert!(toml.lines().any(|l| l == format!("version = \"{VERSION}\"")), "{VERSION}");
+        assert_ne!(VERSION, "0.0.0");
+    }
+
+    /// `cargo test -p notrino-gpui` builds the shared crate with `test-support` on, so `main` refuses to run that binary.
+    #[test]
+    fn a_cargo_test_build_has_test_support_on() {
+        const { assert!(notrino_app::TEST_SUPPORT) };
+    }
+
+    #[test]
+    fn the_build_kind_follows_the_bench_feature() {
+        let want = if cfg!(feature = "bench") { notrino_app::sandbox::Build::Bench } else { notrino_app::sandbox::Build::Debug };
+        assert_eq!(build(), want);
+    }
+}

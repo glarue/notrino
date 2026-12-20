@@ -35,6 +35,11 @@ jobs:
       - run: cargo test -p notrino-app
       - run: cargo test -p notrino
       - run: cargo check -p notrino --features bench
+      - run: cargo test -p notrino-gpui
+      - run: cargo check -p notrino-gpui --features bench
+      # (verify, port spec §3) Whether this runner can precompile GPUI's Metal shaders. A failure is a finding, not a red run.
+      - run: cargo check -p notrino-gpui --release --no-default-features --features bench
+        continue-on-error: true
       - run: cargo test -p notrino-bench
   cross:
     # Windows and Linux: build and unit tests only. Never for a release: release.yml calls this workflow for a tag.
@@ -51,13 +56,16 @@ jobs:
       - run: rustup show active-toolchain || rustup toolchain install
       - run: rustc -V
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libfontconfig1-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libx11-dev
+        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libfontconfig1-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libx11-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libfreetype-dev libvulkan-dev libasound2-dev libssl-dev libzstd-dev pkg-config cmake clang
       - run: cargo test -p notrino-core
       - run: cargo test -p notrino-app
       - run: cargo test -p notrino
+      - run: cargo test -p notrino-gpui
       # The harness has no Linux backend: only Windows builds it here.
       - if: runner.os == 'Windows'
-        run: cargo build -p notrino-bench
+        run: cargo check -p notrino --features bench
+      - if: runner.os == 'Windows'
+        run: cargo test -p notrino-bench
       # The Windows hand-check launcher: parsed, never run here.
       - if: runner.os == 'Windows'
         shell: pwsh
