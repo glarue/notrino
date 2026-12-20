@@ -542,8 +542,36 @@ fn binary_bytes(pid: u32) -> Option<(String, u64)> {
 
 // ---- the run -----------------------------------------------------------------------------------------------------
 
+/// Matches each injected key to the `text` event that shows it and the `typed_frame` that paints it. Returns the ms
+/// from inject to `text`, the ms from inject to `typed_frame`, and the keys dropped.
+fn match_keys(evs: &[Value], injects: &[u64]) -> (Vec<f64>, Vec<f64>, usize) {
+    // Each key that lands adds one character, so the first to land brings the text to base + 1, whether the app kept
+    // a draft across the hide or opened an empty field.
+    let base = injects
+        .first()
+        .and_then(|&first| evs.iter().filter(|v| v["ev"] == "text" && t_of(v) >= first).map(len_of).min())
+        .map(|l| l.saturating_sub(1))
+        .unwrap_or(0);
+    let (mut key_text, mut key_frame, mut dropped) = (vec![], vec![], 0);
+    for (k, &inj) in injects.iter().enumerate() {
+        let want = base + k as u64 + 1;
+        let text = evs.iter().filter(|v| v["ev"] == "text" && t_of(v) >= inj && len_of(v) >= want).map(t_of).min();
+        let Some(text) = text else {
+            dropped += 1;
+            continue;
+        };
+        key_text.push((text - inj) as f64 / 1000.0);
+        let frame = evs.iter().filter(|v| v["ev"] == "typed_frame" && t_of(v) >= text && len_of(v) >= want).map(t_of).min();
+        match frame {
+            Some(f) => key_frame.push((f - inj) as f64 / 1000.0),
+            None => dropped += 1,
+        }
+    }
+    (key_text, key_frame, dropped)
+}
+
 /// One cycle: hotkey -> `frame` (2 s), 10 keys 60 ms apart, 300 ms, Esc -> `hidden`, 700 ms.
-fn run_cycle(path: &Path, pid: u32, since: u64, i: usize) -> (Cycle, bool) {
+fn run_cycle(path: &Path, pid: u32, i: usize) -> (Cycle, bool) {
     let mut timed_out = false;
     let fg_before = foreground_window();
     let inject = now_us();
@@ -561,12 +589,7 @@ fn run_cycle(path: &Path, pid: u32, since: u64, i: usize) -> (Cycle, bool) {
     });
     c.shown_foreground = panel_is_foreground(pid);
 
-    // The text so far (the draft is kept across hides): each key should add one character to it.
-    let base = with_events(path, |evs| {
-        evs.iter().filter(|v| v["ev"] == "text" && t_of(v) >= since).max_by_key(|v| t_of(v)).map(len_of).unwrap_or(0)
-    });
-    // Only keys actually sent (Windows skips a key while the panel isn't foreground): the k-th of them should bring
-    // the text to base + k + 1.
+    // Only keys actually sent (Windows skips a key while the panel isn't foreground): see `match_keys`.
     let mut injects = vec![];
     for (code, ch) in TYPED {
         let t = now_us();
@@ -583,22 +606,10 @@ fn run_cycle(path: &Path, pid: u32, since: u64, i: usize) -> (Cycle, bool) {
         }
     }
     sleep_ms(300);
-    with_events(path, |evs| {
-        for (k, &inj) in injects.iter().enumerate() {
-            let want = base + k as u64 + 1;
-            let text = evs.iter().filter(|v| v["ev"] == "text" && t_of(v) >= inj && len_of(v) >= want).map(t_of).min();
-            let Some(text) = text else {
-                c.keys_dropped += 1;
-                continue;
-            };
-            c.key_text.push((text - inj) as f64 / 1000.0);
-            let frame = evs.iter().filter(|v| v["ev"] == "typed_frame" && t_of(v) >= text && len_of(v) >= want).map(t_of).min();
-            match frame {
-                Some(f) => c.key_frame.push((f - inj) as f64 / 1000.0),
-                None => c.keys_dropped += 1,
-            }
-        }
-    });
+    let (kt, kf, kd) = with_events(path, |evs| match_keys(evs, &injects));
+    c.key_text.extend(kt);
+    c.key_frame.extend(kf);
+    c.keys_dropped += kd;
 
     let esc = now_us();
     if !press_to_pid(pid, KVK_ESCAPE, "\u{1b}") {
@@ -687,7 +698,6 @@ fn bench(
         eout!("ERROR: pid {pid} from the last `ready` is not running");
         return 1;
     }
-    let since = t_of(&ready);
     out!("stack={stack} pid={pid} blink_cycle_ms={} log={}", ready["blink_cycle_ms"], path.display());
     if let Some(r) = ready["renderer"].as_str() {
         out!("renderer: {r}");
@@ -702,7 +712,7 @@ fn bench(
             eout!("ERROR: the panel (pid {pid}) exited during cycle {i}");
             return 1;
         }
-        let (c, to) = run_cycle(&path, pid, since, i);
+        let (c, to) = run_cycle(&path, pid, i);
         timeouts += to as usize;
         cycles.push(c);
     }
@@ -1400,6 +1410,53 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ev(kind: &str, t: u64, len: u64) -> Value {
+        serde_json::json!({"ev": kind, "t_us": t, "len": len})
+    }
+
+    #[test]
+    fn an_empty_field_each_show_times_every_key() {
+        let evs = vec![
+            ev("text", 110, 1),
+            ev("typed_frame", 115, 1),
+            ev("text", 210, 2),
+            ev("typed_frame", 215, 2),
+            ev("text", 310, 3),
+            ev("typed_frame", 315, 3),
+        ];
+        let (text, frame, dropped) = match_keys(&evs, &[100, 200, 300]);
+        assert_eq!((text.len(), frame.len(), dropped), (3, 3, 0));
+        assert!((text[0] - 0.01).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_kept_draft_times_every_key() {
+        let evs = vec![
+            ev("text", 50, 10),
+            ev("text", 110, 11),
+            ev("typed_frame", 115, 11),
+            ev("text", 210, 12),
+            ev("typed_frame", 215, 12),
+            ev("text", 310, 13),
+            ev("typed_frame", 315, 13),
+        ];
+        let (text, frame, dropped) = match_keys(&evs, &[100, 200, 300]);
+        assert_eq!((text.len(), frame.len(), dropped), (3, 3, 0));
+    }
+
+    #[test]
+    fn a_lost_key_counts_one_drop() {
+        let evs = vec![ev("text", 250, 1), ev("typed_frame", 255, 1), ev("text", 350, 2), ev("typed_frame", 355, 2)];
+        let (_, _, dropped) = match_keys(&evs, &[100, 200, 300]);
+        assert_eq!(dropped, 1);
+    }
+
+    #[test]
+    fn no_text_drops_every_key() {
+        let (text, frame, dropped) = match_keys(&[], &[100, 200]);
+        assert_eq!((text.len(), frame.len(), dropped), (0, 0, 2));
+    }
 
     #[test]
     fn events_skip_unknown_kinds_and_a_torn_last_line() {
