@@ -445,25 +445,28 @@ impl Shell {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The test host (`FakeHost`), for this crate's tests and the GPUI crate's (through `test-support`).
+#[cfg(any(test, feature = "test-support"))]
+pub mod fakes {
+    use super::Host;
+    use crate::window::DockPolicy;
 
-    struct FakeHost {
-        calls: Vec<&'static str>,
-        key: bool,
+    /// A host that records what the Shell asks of it (`calls`) and answers as its fields say.
+    pub struct FakeHost {
+        pub calls: Vec<&'static str>,
+        pub key: bool,
         /// Where the panel is: `show` puts it at the placed spot (0), the user drags it elsewhere.
-        pos: i32,
+        pub pos: i32,
         /// The app is active (`app_active`).
-        active: bool,
+        pub active: bool,
         /// `show_settings`, `show_browse`, `show_about` and `show_viewer` fail (the window can't be shown).
-        show_fails: bool,
+        pub show_fails: bool,
         /// What `release` says: the panel's text is kept somewhere.
-        release_ok: bool,
+        pub release_ok: bool,
         /// What `release_browse` says: the browse window's edit is saved.
-        release_browse_ok: bool,
+        pub release_browse_ok: bool,
         /// How many times `returned` ran (not in `calls`: it comes with every focus return).
-        returned: usize,
+        pub returned: usize,
     }
 
     impl Default for FakeHost {
@@ -569,6 +572,12 @@ mod tests {
             self.calls.push("move_to_applications");
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fakes::FakeHost;
+    use super::*;
 
     fn count(h: &FakeHost, c: &str) -> usize {
         h.calls.iter().filter(|x| **x == c).count()

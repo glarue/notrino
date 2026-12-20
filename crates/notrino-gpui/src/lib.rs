@@ -1,5 +1,8 @@
 //! The GPUI port of Nōtrino. It runs only in a sandbox until cut-over.
 
+pub mod dispatch;
+pub mod ui_loop;
+
 /// The Slint app's version (`build.rs` reads it): the updater compares versions, and this crate's own stays `0.0.0`
 /// until it takes the app's name.
 pub const VERSION: &str = env!("NOTRINO_VERSION");
