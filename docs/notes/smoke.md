@@ -5,11 +5,20 @@ your apps, drives it by pid, and checks the files on disk. About a minute after 
 `scripts/smoke/checks.sh`.
 
 ```zsh
-scripts/smoke.sh [--now] [--keep] [--with-screenshot] [check…]
+[SMOKE_APP=slint|gpui] scripts/smoke.sh [--now] [--keep] [--with-screenshot] [check…]
 ```
 
-With no check named it runs them all, in the order below (the screenshot check only with its option). Each check
-gets a fresh sandbox and a fresh launch.
+With no check named it runs all of the app's checks, in the order below (the screenshot check only with its option).
+Each check gets a fresh sandbox and a fresh launch.
+
+## The app: `SMOKE_APP`
+- `slint` (the default): the Slint app, `cargo build -p notrino`, `target/debug/notrino`, and every check below but
+  launch.
+- `gpui`: the GPUI port, `cargo build -p notrino-gpui`, `target/debug/notrino-gpui`, and its own checks: launch.
+
+Anything else is `not run` (exit 2). A check named that the app doesn't have (new-note under `gpui`, launch under
+`slint`) is `NOT RUN` with exit 2, before the lock, the build or a launch. The arming gate, the orphan gate and the
+build all take the chosen app's binary.
 
 ## What it covers
 - **new-note:** show, type a line, ⌘↩: one new note holds the line, and the panel hides.
@@ -29,6 +38,9 @@ gets a fresh sandbox and a fresh launch.
   the draft back (so draft covers ↺, and this ⌥⌘Z).
 - **screenshot** (only with `--with-screenshot`): ⌘⇧S with the caret on a note's first line puts a `screen-1-…` line
   after it, and the file is in the note's `.assets`.
+- **launch** (the GPUI app's, `SMOKE_APP=gpui`): past the checks before any input, the app's log in the sandbox
+  (`home/Library/Logs/Notrino/notrino.log`) holds `tray: built`, and no `tray failed` or `hotkey manager failed`. The
+  quit and the freed instance lock are the harness's own teardown.
 
 ## What it doesn't
 - How anything looks: layout, color, motion, and the wording of toasts and prompts (the delete's footer line is the one
@@ -38,7 +50,7 @@ gets a fresh sandbox and a fresh launch.
 - The global hotkey (the sandbox has none), the menu-bar menu (the show is SIGUSR2, the quit `terminate()`), mouse
   clicks and drags (presses go through Accessibility), and dropped or pasted pictures.
 - Search, the browse pages beyond Today, tags, sync and conflicts, Settings.
-- The installed bundle: it runs the debug binary, `target/debug/notrino`.
+- The installed bundle: it runs the debug binary, `target/debug/notrino` (or `target/debug/notrino-gpui`).
 
 The daily loop's lines that a check fully covers end in `(smoke)` (see `docs/notes/daily-loop.md`).
 
@@ -53,7 +65,8 @@ a second, and the script quits the app before it exits.
 
 ### A sandbox app left running
 While a process runs this worktree's `target/debug/notrino` (or its hard link `target/debug/deps/notrino-<hash>`) with
-its parent gone (parent pid 1), every check is `NOT RUN` with the pid. Your installed Nōtrino never runs from there,
+its parent gone (parent pid 1), every check is `NOT RUN` with the pid; under `SMOKE_APP=gpui`, its
+`target/debug/notrino-gpui` (or `target/debug/deps/notrino_gpui-<hash>`). Your installed Nōtrino never runs from there,
 and the script signals nothing. To clear it, from the worktree:
 1. Find it: `ps -axo pid=,ppid=,comm= | grep -F "$(pwd -P)/target/debug/"`; the lines with parent pid 1 are the ones.
 2. Make sure it is a sandbox app: `lsof -a -p <pid> -d cwd -Fn` names a `notrino-smoke.XXXXXX` folder in `$TMPDIR`.
@@ -88,7 +101,7 @@ One line per check (`PASS`, `FLAKY`, `FAIL` with the reason, `NOT RUN` with the 
 |---|---|
 | 0 | every check passed (a check that failed once and passed on its retry is `FLAKY` and counts as a pass) |
 | 1 | a check failed, or the run couldn't start (not armed, a refused option, the build failed) |
-| 2 | not run: not idle, input during the run, the screen locked or asleep, Accessibility missing, your panel open, another run holds the lock, a sandbox app an earlier run left running, or the run was interrupted |
+| 2 | not run: not idle, input during the run, the screen locked or asleep, Accessibility missing, your panel open, another run holds the lock, a sandbox app an earlier run left running, the run was interrupted, an unknown `SMOKE_APP`, or a check the app doesn't have |
 
 A failed check runs once more in a fresh sandbox, except after a tripwire hit or an app that had to be killed.
 

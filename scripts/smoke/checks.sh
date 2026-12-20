@@ -411,3 +411,14 @@ check_screenshot() {
   rel="$(printf '%s\n' "$shot" | sed -n 's/.*(\(.*\))$/\1/p')"
   [ -n "$rel" ] && [ -f "$S/notes/$(dirname "$N_LONG")/$rel" ] || { echo "no file ${rel:-(none)} beside the note"; return 1; }
 }
+
+# launch (the GPUI app's, SMOKE_APP=gpui): past the checks before any input (the guard on, ready, the lock, pid-path,
+# the tripwire), the app's log in the sandbox says the menu-bar icon was built, and neither the tray nor the hotkey
+# manager failed. The quit and the freed lock are the harness's own teardown.
+check_launch() {
+  local log="$S/home/Library/Logs/Notrino/notrino.log" bad
+  [ -f "$log" ] || { echo "no log at $log"; return 1; }
+  bad="$(grep -m 1 -F -e 'tray failed' -e 'hotkey manager failed' "$log")"
+  [ -z "$bad" ] || { echo "the log says: $(one_line "$bad")"; return 1; }
+  grep -qF 'tray: built' "$log" || { echo "the log has no \"tray: built\""; return 1; }
+}

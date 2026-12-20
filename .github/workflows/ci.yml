@@ -70,3 +70,20 @@ jobs:
       - if: runner.os == 'Windows'
         shell: pwsh
         run: $null = [scriptblock]::Create((Get-Content -Raw scripts/handcheck.ps1))
+      # The unsigned Windows build of the GPUI app (the bench build, sandbox-only), with the bench and the hand-check
+      # launcher, for the hand check on a Windows PC.
+      - if: runner.os == 'Windows'
+        run: cargo build -p notrino-gpui --release --features bench
+      - if: runner.os == 'Windows'
+        run: cargo build -p notrino-bench --release
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $null = New-Item -ItemType Directory dist
+          Copy-Item target/release/notrino-gpui.exe, target/release/notrino-bench.exe, scripts/handcheck.ps1 dist/
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: notrino-gpui-win
+          path: dist/
+          retention-days: 14

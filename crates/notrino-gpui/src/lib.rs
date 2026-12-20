@@ -1,5 +1,6 @@
 //! The GPUI port of Nōtrino. It runs only in a sandbox until cut-over.
 
+pub mod app;
 pub mod dispatch;
 pub mod host;
 pub mod panel;
@@ -51,6 +52,16 @@ mod tests {
     #[test]
     fn a_cargo_test_build_has_test_support_on() {
         const { assert!(notrino_app::TEST_SUPPORT) };
+    }
+
+    /// Nothing may be read between the sandbox guard and the port guard, and the log starts after both.
+    #[test]
+    fn main_asks_the_port_guard_right_after_the_sandbox_guard() {
+        let main = include_str!("main.rs");
+        let at = |s: &str| main.find(s).unwrap_or_else(|| panic!("main.rs has no {s}"));
+        let (guard, port, log) = (at("sandbox::enforce(notrino_gpui::build())"), at("port_refusal("), at("logfile::init("));
+        assert!(guard < port && port < log);
+        assert!(!main[guard..port].contains("config::") && !main[guard..port].contains("instance::"));
     }
 
     #[test]

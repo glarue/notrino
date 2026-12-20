@@ -11,6 +11,7 @@ SRC="$ROOT/scripts/smoke.sh"
 FAKE_APP="$ROOT/scripts/tests/smoke-fake-app.sh"
 FAKE_DRIVER="$ROOT/scripts/tests/smoke-fake-driver.sh"
 for v in $(env | sed -n 's/^\(NOTRINO_SMOKE_[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
+unset SMOKE_APP
 
 if [ ! -f "$SRC" ]; then
   echo "FAIL: $SRC does not exist"
@@ -80,6 +81,9 @@ new_case() {
   LSOF_SEAM=""
   UNDER_TEST="$R"
   REAL="$C/realhome"
+  APP=""       # SMOKE_APP, when set
+  NO_BUILD=1   # NOTRINO_SMOKE_NO_BUILD=1, unless cleared (with a fake cargo first on the PATH, CARGO_DIR)
+  CARGO_DIR=""
 }
 # Checks for the retry and summary cases, sourced by the script (NOTRINO_SMOKE_EXTRA_CHECKS).
 write_extra() {
@@ -99,9 +103,10 @@ EOF
 }
 
 start_smoke() {
-  env NOTRINO_SMOKE_DRIVER="$CTL/driver" NOTRINO_SMOKE_NO_BUILD=1 NOTRINO_SMOKE_LOCK_DIR="$C/lock" \
+  env NOTRINO_SMOKE_DRIVER="$CTL/driver" ${NO_BUILD:+NOTRINO_SMOKE_NO_BUILD=1} NOTRINO_SMOKE_LOCK_DIR="$C/lock" \
     NOTRINO_SMOKE_REAL_HOME="$REAL" TMPDIR="$C/tmp/" ${BIN:+NOTRINO_SMOKE_BIN="$BIN"} \
     ${EXTRA:+NOTRINO_SMOKE_EXTRA_CHECKS="$EXTRA"} ${LSOF_SEAM:+NOTRINO_SMOKE_LSOF="$LSOF_SEAM"} \
+    ${APP:+SMOKE_APP="$APP"} ${CARGO_DIR:+PATH="$CARGO_DIR:$PATH"} \
     bash "$UNDER_TEST/scripts/smoke.sh" "$@" >"$C/out" 2>"$C/err" &
   SMOKE_PID=$!
 }
@@ -172,8 +177,8 @@ a_compiled_bin_still_needs_arming() {
 # With armed, the real app is this worktree's target/debug/notrino (or its deps hard link) alone, and it never takes
 # the driver or extra-checks seams. A stand-in script at the copy's target/debug/notrino plays the real app; every
 # case here is refused before the build, the gates or a launch.
-refused_when_armed() { # $1 what the refusal names (stdout or stderr)
-  run_smoke new-note
+refused_when_armed() { # $1 what the refusal names (stdout or stderr), $2 the check (new-note)
+  run_smoke "${2:-new-note}"
   [ "$RC" -eq 1 ] && cat "$C/out" "$C/err" | grep -qF -- "$1" &&
     ! grep -qF "not armed" "$C/out" && [ ! -s "$CTL/driver.log" ] && nothing_launched || { show; return 1; }
 }
@@ -209,6 +214,77 @@ armed_runs_only_the_worktree_app_and_no_seams() {
 check "refuses the real binary until armed" refuses_the_real_binary_until_armed
 check "a compiled NOTRINO_SMOKE_BIN still needs arming" a_compiled_bin_still_needs_arming
 check "armed runs only the worktree's app, and no seam" armed_runs_only_the_worktree_app_and_no_seams
+
+# --- the app (SMOKE_APP) ---
+# SMOKE_APP=gpui builds the GPUI app's package and, with no check named, runs its own (launch), which reads the app's
+# log: here the fake app's. A fake cargo first on the PATH stands in for the build. Armed, the real app is this
+# worktree's target/debug/notrino-gpui (or its deps hard link) alone, and the Slint app's binary is refused.
+gpui_app_uses_its_binary_and_checks() {
+  local root ok=0 log n=0
+  new_case gpui
+  APP=gpui NO_BUILD="" CARGO_DIR="$CTL/bin"
+  mkdir -p "$CARGO_DIR"
+  printf '#!/bin/bash\necho "$*" >>"%s"\n' "$CTL/cargo.log" >"$CARGO_DIR/cargo"
+  chmod +x "$CARGO_DIR/cargo"
+  run_smoke
+  { [ "$RC" -eq 0 ] && [ "$(sed -E 's/ [0-9]+s$/ Ns/' "$C/out")" = "$(printf 'PASS launch Ns\nsmoke: pass')" ] &&
+    [ "$(cat "$CTL/cargo.log")" = "build -p notrino-gpui" ] && grep -qF "building: cargo build -p notrino-gpui" "$C/err" &&
+    [ "$(n_launched)" -eq 1 ] && all_gone && lock_gone; } || { show; ok=1; }
+  # The launch check reads the log: a tray or hotkey manager that failed, or no tray built, fails it.
+  for log in 'WARN notrino_gpui::app: tray failed: x|tray failed: x' \
+    $'INFO notrino_gpui::app: tray: built\nWARN notrino_gpui::app: hotkey manager failed: x|hotkey manager failed: x' \
+    'INFO notrino_gpui::app: nothing|no "tray: built"'; do
+    n=$((n + 1))
+    new_case "gpui-log-$n"
+    APP=gpui
+    printf 'FAKE_LOG=%q\n' "${log%|*}" >"$CTL/app.ctl"
+    run_smoke launch
+    { [ "$RC" -eq 1 ] && grep -E '^FAIL launch [0-9]+s · ' "$C/out" | grep -qF -- "${log#*|}" &&
+      [ "$(n_launched)" -eq 2 ] && all_gone; } || { show; ok=1; }
+  done
+  new_case gpui-armed
+  APP=gpui
+  root="$C/root"
+  copy_root "$root"
+  echo "test" >"$root/scripts/smoke/armed"
+  mkdir -p "$root/target/debug/deps"
+  cp "$FAKE_APP" "$root/target/debug/notrino-gpui"
+  ln "$root/target/debug/notrino-gpui" "$root/target/debug/deps/notrino_gpui-0123abcd"
+  cp "$FAKE_APP" "$root/target/debug/notrino"
+  UNDER_TEST="$root"
+  # Its binary and the hard link pass the arming gate; then the fake driver is refused.
+  BIN=""
+  refused_when_armed "refusing NOTRINO_SMOKE_DRIVER" launch || ok=1
+  BIN="$root/target/debug/deps/notrino_gpui-0123abcd"
+  refused_when_armed "refusing NOTRINO_SMOKE_DRIVER" launch || ok=1
+  BIN="$root/target/debug/notrino"
+  refused_when_armed "refusing NOTRINO_SMOKE_BIN=$BIN: the real app is only $root/target/debug/notrino-gpui" launch || ok=1
+  return $ok
+}
+an_unknown_smoke_app_is_not_run() {
+  new_case unknown-app
+  APP=qt
+  run_smoke new-note
+  [ "$RC" -eq 2 ] && last_line_is "smoke: not run" && grep -qF "SMOKE_APP=qt" "$C/err" && nothing_launched &&
+    [ ! -s "$CTL/driver.log" ] && lock_gone || { show; return 1; }
+}
+# A check of the other app's is refused before the lock, the build or a launch: new-note under gpui, launch under slint.
+a_check_the_app_lacks_is_refused() {
+  local ok=0 app check
+  for app in gpui slint; do
+    new_case "lacks-$app"
+    APP=$app
+    check=new-note
+    [ "$app" = slint ] && check=launch
+    run_smoke "$check"
+    { [ "$RC" -eq 2 ] && grep -qxF "NOT RUN $check · the $app app has no check $check" "$C/out" &&
+      last_line_is "smoke: not run" && nothing_launched && [ ! -s "$CTL/driver.log" ] && lock_gone; } || { show; ok=1; }
+  done
+  return $ok
+}
+check "SMOKE_APP=gpui uses its binary and its checks" gpui_app_uses_its_binary_and_checks
+check "an unknown SMOKE_APP is not run" an_unknown_smoke_app_is_not_run
+check "a check the app lacks is refused" a_check_the_app_lacks_is_refused
 
 # --- the sandbox ---
 the_sandbox_env_is_exact() {

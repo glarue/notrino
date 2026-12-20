@@ -130,6 +130,12 @@ pub struct Tray {
     pub offer: Rc<RefCell<TrayOffer>>,
 }
 
+/// What a left click on the menu-bar icon raises itself (review pick 4): on Windows it opens the panel, as the menu's
+/// New note does (a right click opens the menu); elsewhere it opens the menu, as tray-icon does, and raises nothing.
+pub fn left_click_opens(windows: bool) -> Option<Input> {
+    windows.then_some(Input::TrayNewNote)
+}
+
 pub fn build_tray(raise: impl Fn(Input) + Send + Sync + 'static) -> Result<Tray, String> {
     let menu = Menu::new();
     let items: Vec<(MenuItem, Input)> = tray_items().into_iter().map(|(title, i)| (MenuItem::new(&title, true, None), i)).collect();
@@ -138,6 +144,9 @@ pub fn build_tray(raise: impl Fn(Input) + Send + Sync + 'static) -> Result<Tray,
     }
     let routes: TrayRoutes = Arc::new(std::sync::Mutex::new(items.iter().map(|(item, i)| (item.id().clone(), *i)).collect()));
     let r = routes.clone();
+    let raise: Arc<dyn Fn(Input) + Send + Sync> = Arc::new(raise);
+    #[cfg(windows)]
+    let click_raise = raise.clone();
     // Any thread: the Ctl settings hook is the main thread's, so Settings opens through the dispatch queue.
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         let raised = r.lock().ok().and_then(|r| r.iter().find(|(id, _)| *id == e.id).map(|&(_, i)| i));
@@ -151,6 +160,20 @@ pub fn build_tray(raise: impl Fn(Input) + Send + Sync + 'static) -> Result<Tray,
     let builder = builder.with_icon_templated(tray_icon_image());
     #[cfg(not(target_os = "macos"))]
     let builder = builder.with_icon(tray_icon_image());
+    // Windows: the left button's release raises what `left_click_opens` says (any thread, as the menu's items do); the
+    // menu opens on a right click only.
+    #[cfg(windows)]
+    let builder = {
+        use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+        TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                if let Some(i) = left_click_opens(true) {
+                    click_raise(i);
+                }
+            }
+        }));
+        builder.with_menu_on_left_click(false)
+    };
     let icon = builder.build().map_err(|e| e.to_string())?;
     let offer = TrayOffer::new(Box::new(MudaMenu { menu, added: Vec::new() }), routes);
     Ok(Tray { icon, offer: Rc::new(RefCell::new(offer)) })
@@ -166,6 +189,7 @@ pub fn connect_tray(u: &UpdateCtl, t: &Rc<RefCell<TrayOffer>>) {
         }
     });
 }
+
 /// Shows or hides the menu-bar icon through its sink (the tray icon in the app, a log in tests), telling it only when
 /// that changes. It shows while the last `show` (`sync`) asked for it (the setting, a broken Open Nōtrino, or an icon
 /// forced on for the session) or the `Toaster` holds it on (a toast that must be seen, or a pinned line). Main thread.
@@ -273,6 +297,12 @@ mod tests {
         let drawn = px.iter().filter(|p| p[3] > 0).count();
         assert!((400..1200).contains(&drawn), "{drawn} drawn pixels");
         let _ = tray_icon_image();
+    }
+
+    #[test]
+    fn a_left_click_on_the_windows_tray_icon_opens_the_panel() {
+        assert_eq!(left_click_opens(true), Some(Input::TrayNewNote));
+        assert_eq!(left_click_opens(false), None);
     }
 
     #[test]

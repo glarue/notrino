@@ -3,7 +3,7 @@
 # A run, in order:
 #  1. the run lock (a mkdir lock holding the pid: a live holder means not run, a dead one is taken);
 #  2. the arming gate (the real binary runs only once scripts/smoke/armed exists; a fake script bypasses it);
-#  3. the build (cargo build -p notrino, then build-tools.sh for the driver);
+#  3. the build (cargo build -p notrino, or -p notrino-gpui; then build-tools.sh for the driver);
 #  4. the gates (no sandbox app an earlier run left behind, check-access, idle >= 180 s unless --now, session-ok, no
 #     other Nōtrino window on screen);
 #  5. per check, a fresh sandbox; 6. the launch, and the checks before any input (sandbox-on names the sandbox,
@@ -20,10 +20,14 @@
 # path. The orphan gate reads the process list (pid, parent, executable path) and matches this worktree's binary by its
 # path; it signals nothing.
 #
+# SMOKE_APP picks the app under test: slint (the default), the Slint app (cargo package notrino, target/debug/notrino)
+# and its checks; or gpui, the GPUI port (notrino-gpui, target/debug/notrino-gpui) and its own (launch). Anything else
+# is not run. A named check that only the other app has is refused before anything runs.
+#
 # Test seams, honored only as named: NOTRINO_SMOKE_BIN (the app; a script bypasses arming, anything else must be this
-# worktree's target/debug/notrino), NOTRINO_SMOKE_DRIVER, NOTRINO_SMOKE_NO_BUILD=1, NOTRINO_SMOKE_REAL_HOME (one more
-# tree the tripwire guards), NOTRINO_SMOKE_LOCK_DIR, NOTRINO_SMOKE_EXTRA_CHECKS (a file of check functions to source),
-# NOTRINO_SMOKE_LSOF (the tripwire's lsof). NOTRINO_SMOKE_DRIVER, NOTRINO_SMOKE_EXTRA_CHECKS and NOTRINO_SMOKE_LSOF are
+# worktree's binary of the app under test), NOTRINO_SMOKE_DRIVER, NOTRINO_SMOKE_NO_BUILD=1, NOTRINO_SMOKE_REAL_HOME
+# (one more tree the tripwire guards), NOTRINO_SMOKE_LOCK_DIR, NOTRINO_SMOKE_EXTRA_CHECKS (a file of check functions to
+# source), NOTRINO_SMOKE_LSOF (the tripwire's lsof). NOTRINO_SMOKE_DRIVER, NOTRINO_SMOKE_EXTRA_CHECKS and NOTRINO_SMOKE_LSOF are
 # refused unless the app is a fake.
 #
 # scripts/smoke/allow-paths: open paths under a guarded tree the tripwire lets through, one absolute path per line (the
@@ -36,6 +40,8 @@ SMOKE_SHELL=$$
 
 # The checks, in run order. With none named, those that checks.sh defines run; screenshot only with --with-screenshot.
 SMOKE_ALL_CHECKS="new-note append draft delete-undo delete-commit two-window relaunch"
+# The GPUI app's checks (SMOKE_APP=gpui), in run order.
+SMOKE_GPUI_CHECKS="launch"
 
 T_READY=15        # s: the launch's ready
 T_WAIT_MS=5000    # any other wait
@@ -49,6 +55,7 @@ LSOF=/usr/sbin/lsof
 OPT_NOW=0 OPT_KEEP=0 OPT_SHOT=0
 CHECKS="" SUMMARY="" ANY_FAIL=0 ANY_NOTRUN=0 STOPPED="" DONE_CHECKS=0 EV=""
 LOCK="" LOCK_HELD=0 RUN_DIR="" BIN="" BIN_REAL="" FAKE=0 DRV="" GUARDED="" RUN_T0_MS=""
+APP_NAME="" APP_PKG="" APP_BIN="" APP_LINK="" APP_CHECKS="" APP_HAS="" APP_WHY=""
 S="" PID="" TRACE="" TRIP_PID="" DRIVER=smoke_drv DEFERRED="" CLEANED=0 CLEANUP_TRIP="" CUR_CHECK="" CUR_T0=0 VERIFIED=0
 
 # The summary goes to fd 9 and messages to fd 8, the script's own stdout and stderr, saved at the start: a trap can run
@@ -62,12 +69,38 @@ add_line() { SUMMARY="$SUMMARY$(one_line "$1")
 "; }
 usage() {
   cat <<'EOF'
-usage: scripts/smoke.sh [--now] [--keep] [--with-screenshot] [check…]
+usage: [SMOKE_APP=slint|gpui] scripts/smoke.sh [--now] [--keep] [--with-screenshot] [check…]
   Runs the dev build in a throwaway sandbox and drives it by pid. Exit 0 pass (flaky included), 1 fail, 2 not run.
+  SMOKE_APP          the app under test: slint (the default) or gpui (the GPUI port)
   --now              skip the idle wait (only with the owner's go, hands off)
   --keep             keep the sandbox after a pass
   --with-screenshot  add the screenshot check (it captures the screen into the sandbox, always deleted)
 EOF
+}
+
+# --- the app ---
+
+# The app under test, from SMOKE_APP: its cargo package, its binary in this worktree, the prefix of the binary's cargo
+# hard link in target/debug/deps, the checks run when none is named, and the checks it has. Anything else: APP_WHY.
+pick_app() {
+  APP_NAME="${SMOKE_APP:-slint}"
+  case "$APP_NAME" in
+    slint) APP_PKG=notrino APP_LINK=notrino- APP_CHECKS="$SMOKE_ALL_CHECKS" APP_HAS="$SMOKE_ALL_CHECKS screenshot" ;;
+    gpui) APP_PKG=notrino-gpui APP_LINK=notrino_gpui- APP_CHECKS="$SMOKE_GPUI_CHECKS" APP_HAS="$SMOKE_GPUI_CHECKS" ;;
+    *) APP_WHY="unknown SMOKE_APP=$APP_NAME (slint or gpui)"; return 1 ;;
+  esac
+  APP_BIN="$SMOKE_ROOT/target/debug/$APP_PKG"
+}
+# Whether the app under test has every named check that is one of the apps' own (a fake app's extra checks are
+# load_checks' to find). On a refusal, APP_WHY names the check.
+app_has_checks() {
+  local c
+  for c in $CHECKS; do
+    case " $SMOKE_ALL_CHECKS screenshot $SMOKE_GPUI_CHECKS " in *" $c "*) ;; *) continue ;; esac
+    case " $APP_HAS " in *" $c "*) continue ;; esac
+    APP_WHY="the $APP_NAME app has no check $c"
+    return 1
+  done
 }
 
 # --- paths ---
@@ -452,12 +485,13 @@ is_fake() {
   case "$(basename "$real")" in notrino | notrino-*) return 1 ;; esac
   [ "$(head -c 2 "$real" 2>/dev/null)" = "#!" ]
 }
-# This worktree's target/debug/notrino, or its cargo hard link in target/debug/deps (same device and inode).
+# This worktree's binary of the app under test (target/debug/notrino or notrino-gpui), or its cargo hard link in
+# target/debug/deps (same device and inode).
 is_worktree_bin() {
-  local want="$SMOKE_ROOT/target/debug/notrino" real
+  local want="$APP_BIN" real
   real="$(real_path "$1")" || return 1
   [ "$real" = "$want" ] && return 0
-  case "$real" in "$SMOKE_ROOT"/target/debug/deps/notrino-*) ;; *) return 1 ;; esac
+  case "$real" in "$SMOKE_ROOT"/target/debug/deps/"$APP_LINK"*) ;; *) return 1 ;; esac
   [ -f "$want" ] && [ "$(stat -f %d:%i "$real" 2>/dev/null)" = "$(stat -f %d:%i "$want" 2>/dev/null)" ]
 }
 # The real binary runs only once scripts/smoke/armed is committed (after the owner's watched run), and
@@ -471,11 +505,11 @@ arming() {
       return 0
     fi
   else
-    BIN="$SMOKE_ROOT/target/debug/notrino"
+    BIN="$APP_BIN"
   fi
   [ -f "$SMOKE_DIR/armed" ] || { ARM_WHY="smoke: not armed (waits for the first watched run)"; return 1; }
   if [ -n "${NOTRINO_SMOKE_BIN:-}" ] && ! is_worktree_bin "$BIN"; then
-    ARM_WHY="smoke: refusing NOTRINO_SMOKE_BIN=$BIN: the real app is only $SMOKE_ROOT/target/debug/notrino"
+    ARM_WHY="smoke: refusing NOTRINO_SMOKE_BIN=$BIN: the real app is only $APP_BIN"
     return 1
   fi
 }
@@ -494,8 +528,8 @@ seams() {
 }
 build() {
   if [ "${NOTRINO_SMOKE_NO_BUILD:-}" != 1 ]; then
-    say "building: cargo build -p notrino"
-    (cd "$SMOKE_ROOT" && cargo build -p notrino) >&2 || { BUILD_WHY="cargo build -p notrino failed"; return 1; }
+    say "building: cargo build -p $APP_PKG"
+    (cd "$SMOKE_ROOT" && cargo build -p "$APP_PKG") >&2 || { BUILD_WHY="cargo build -p $APP_PKG failed"; return 1; }
   fi
   if [ "$FAKE" = 1 ] && [ -n "${NOTRINO_SMOKE_DRIVER:-}" ]; then
     DRV="$NOTRINO_SMOKE_DRIVER"
@@ -524,19 +558,20 @@ screen_gates() {
   esac
   return 1
 }
-# A sandbox app an earlier run left behind (a SIGKILL skips the traps): a process running this worktree's
-# target/debug/notrino, or its cargo hard link in target/debug/deps, whose parent is gone (it is launchd's, pid 1). It is
-# matched by the executable path in the process list, as text first, so nothing outside this repo's target/ is
-# stat'ed; nothing is signaled. Graham's installed Nōtrino never runs from this worktree's target/; a run of his own
-# from there is refused too, and docs/notes/smoke.md says how to tell a sandbox app (its cwd) before quitting one.
+# A sandbox app an earlier run left behind (a SIGKILL skips the traps): a process running this worktree's binary of the
+# app under test (target/debug/notrino or notrino-gpui), or its cargo hard link in target/debug/deps, whose parent is
+# gone (it is launchd's, pid 1). It is matched by the executable path in the process list, as text first, so nothing
+# outside this repo's target/ is stat'ed; nothing is signaled. Graham's installed Nōtrino never runs from this
+# worktree's target/; a run of his own from there is refused too, and docs/notes/smoke.md says how to tell a sandbox app
+# (its cwd) before quitting one.
 orphan_gate() {
-  local list pid ppid path want="$SMOKE_ROOT/target/debug/notrino"
+  local list pid ppid path want="$APP_BIN"
   list="$(ps -axo pid=,ppid=,comm= 2>/dev/null)"
   [ -n "$list" ] ||
     { GATE_WHY="can't list the processes (ps) to look for a sandbox app an earlier run left behind"; return 1; }
   while read -r pid ppid path; do
     [ "$ppid" = 1 ] || continue
-    case "$path" in "$want" | "$SMOKE_ROOT"/target/debug/deps/notrino-*) ;; *) continue ;; esac
+    case "$path" in "$want" | "$SMOKE_ROOT"/target/debug/deps/"$APP_LINK"*) ;; *) continue ;; esac
     if [ "$path" = "$want" ] ||
       { [ -f "$want" ] && [ "$(stat -f %d:%i "$path" 2>/dev/null)" = "$(stat -f %d:%i "$want" 2>/dev/null)" ]; }; then
       GATE_WHY="an earlier run's sandbox app is still running: pid $pid ($path), its parent gone; quit it first"
@@ -865,7 +900,7 @@ parse_args() {
     esac
   done
   if [ -z "$named" ]; then
-    for c in $SMOKE_ALL_CHECKS; do check_fn_exists "$c" && named="$named $c"; done
+    for c in $APP_CHECKS; do check_fn_exists "$c" && named="$named $c"; done
   fi
   if [ "$OPT_SHOT" = 1 ]; then
     case "$named " in *" screenshot "*) ;; *) named="$named screenshot" ;; esac
@@ -931,7 +966,18 @@ smoke_on_signal() {
 smoke_main() {
   local c t
   exec 8>&2 9>&1
+  if ! pick_app; then
+    say "$APP_WHY"
+    echo "smoke: not run" >&9
+    exit 2
+  fi
   parse_args "$@" || exit 1
+  # Before the lock, the build or a launch.
+  if ! app_has_checks; then
+    for c in $CHECKS; do add_line "NOT RUN $c · $APP_WHY"; done
+    ANY_NOTRUN=1
+    finish
+  fi
   trap smoke_cleanup EXIT
   arm_signals
   if ! take_lock; then

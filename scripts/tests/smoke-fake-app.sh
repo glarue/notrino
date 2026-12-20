@@ -2,11 +2,12 @@
 # A stand-in for Nōtrino in scripts/tests/smoke-script-test.sh. It is never the real app and never puts a window on
 # screen. The test copies it into a control folder; `app.ctl` there (sourced, FAKE_* variables) says how it behaves,
 # and the fake driver leaves the keys and quits it is sent in `inbox.<pid>` there. It writes what the app writes: the
-# guard's stderr line, the trace, the instance lock, notes and drafts. What the panel shows for the fake driver's
-# labels and value is `ui.<pid>` (its elements, a line each) and `buffer.<pid>` (the editor's text) there: a blank
-# editor, with Restore draft (↺) while there are drafts; Recent (⌥↑, the newest note's row); a note open for editing
-# (Return on that row); the delete prompt (its trash button, Delete, or ⇧⌘⌫); a delete (Return in the prompt: a blank
-# new note, the footer line and Undo); and Undo.
+# guard's stderr line, the trace, the log (FAKE_LOG; by default the line the GPUI app logs once its menu-bar icon is
+# built), the instance lock, notes and drafts. What the panel shows for the fake driver's labels and value is
+# `ui.<pid>` (its elements, a line each) and `buffer.<pid>` (the editor's text) there: a blank editor, with Restore
+# draft (↺) while there are drafts; Recent (⌥↑, the newest note's row); a note open for editing (Return on that row);
+# the delete prompt (its trash button, Delete, or ⇧⌘⌫); a delete (Return in the prompt: a blank new note, the footer
+# line and Undo); and Undo.
 CTL="$(cd "$(dirname "$0")" && pwd -P)"
 [ -f "$CTL/app.ctl" ] && . "$CTL/app.ctl"
 ME=$$
@@ -35,6 +36,8 @@ if [ -z "${FAKE_NO_SANDBOX_ON:-}" ]; then
   ev sandbox-on ",\"dir\":\"${FAKE_SANDBOX_DIR:-$NOTRINO_SANDBOX}\""
 fi
 printf '%s' "${FAKE_LOCK_PID:-$ME}" >"$SUPPORT/instance.lock"
+mkdir -p "$HOME/Library/Logs/Notrino"
+printf '%s\n' "${FAKE_LOG:-INFO notrino_gpui::app: tray: built}" >>"$HOME/Library/Logs/Notrino/notrino.log"
 # A relaunch (smoke_relaunch set the first launch's trace aside) whose ready names another pid.
 [ -n "${FAKE_RELAUNCH_READY_PID:-}" ] && [ -f "${TRACE%.jsonl}.first.jsonl" ] && FAKE_READY_PID=$FAKE_RELAUNCH_READY_PID
 ev ready ",\"pid\":${FAKE_READY_PID:-$ME}"
