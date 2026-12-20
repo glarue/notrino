@@ -1,0 +1,205 @@
+//! The test rig: what the Slint app's test backend gave its UI tests. Open a view in GPUI's test platform, send keys
+//! and text, find an element by its accessible name, click it and read its text.
+//!
+//! Roles, labels and values come from GPUI's accessibility tree (`Window::debug_a11y_tree_json`). Bounds can't: GPUI
+//! 0.3.0's tree JSON has none, and its test platform keeps the tree's own to itself. `Named::named` gives an element
+//! its label as its debug selector too, where `VisualTestContext::debug_bounds` finds where it was drawn. An element
+//! named another way has no bounds, and `click` can't reach it.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use gpui::{AppContext as _, Bounds, Context, Entity, Modifiers, Pixels, Render, TestAppContext};
+use gpui::{VisualTestContext, Window};
+use gpui_component::Root;
+use serde_json::Value;
+
+/// One element of a window's accessibility tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub role: String,
+    /// Empty when it has none.
+    pub label: String,
+    pub value: Option<String>,
+    /// Where it was drawn, when it carries its label as its debug selector (`Named::named`).
+    pub bounds: Option<Bounds<Pixels>>,
+}
+
+/// Opens `build`'s view in a window of GPUI's test platform (no real window), inside gpui-component's `Root`, with
+/// the library initialized and accessibility on.
+pub fn open<V: Render + 'static>(
+    cx: &mut TestAppContext,
+    build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
+) -> (Entity<V>, &mut VisualTestContext) {
+    cx.update(gpui_component::init);
+    let made = Rc::new(RefCell::new(None));
+    let m = made.clone();
+    let window = cx.add_window(move |window, cx| {
+        let view = cx.new(|cx| build(window, cx));
+        *m.borrow_mut() = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = made.borrow_mut().take().expect("the window built the view");
+    let cx = VisualTestContext::from_window(*window, cx).into_mut();
+    // A screen reader connects: GPUI builds the tree from the next frame on.
+    cx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    (view, cx)
+}
+
+/// Keystrokes in GPUI's form ("cmd-enter", "escape", "a b c").
+pub fn keys(cx: &mut VisualTestContext, strokes: &str) {
+    cx.simulate_keystrokes(strokes);
+}
+
+/// Text through the input handler, as typing sends it.
+pub fn type_text(cx: &mut VisualTestContext, text: &str) {
+    cx.simulate_input(text);
+}
+
+/// The window's accessibility tree, in document order.
+pub fn tree(cx: &mut VisualTestContext) -> Vec<Found> {
+    // Read after a draw: the JSON is the last frame's.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("the window has an accessibility tree (`open` turns accessibility on)");
+    let doc: Value = serde_json::from_str(&json).expect("GPUI's tree is JSON");
+    let mut found = Vec::new();
+    if let Some(root) = doc["root"].as_str() {
+        walk(&doc["nodes"], root, &mut found);
+    }
+    for f in &mut found {
+        if !f.label.is_empty() {
+            f.bounds = cx.debug_bounds(selector(&f.label));
+        }
+    }
+    found
+}
+
+/// Pushes the node `id` and then its children, depth first: document order.
+fn walk(nodes: &Value, id: &str, found: &mut Vec<Found>) {
+    let node = &nodes[id];
+    let aria = &node["aria"];
+    let text = |key: &str| aria[key].as_str().map(str::to_string);
+    found.push(Found {
+        role: text("role").unwrap_or_default(),
+        label: text("label").unwrap_or_default(),
+        value: text("value"),
+        bounds: None,
+    });
+    for child in node["children"].as_array().into_iter().flatten() {
+        if let Some(child) = child.as_str() {
+            walk(nodes, child, found);
+        }
+    }
+}
+
+/// `label` as the `&'static str` GPUI's `debug_bounds` takes: each label is leaked once per test thread.
+fn selector(label: &str) -> &'static str {
+    thread_local! {
+        static LABELS: RefCell<HashSet<&'static str>> = RefCell::default();
+    }
+    LABELS.with(|labels| {
+        let mut labels = labels.borrow_mut();
+        if let Some(&kept) = labels.get(label) {
+            return kept;
+        }
+        let kept: &'static str = Box::leak(label.into());
+        labels.insert(kept);
+        kept
+    })
+}
+
+/// The first element whose accessible label is exactly `name`.
+pub fn find(cx: &mut VisualTestContext, name: &str) -> Option<Found> {
+    tree(cx).into_iter().find(|f| f.label == name)
+}
+
+/// Clicks the middle of the element named `name`. Panics, printing `tree`, when there is none.
+pub fn click(cx: &mut VisualTestContext, name: &str) {
+    let Some(bounds) = find(cx, name).and_then(|f| f.bounds) else {
+        panic!("no element named {name:?} with bounds (`Named::named` gives them); the tree: {:#?}", tree(cx));
+    };
+    cx.simulate_click(bounds.center(), Modifiers::none());
+}
+
+/// The value of the element named `name` (a field's text), or its label when it has no value.
+pub fn text_of(cx: &mut VisualTestContext, name: &str) -> Option<String> {
+    find(cx, name).map(|f| f.value.unwrap_or(f.label))
+}
+
+/// The elements with `role` (accesskit's name: "Button", "MultilineTextInput").
+pub fn by_role(cx: &mut VisualTestContext, role: &str) -> Vec<Found> {
+    tree(cx).into_iter().filter(|f| f.role == role).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Named;
+    use gpui::{div, prelude::*, px, Role};
+    use gpui_component::input::{Textarea, TextareaState};
+
+    /// A button that counts its clicks, and a field.
+    struct Fixture {
+        clicks: usize,
+        field: Entity<TextareaState>,
+    }
+
+    impl Fixture {
+        fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+            Self { clicks: 0, field: cx.new(|cx| TextareaState::new(window, cx)) }
+        }
+    }
+
+    impl Render for Fixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(
+                    div()
+                        .id("close")
+                        .role(Role::Button)
+                        .named("Close")
+                        .w(px(40.))
+                        .h(px(20.))
+                        .on_click(cx.listener(|this, _, _, _| this.clicks += 1))
+                        .child("x"),
+                )
+                .child(Textarea::new(&self.field).aria_label("Note"))
+        }
+    }
+
+    #[gpui::test]
+    fn the_rig_finds_an_element_by_its_accessible_name_and_clicks_it(cx: &mut TestAppContext) {
+        let (fixture, cx) = open(cx, Fixture::new);
+        let close = find(cx, "Close").expect("Close is in the tree");
+        assert_eq!(close.role, "Button");
+        let bounds = close.bounds.expect("Close has bounds");
+        assert!(!bounds.is_empty(), "{bounds:?}");
+        click(cx, "Close");
+        click(cx, "Close");
+        assert_eq!(fixture.read_with(cx, |f, _| f.clicks), 2);
+    }
+
+    #[gpui::test]
+    fn the_rig_types_into_the_focused_field_and_reads_it_back(cx: &mut TestAppContext) {
+        let (fixture, cx) = open(cx, Fixture::new);
+        let field = fixture.read_with(cx, |f, _| f.field.clone());
+        cx.update(|window, cx| field.update(cx, |f, cx| f.focus(window, cx)));
+        type_text(cx, "hello");
+        assert_eq!(by_role(cx, "MultilineTextInput")[0].value.as_deref(), Some("hello"));
+        keys(cx, "backspace");
+        assert_eq!(text_of(cx, "Note").as_deref(), Some("hell"));
+    }
+
+    #[gpui::test]
+    fn an_element_that_is_not_there_is_none(cx: &mut TestAppContext) {
+        let (_, cx) = open(cx, Fixture::new);
+        assert_eq!(find(cx, "Save"), None);
+        assert!(!tree(cx).is_empty());
+    }
+}

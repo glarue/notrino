@@ -6,6 +6,21 @@ pub mod host;
 pub mod panel;
 pub mod ui_loop;
 
+#[cfg(test)]
+pub(crate) mod testrig;
+
+/// Names an element: its accessible label, and the same text as its debug selector, where the test rig reads its
+/// bounds (GPUI's accessibility tree has none). Every element the app names goes through `named`. A gpui-component
+/// control, which takes its own `aria_label`, gets its bounds from a parent with the same text as its debug selector.
+/// The selector costs nothing in the app: GPUI keeps it only in debug builds with its `test-support` feature.
+pub trait Named: gpui::StatefulInteractiveElement {
+    fn named(self, label: &'static str) -> Self {
+        self.aria_label(label).debug_selector(|| label.to_string())
+    }
+}
+
+impl<E: gpui::StatefulInteractiveElement> Named for E {}
+
 /// The Slint app's version (`build.rs` reads it): the updater compares versions, and this crate's own stays `0.0.0`
 /// until it takes the app's name.
 pub const VERSION: &str = env!("NOTRINO_VERSION");
