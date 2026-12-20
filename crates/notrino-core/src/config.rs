@@ -33,16 +33,27 @@ pub enum PanelPosition {
 }
 
 /// How the floating panel behaves relative to other windows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowBehavior {
     /// Stays until dismissed; does not float above other windows.
-    #[default]
     Normal,
     /// Hides when it loses focus.
     HideOnClickAway,
     /// Floats above other windows.
     AlwaysOnTop,
+}
+
+/// A new install's behavior (and a settings file's that names none): `HideOnClickAway` on Windows (review pick 3),
+/// `Normal` elsewhere. A file that names a behavior keeps it.
+impl Default for WindowBehavior {
+    fn default() -> Self {
+        if cfg!(windows) {
+            WindowBehavior::HideOnClickAway
+        } else {
+            WindowBehavior::Normal
+        }
+    }
 }
 
 /// Where the search results go when the room above the panel (near the menu bar) is too small.
@@ -382,7 +393,7 @@ impl Default for Settings {
             precapture: default_precapture(),
             after_save_earlier: AfterSave::Close,
             panel_position: PanelPosition::Center,
-            window_behavior: WindowBehavior::Normal,
+            window_behavior: WindowBehavior::default(),
             max_list_h: default_max_list_h(),
             results_placement: None,
             haptic: None,
@@ -862,7 +873,7 @@ mod tests {
             precapture: default_precapture(),
             after_save_earlier: AfterSave::Close,
             panel_position: PanelPosition::Center,
-            window_behavior: WindowBehavior::Normal,
+            window_behavior: if cfg!(windows) { WindowBehavior::HideOnClickAway } else { WindowBehavior::Normal },
             max_list_h: 420,
             results_placement: None,
             haptic: None,
@@ -944,12 +955,20 @@ mod tests {
         assert_eq!(Settings::default().panel_position, PanelPosition::Center);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn window_behavior_defaults_to_normal() {
         let d = tempdir().unwrap();
         let p = d.path().join("s.toml");
         std::fs::write(&p, "hotkey = \"Alt+Space\"\n").unwrap();
         assert_eq!(Settings::load(&p).unwrap().window_behavior, WindowBehavior::Normal);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_behavior_defaults_to_hide_on_click_away_on_windows() {
+        assert_eq!(Settings::default().window_behavior, WindowBehavior::HideOnClickAway);
+        assert_eq!(WindowBehavior::default(), WindowBehavior::HideOnClickAway);
     }
 
     #[test]

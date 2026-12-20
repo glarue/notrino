@@ -1727,14 +1727,37 @@ mod windows_tests {
         assert!(matches!(check(&f.env, &f.places, &f.loaded, Build::Debug), Ok(Verdict::Sandboxed { .. })));
     }
 
+    /// Each made first, so the refusal is the Temp rule's and can't be that the folder doesn't resolve.
     #[test]
     fn a_sandbox_outside_the_temp_folder_is_refused() {
         let mut f = fixture();
-        let home = places::system_home_dir().unwrap();
-        f.env.sandbox = Some(home.clone().into());
-        assert!(check(&f.env, &f.places, &f.loaded, Build::Debug).is_err(), "the account's home itself");
-        f.env.sandbox = Some(home.join("Documents").into());
-        assert!(check(&f.env, &f.places, &f.loaded, Build::Debug).is_err(), "a folder of it outside Temp");
+        let outside = tempfile::tempdir_in(places::system_data_local_dir().unwrap()).unwrap();
+        for (dir, what) in [(places::system_home_dir().unwrap(), "the account's home itself"), (outside.path().to_path_buf(), "a folder of its own outside Temp")] {
+            assert!(dir.is_dir(), "{what}: {}", dir.display());
+            f.env.sandbox = Some(dir.into());
+            let why = check(&f.env, &f.places, &f.loaded, Build::Debug).expect_err(what);
+            assert!(why.starts_with(SANDBOX) && why.contains("isn't a folder of its own under") && why.contains("the system's temp folder"), "{what}: {why}");
+        }
+    }
+
+    /// The sandbox named another way: verbatim (`\\?\C:\…`) or with the drive letter in the other case, it is the
+    /// same sandbox as by its plain name; through a share (`\\localhost\C$\…`) it is refused.
+    #[test]
+    fn a_verbatim_or_case_differing_root_is_the_same_sandbox() {
+        let mut f = fixture();
+        let plain = check(&f.env, &f.places, &f.loaded, Build::Debug).expect("by its plain name");
+        let canonical = fs::canonicalize(f.env.sandbox.clone().unwrap()).unwrap();
+        let drive_path = canonical.to_str().unwrap().strip_prefix(r"\\?\").expect("a canonical drive path is verbatim").to_string();
+        let (drive, rest) = drive_path.split_at(1);
+        let other = if drive == drive.to_uppercase() { drive.to_lowercase() } else { drive.to_uppercase() };
+        for named in [format!(r"\\?\{drive_path}"), format!("{other}{rest}")] {
+            f.env.sandbox = Some(named.clone().into());
+            assert_eq!(check(&f.env, &f.places, &f.loaded, Build::Debug), Ok(plain.clone()), "{named}");
+        }
+        let share = format!(r"\\localhost\{drive}${}", rest.strip_prefix(':').unwrap());
+        f.env.sandbox = Some(share.clone().into());
+        let why = check(&f.env, &f.places, &f.loaded, Build::Debug).expect_err(&share);
+        assert!(why.starts_with(SANDBOX), "{share}: {why}");
     }
 
     #[test]

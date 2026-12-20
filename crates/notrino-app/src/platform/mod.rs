@@ -9,14 +9,16 @@ use macos_capture as imp;
 #[cfg(target_os = "macos")]
 pub use macos_capture::SubprocessOcr;
 
+/// Off the Mac; on Windows, also the monitors as Win32 reports them (`windows::monitors`), for the Windows panel host.
 #[cfg(not(target_os = "macos"))]
-mod windows;
+pub mod windows;
 #[cfg(not(target_os = "macos"))]
 use windows as imp;
 
 #[cfg(target_os = "macos")]
 mod macos_app;
-/// The displays, the cursor, the click count and focus hand-back: the app's, on every system (stubs off the Mac).
+/// The displays, the cursor, the click count and focus hand-back: the app's, on every system (the displays and the
+/// cursor on Windows too, in placement units; stubs elsewhere off the Mac).
 #[cfg(target_os = "macos")]
 pub use macos_app::{click_count, cursor, displays, Focus};
 #[cfg(not(target_os = "macos"))]
@@ -41,6 +43,7 @@ mod macos_tray_pulse;
 pub use macos_tray_pulse::TrayPulse;
 
 pub mod login;
+pub mod win_units;
 
 /// Hands keyboard focus back to the app that was frontmost before the panel showed.
 pub trait FocusRestore {
@@ -119,8 +122,9 @@ pub fn app_context(pid: i32) -> Option<notrino_core::note::AppContext> {
 
 // ---- Syncing: the Trash, iCloud's conflict versions, downloads ----
 
-/// Moves the file or folder at `path` to the Trash. macOS: `NSFileManager trashItemAtURL:resultingItemURL:error:`,
-/// `NotFound` for a missing one; elsewhere, with no Trash call, it is deleted (`delete_item`).
+/// Moves the file or folder at `path` to the Trash, `NotFound` for a missing one. macOS:
+/// `NSFileManager trashItemAtURL:resultingItemURL:error:`. Windows: the Recycle Bin (`SHFileOperationW` with undo),
+/// never a delete: a drive without one, or a path that isn't absolute, is an error. Linux: deleted (`delete_item`).
 pub fn trash(path: &std::path::Path) -> std::io::Result<()> {
     files::trash(path)
 }
@@ -192,11 +196,17 @@ impl notrino_core::syncer::SyncHooks for OsHooks {
 /// `ready` as `blink_cycle_ms`. One second where the system has no setting.
 pub fn caret_blink_cycle() -> std::time::Duration {
     #[cfg(target_os = "macos")]
-    return macos_app::caret_blink_cycle();
+    {
+        macos_app::caret_blink_cycle()
+    }
     #[cfg(windows)]
-    return windows::caret_blink_cycle();
+    {
+        windows::caret_blink_cycle()
+    }
     #[cfg(not(any(target_os = "macos", windows)))]
-    return std::time::Duration::from_secs(1);
+    {
+        std::time::Duration::from_secs(1)
+    }
 }
 
 // ---- Scroll phases, haptics and Reduce Motion (S2) ----

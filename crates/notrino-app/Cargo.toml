@@ -48,8 +48,9 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = ["st
 [target.'cfg(windows)'.dependencies]
 # Copy Info's clipboard (`platform::copy_text`); arboard's, already in the lockfile.
 clipboard-win = { version = "5.4", default-features = false }
-# `platform::caret_blink_cycle` (`GetCaretBlinkTime`); 0.59 is already in the lockfile.
-windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging"] }
+# `platform::caret_blink_cycle` (`GetCaretBlinkTime`), the displays and the cursor (`EnumDisplayMonitors`,
+# `GetDpiForMonitor`, `GetCursorPos`) and the Recycle Bin (`SHFileOperationW`); 0.59 is already in the lockfile.
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

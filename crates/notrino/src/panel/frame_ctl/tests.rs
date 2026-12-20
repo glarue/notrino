@@ -774,6 +774,10 @@ fn the_top_band_and_the_mark_still_drag_the_panel() {
 #[test]
 fn headroom_click_closes_the_drawer_and_backs_out_of_search() {
     let r = rig(Mode::Immediate, natural(500));
+    // Normal, as on the Mac: under Hide on click-away (Windows' default) a headroom click hides instead.
+    let mut s = r.ctl.st.settings.get();
+    s.window_behavior = notrino_core::WindowBehavior::Normal;
+    r.ctl.apply_settings(&s);
     r.open_drawer();
     r.ui.invoke_headroom_clicked();
     r.run(1500.0);
