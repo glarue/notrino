@@ -615,7 +615,6 @@ fn with(w: &Weak<UpdateCtl>, f: impl FnOnce(&UpdateCtl)) {
 /// version. Its Restart quits through `quit` once the update is handed off, and its Move to Applications (macOS, from a
 /// bundle) once the moved copy started (`pump`: the drafts and everything else stored, as on any quit).
 pub fn for_app(st: &AppState, version: &str, ui: Ui, quit: impl Fn() + 'static) -> Rc<UpdateCtl> {
-    use super::mover::MacOps;
     use super::place::{classify, MacProbe};
     let bundle = crate::platform::app_paths().bundle.clone();
     let placement = bundle.as_deref().map_or(Placement::Writable, |b| classify(b, &MacProbe));
@@ -623,7 +622,7 @@ pub fn for_app(st: &AppState, version: &str, ui: Ui, quit: impl Fn() + 'static) 
     u.set_quit_hook(quit);
     #[cfg(target_os = "macos")]
     if let Some(b) = bundle {
-        u.set_mover(b, Rc::new(MacOps));
+        u.set_mover(b, Rc::new(super::mover::MacOps));
     }
     u
 }
