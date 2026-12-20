@@ -1,0 +1,151 @@
+//! The panel's two seams: the native window (`PanelOps`) and the GPUI side (`PanelUi`).
+use std::cell::Cell;
+
+use notrino_app::placement::Rect;
+use notrino_app::platform::Backdrop;
+use notrino_app::window::DockPolicy;
+
+/// The panel's native window, as the shell host drives it. Main thread. Every call is made outside a GPUI update.
+/// Rects are placement units (`placement::Rect`).
+pub trait PanelOps {
+    /// Shows the window as `frame`, in front, with the keyboard.
+    fn show_at(&self, frame: Rect);
+    /// In front and with the keyboard again, where it is.
+    fn raise(&self);
+    fn hide(&self);
+    fn frame(&self) -> Rect;
+    /// One frame change while shown; the content is drawn at the new size in the same presented frame.
+    fn resize(&self, frame: Rect);
+    fn is_key(&self) -> bool;
+    fn set_behavior(&self, b: notrino_core::WindowBehavior);
+    fn set_dock(&self, p: DockPolicy);
+    /// Remembers what had the keyboard before a show; `restore_front` gives it back (true if it had to).
+    fn record_front(&self);
+    fn restore_front(&self) -> bool;
+    fn set_backdrop(&self, b: Backdrop);
+    /// The card inside the window: its top, height and width (the blur is cut to it).
+    fn set_card_rect(&self, top: f64, h: f64, w: f64);
+}
+
+/// No window: every call does nothing, `frame` is the last frame shown or resized to, `is_key` is false. Linux, and
+/// macOS and Windows until their hosts land.
+#[derive(Default)]
+pub struct NullPanel {
+    last: Cell<Option<Rect>>,
+}
+
+impl PanelOps for NullPanel {
+    fn show_at(&self, frame: Rect) {
+        self.last.set(Some(frame));
+    }
+    fn raise(&self) {}
+    fn hide(&self) {}
+    fn frame(&self) -> Rect {
+        self.last.get().unwrap_or(Rect { x: 0, y: 0, w: 0, h: 0 })
+    }
+    fn resize(&self, frame: Rect) {
+        self.last.set(Some(frame));
+    }
+    fn is_key(&self) -> bool {
+        false
+    }
+    fn set_behavior(&self, _: notrino_core::WindowBehavior) {}
+    fn set_dock(&self, _: DockPolicy) {}
+    fn record_front(&self) {}
+    fn restore_front(&self) -> bool {
+        false
+    }
+    fn set_backdrop(&self, _: Backdrop) {}
+    fn set_card_rect(&self, _: f64, _: f64, _: f64) {}
+}
+
+/// What the shell host asks of the panel's GPUI side.
+pub trait PanelUi {
+    /// A new show: the field is emptied.
+    fn fresh_show(&self);
+    fn focus_field(&self);
+    /// The user came back to a shown panel.
+    fn returned(&self);
+}
+
+/// Both seams, each call logged by name.
+#[cfg(test)]
+pub struct FakePanel {
+    pub calls: std::cell::RefCell<Vec<String>>,
+    pub key: Cell<bool>,
+    pub at: Cell<Rect>,
+}
+
+#[cfg(test)]
+impl FakePanel {
+    pub fn new() -> std::rc::Rc<FakePanel> {
+        std::rc::Rc::new(FakePanel { calls: Default::default(), key: Cell::new(false), at: Cell::new(Rect { x: 0, y: 0, w: 0, h: 0 }) })
+    }
+    fn log(&self, s: String) {
+        self.calls.borrow_mut().push(s);
+    }
+    pub fn calls(&self) -> Vec<String> {
+        self.calls.borrow().clone()
+    }
+}
+
+#[cfg(test)]
+fn rect(r: Rect) -> String {
+    format!("{},{} {}x{}", r.x, r.y, r.w, r.h)
+}
+
+#[cfg(test)]
+impl PanelOps for FakePanel {
+    fn show_at(&self, frame: Rect) {
+        self.at.set(frame);
+        self.log(format!("show_at {}", rect(frame)));
+    }
+    fn raise(&self) {
+        self.log("raise".into());
+    }
+    fn hide(&self) {
+        self.log("hide".into());
+    }
+    fn frame(&self) -> Rect {
+        self.at.get()
+    }
+    fn resize(&self, frame: Rect) {
+        self.at.set(frame);
+        self.log(format!("resize {}", rect(frame)));
+    }
+    fn is_key(&self) -> bool {
+        self.key.get()
+    }
+    fn set_behavior(&self, b: notrino_core::WindowBehavior) {
+        self.log(format!("set_behavior {b:?}"));
+    }
+    fn set_dock(&self, p: DockPolicy) {
+        self.log(format!("set_dock {p:?}"));
+    }
+    fn record_front(&self) {
+        self.log("record_front".into());
+    }
+    fn restore_front(&self) -> bool {
+        self.log("restore_front".into());
+        false
+    }
+    fn set_backdrop(&self, b: Backdrop) {
+        self.log(format!("set_backdrop {b:?}"));
+    }
+    fn set_card_rect(&self, top: f64, h: f64, w: f64) {
+        self.log(format!("set_card_rect {top},{h},{w}"));
+    }
+}
+
+#[cfg(test)]
+impl PanelUi for std::rc::Rc<FakePanel> {
+    fn fresh_show(&self) {
+        self.log("fresh_show".into());
+    }
+    fn focus_field(&self) {
+        self.log("focus_field".into());
+    }
+    fn returned(&self) {
+        self.log("returned".into());
+    }
+}
