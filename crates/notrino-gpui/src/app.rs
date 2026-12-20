@@ -68,8 +68,13 @@ impl PanelUi for NoPanelUi {
 fn launch(st: Arc<AppState>, cx: &mut App) {
     gpui_component::init(cx);
     ui_loop::install(cx);
-    let rx = dispatch::install();
     let settings = st.settings.get();
+    // The settings, the fonts, then the palette (which reads the fonts), before the queue.
+    crate::settings::install(cx, settings.clone());
+    crate::fonts::install(cx);
+    let dark = crate::theme::system_dark(cx);
+    crate::theme::install(cx, &settings.appearance, dark);
+    let rx = dispatch::install();
     // The global shortcuts, registered once the tray is built; their manager lives in `Kept`: dropping it unregisters
     // them.
     let hotkeys = HotkeyCtl::new();

@@ -32,7 +32,13 @@ pub fn open<V: Render + 'static>(
     cx: &mut TestAppContext,
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
 ) -> (Entity<V>, &mut VisualTestContext) {
-    cx.update(gpui_component::init);
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::settings::install(cx, Default::default());
+        crate::fonts::install(cx);
+        let dark = crate::theme::system_dark(cx);
+        crate::theme::install(cx, &Default::default(), dark);
+    });
     let made = Rc::new(RefCell::new(None));
     let m = made.clone();
     let window = cx.add_window(move |window, cx| {

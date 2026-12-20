@@ -2,8 +2,11 @@
 
 pub mod app;
 pub mod dispatch;
+pub mod fonts;
 pub mod host;
 pub mod panel;
+pub mod settings;
+pub mod theme;
 pub mod ui_loop;
 
 #[cfg(test)]

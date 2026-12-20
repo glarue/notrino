@@ -5801,6 +5801,7 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "gpui_platform_apple",
  "log",
  "notrino-app",
  "notrino-core",

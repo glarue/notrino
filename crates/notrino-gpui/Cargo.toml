@@ -39,3 +39,7 @@ notrino-app = { path = "../notrino-app", features = ["test-support"] }
 gpui = { version = "=0.3.0", features = ["test-support"] }
 gpui-component = { version = "=1.0.0", features = ["test-support"] }
 tempfile = "3"
+
+# The real text system for the font test (the test platform's is a stub); already in the tree through gpui_platform.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_platform_apple = { version = "=0.3.0", features = ["font-kit"] }
