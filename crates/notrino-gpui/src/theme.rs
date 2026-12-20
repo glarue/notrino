@@ -28,6 +28,7 @@ pub struct ThemeGlobal {
 impl Global for ThemeGlobal {}
 
 /// What `install` was last given, so a system light/dark change can install again.
+#[derive(Clone)]
 struct Chosen(Appearance);
 
 impl Global for Chosen {}
@@ -92,14 +93,15 @@ pub fn install(cx: &mut App, a: &Appearance, system_dark: bool) {
 
 /// Installs the last appearance again with the system's current mode.
 pub fn reinstall(cx: &mut App) {
-    if let Some(Chosen(a)) = cx.try_global::<Chosen>().map(|c| Chosen(c.0.clone())) {
+    if let Some(Chosen(a)) = cx.try_global::<Chosen>().cloned() {
         install(cx, &a, system_dark(cx));
     }
 }
 
-/// Follows the system's light and dark for `window`: install again when it changes. Keep the subscription.
-pub fn follow_system(window: &Window, cx: &mut App) -> Subscription {
-    let _ = cx;
+/// Follows the system's light and dark through `window` (GPUI reports it per window): install again when it changes,
+/// and once when the window opens. The panel window keeps the returned subscription for its life; dropping it stops
+/// the following.
+pub fn follow_system(window: &Window) -> Subscription {
     window.observe_window_appearance(|_, cx| reinstall(cx))
 }
 
@@ -120,8 +122,12 @@ mod tests {
     fn the_library_theme_wears_our_tokens(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
+            crate::fonts::install(cx);
             install(cx, &Appearance::default(), true);
             let k = cx.global::<ThemeGlobal>().tokens;
+            let f = cx.global::<Fonts>();
+            let (ui, mono) = (f.ui.clone(), f.mono.clone());
+            let half = platform::caret_blink_cycle() / 2;
             let t = Theme::global(cx);
             assert_eq!(t.foreground, color(k.fg));
             assert_eq!(t.caret, color(k.fg));
@@ -129,9 +135,19 @@ mod tests {
             assert_eq!(t.muted_foreground, color(k.placeholder));
             assert_eq!(t.border, color(k.hairline));
             assert_eq!(t.background, transparent_black());
+            assert_eq!(t.input, transparent_black());
+            assert_eq!(t.accent, color(k.accent));
+            assert_eq!(t.primary, color(k.accent));
+            assert_eq!(t.link, color(k.blue));
+            assert_eq!(t.popover, color(k.tip_bg));
+            assert_eq!(t.red, color(k.error));
             assert_eq!(t.radius, px(6.));
             assert_eq!(t.font_size, px(15.));
+            assert_eq!(t.font_family, ui);
+            assert_eq!(t.mono_font_family, mono);
             assert!(!t.focus_ring);
+            let want = if half.is_zero() { CursorBlink::steady() } else { CursorBlink::blinking(half) };
+            assert_eq!(t.cursor_blink, want);
         });
     }
 
@@ -158,10 +174,61 @@ mod tests {
             let a = Appearance { mode: notrino_core::ThemeMode::System, ..Appearance::default() };
             install(cx, &a, false);
             assert_eq!(cx.global::<ThemeGlobal>().mode, Mode::Light);
-            assert!(!Theme::global(cx).mode.is_dark());
+            let t = Theme::global(cx);
+            assert!(!t.mode.is_dark());
+            // Our colors survived `Theme::change`, not the library's light defaults.
+            assert_eq!(t.foreground, color(cx.global::<ThemeGlobal>().tokens.fg));
+            assert_eq!(t.background, transparent_black());
         });
         cx.run_until_parked();
-        let (a, b) = fired.get();
-        assert_eq!((a, b), (1, 1));
+        assert_eq!(fired.get(), (1, 1));
+    }
+
+    struct Blank;
+
+    impl gpui::Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            gpui::div()
+        }
+    }
+
+    /// GPUI's test platform has no public way to flip a window's appearance (`TestWindow` is out of reach), but it
+    /// reports the appearance to a window's observers once the window is open, and then reads the system's current
+    /// mode (light on the test platform). So: dark is installed, the window opens following the system, and the theme
+    /// goes light with the library's colors; a window whose subscription was dropped changes nothing.
+    #[gpui::test]
+    fn the_theme_follows_the_systems_light_and_dark_while_the_subscription_lives(cx: &mut gpui::TestAppContext) {
+        let a = Appearance { mode: notrino_core::ThemeMode::System, ..Appearance::default() };
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            install(cx, &a, true);
+            assert_eq!(cx.global::<ThemeGlobal>().mode, Mode::Dark);
+        });
+        let kept = Rc::new(std::cell::RefCell::new(None));
+        let k = kept.clone();
+        let _window = cx.add_window(move |window, _| {
+            *k.borrow_mut() = Some(follow_system(window));
+            Blank
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(cx.global::<ThemeGlobal>().mode, Mode::Light, "the system says light");
+            let fg = color(cx.global::<ThemeGlobal>().tokens.fg);
+            assert_eq!(Theme::global(cx).foreground, fg);
+            assert!(!Theme::global(cx).mode.is_dark());
+        });
+        // A window that dropped its subscription: dark installed again stays dark.
+        kept.borrow_mut().take();
+        cx.update(|cx| install(cx, &a, true));
+        let _dropped = cx.add_window(|window, _| {
+            drop(follow_system(window));
+            Blank
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(cx.global::<ThemeGlobal>().mode, Mode::Dark);
+            let fg = color(cx.global::<ThemeGlobal>().tokens.fg);
+            assert_eq!(Theme::global(cx).foreground, fg);
+        });
     }
 }
