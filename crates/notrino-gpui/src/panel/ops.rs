@@ -27,8 +27,8 @@ pub trait PanelOps {
     fn set_card_rect(&self, top: f64, h: f64, w: f64);
 }
 
-/// No window: every call does nothing, `frame` is the last frame shown or resized to, `is_key` is false. Linux, and
-/// macOS and Windows until their hosts land.
+/// No window: every call does nothing, `frame` is the last frame shown or resized to, `is_key` is false. Linux, tests,
+/// and a panel whose window didn't open.
 #[derive(Default)]
 pub struct NullPanel {
     last: Cell<Option<Rect>>,

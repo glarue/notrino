@@ -180,13 +180,21 @@ mod native {
     }
 
     /// `WS_POPUP` for the caption and frame (`popup_style`), then `SWP_FRAMECHANGED` so Windows takes the frame away
-    /// now: no white lines at the top corners, no ghost of the frame, no shadow (pick 14).
+    /// now: no white lines at the top corners, no ghost of the frame, no shadow (pick 14). A frame change Windows
+    /// refused, or a style that didn't take (read back: not `WS_POPUP`, or a caption or frame bit left), is logged.
     fn make_popup(hwnd: HWND) {
         let style = popup_style(style_of(hwnd));
         // SAFETY: GPUI's live window, on its thread; nothing moves, sizes, activates or changes z-order.
-        unsafe {
+        let changed = unsafe {
             SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
-            SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+            SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+        };
+        if changed == 0 {
+            log::warn!("panel: Windows refused the frame change (SetWindowPos): {}", std::io::Error::last_os_error());
+        }
+        let applied = style_of(hwnd);
+        if applied != popup_style(applied) {
+            log::warn!("panel: style {applied:#x} after the restyle, wanted {style:#x} (WS_POPUP, no caption or frame)");
         }
     }
 
@@ -301,8 +309,8 @@ mod native {
         /// On the monitor under the cursor (`monitors()`'s first): one `SetWindowPos` that moves, sizes and shows the
         /// window at the front of its band without activating it. A move onto a monitor of another DPI changes the
         /// window's DPI, and GPUI then takes Windows' suggested rect (`WM_DPICHANGED`, scaled from the old size): the
-        /// rect is applied again, now at the new DPI. Then the keyboard (the window that had the foreground is
-        /// remembered first).
+        /// rect is applied again, now at the new DPI; a window DPI that still isn't the monitor's is logged. Then the
+        /// keyboard (the window that had the foreground is remembered first).
         fn show_at(&self, frame: Rect) {
             self.remember_front();
             let m = notrino_app::platform::windows::monitors().into_iter().next().unwrap_or_else(|| self.no_monitor());
@@ -313,6 +321,13 @@ mod native {
                 dlog!("show_at: {:?} px after the move, applying [{x}, {y}, {w}, {h}] again", window_rect(self.hwnd));
                 // SAFETY: as above.
                 unsafe { SetWindowPos(self.hwnd, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER) };
+            }
+            // A missed `WM_DPICHANGED` leaves GPUI at the old scale while the units still match (`check`): said here.
+            // SAFETY: a plain query.
+            let window_dpi = unsafe { GetDpiForWindow(self.hwnd) };
+            let monitor_dpi = if m.dpi == 0 { BASE_DPI } else { m.dpi };
+            if window_dpi != monitor_dpi {
+                log::warn!("panel: shown at {window_dpi} dpi on a monitor of {monitor_dpi} dpi (no WM_DPICHANGED?)");
             }
             self.check("show_at", frame);
             self.take_keyboard("show");

@@ -252,7 +252,8 @@ pub fn reduce_transparency() -> bool {
 /// What the panel's window host puts behind the card. The app speaks only this; each platform's `PanelHost` maps it
 /// to that platform's own system blur:
 /// - macOS: an `NSVisualEffectView` under the card (behind-window blending, the HUD material, Aqua or Dark Aqua).
-/// - Windows: DWM Acrylic (`DWMSBT_TRANSIENTWINDOW`) once the Windows panel host exists; a no-op until then.
+/// - Windows: nothing. The Windows panel is opaque (review pick 13): the GPUI app's host ignores it, and the Slint
+///   app's is a no-op.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backdrop {
     /// Nothing behind the card: the panel is opaque (opacity 100, or Reduce transparency on).
