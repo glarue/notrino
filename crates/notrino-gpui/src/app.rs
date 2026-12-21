@@ -1,10 +1,12 @@
-//! The app's run: GPUI's event loop, the shared `Shell` behind the input queue, the menu-bar icon, the global shortcuts
-//! and the updater. No panel yet (`NullPanel`): the tray comes first.
+//! The app's run: GPUI's event loop, the panel's window, the shared `Shell` behind the input queue, the menu-bar icon,
+//! the global shortcuts and the updater. The panel has no native host yet (`NullPanel`): its window stays hidden.
+use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use futures::channel::mpsc::UnboundedReceiver;
 use global_hotkey::GlobalHotKeyManager;
-use gpui::{App, Global, QuitMode, Task};
+use gpui::{App, AsyncApp, Global, QuitMode, Task};
 use notrino_app::appstate::AppState;
 use notrino_app::error::Notice;
 use notrino_app::hotkey::ctl::{self as hotkey, HotkeyCtl, Slot};
@@ -13,9 +15,10 @@ use notrino_app::toast::Toaster;
 use notrino_app::tray::{self, Tray, TraySwitch};
 use notrino_app::{platform, trace};
 
-use crate::dispatch::{self, dispatch_later, Queue};
+use crate::dispatch::{self, dispatch_later, Job, Queue};
 use crate::host::ShellHost;
 use crate::panel::ops::{NullPanel, PanelUi};
+use crate::panel::{self, PanelUiHandle};
 use crate::{ui_loop, VERSION};
 
 /// Runs the app: in the tray, hidden, until the hotkey or the tray's "New note".
@@ -55,7 +58,7 @@ struct Kept {
 
 impl Global for Kept {}
 
-/// The panel's GPUI side until there is one: no field to empty or focus.
+/// The panel's GPUI side when its window didn't open: no field to empty or focus.
 struct NoPanelUi;
 
 impl PanelUi for NoPanelUi {
@@ -64,17 +67,71 @@ impl PanelUi for NoPanelUi {
     fn returned(&self) {}
 }
 
-/// The launch, once GPUI's loop runs, in the Slint app's order.
+/// The queue's `push`, once the queue exists: where the panel's view sends its inputs.
+type Push = Rc<OnceCell<Box<dyn Fn(Input)>>>;
+
+/// The launch, once GPUI's loop runs, in the Slint app's order: the globals the panel reads, the job channel, the
+/// panel's window (the Slint app makes its panel first), then the rest once that window exists (`rest`).
 fn launch(st: Arc<AppState>, cx: &mut App) {
     gpui_component::init(cx);
     ui_loop::install(cx);
     let settings = st.settings.get();
-    // The settings, the fonts, then the palette (which reads the fonts), before the queue.
+    // The settings, the fonts, then the palette (which reads the fonts), before the panel and the queue.
     crate::settings::install(cx, settings.clone());
     crate::fonts::install(cx);
     let dark = crate::theme::system_dark(cx);
     crate::theme::install(cx, &settings.appearance, dark);
+    // The job channel before the panel: whatever is sent before the queue exists (a signal, a second launch's hand-off,
+    // a native call deferred) waits in it, and the job task, spawned right after the queue, takes it in order.
     let rx = dispatch::install();
+    // The view's inputs reach the queue on the job task's next turn, outside any GPUI update; until the queue exists
+    // (the window is hidden until then) they go nowhere.
+    let push = Push::default();
+    let p = push.clone();
+    let raise: Rc<dyn Fn(Input)> = Rc::new(move |i| {
+        let p = p.clone();
+        dispatch::defer_native(move || {
+            if let Some(push) = p.get() {
+                push(i);
+            }
+        });
+    });
+    // GPUI opens the window on the loop's next turn; the rest follows once it exists. Without a panel the rest is
+    // built all the same, so the menu-bar icon and Quit still work.
+    let opening = panel::open(cx, raise);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let opened = opening.await;
+        cx.update(|cx| {
+            // The native window under the panel: none yet. The probe resizes the one the shell host drives.
+            let native = Rc::new(NullPanel::default());
+            match opened {
+                Ok(p) => {
+                    p.view.update(cx, |v, _| v.set_ops(native.clone()));
+                    let ui = PanelUiHandle::new(&p, cx);
+                    rest(st, settings, native, ui, rx, push, cx);
+                }
+                Err(e) => {
+                    log::error!("the panel's window didn't open: {e:#}");
+                    rest(st, settings, native, NoPanelUi, rx, push, cx);
+                }
+            }
+        })
+    })
+    .detach();
+}
+
+/// The launch once the panel's window exists (or failed to open): the updater, the queue over the shell host and the
+/// job task, the terminate and reopen observers, the menu-bar icon, the shortcuts, the toaster and its notices, then
+/// `ready`.
+fn rest<U: PanelUi + 'static>(
+    st: Arc<AppState>,
+    settings: notrino_core::Settings,
+    native: Rc<NullPanel>,
+    ui: U,
+    rx: UnboundedReceiver<Job>,
+    push: Push,
+    cx: &mut App,
+) {
     // The global shortcuts, registered once the tray is built; their manager lives in `Kept`: dropping it unregisters
     // them.
     let hotkeys = HotkeyCtl::new();
@@ -92,13 +149,19 @@ fn launch(st: Arc<AppState>, cx: &mut App) {
     });
     let host = ShellHost::new(
         st.clone(),
-        Rc::new(NullPanel::default()),
-        NoPanelUi,
+        native,
+        ui,
         update.clone(),
         Box::new(|| (platform::displays(), platform::cursor())),
         quit,
     );
     let queue = Queue::new(Shell::new(settings.window_behavior), host, |h| h.finish_quit());
+    let q = Rc::downgrade(&queue);
+    let _ = push.set(Box::new(move |i| {
+        if let Some(q) = q.upgrade() {
+            q.push(i);
+        }
+    }));
     let jobs = cx.foreground_executor().spawn(dispatch::run_jobs(rx, queue.clone()));
     // The OS is about to end the app without going through the loop (macOS: a logout, the Dock's Quit): flush now.
     let q = queue.clone();

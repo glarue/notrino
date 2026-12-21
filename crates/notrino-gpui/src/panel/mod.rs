@@ -1,2 +1,102 @@
-//! The panel: its native window (`ops`) and what the shell host asks of its GPUI side.
+//! The panel: its GPUI window (`open`) and view, the trace's frame events, the resize probe, and the two seams the
+//! shell host drives it through (`ops`).
+pub mod frames;
 pub mod ops;
+pub mod probe;
+pub mod view;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gpui::{px, size, App, AppContext as _, AsyncApp, Bounds, Context, Entity, Task, Window, WindowBackgroundAppearance};
+use gpui::{WindowBounds, WindowHandle, WindowKind, WindowOptions};
+use gpui_component::Root;
+use notrino_app::shell::Input;
+
+use crate::host::PANEL_BASE_H;
+use ops::PanelUi;
+use view::PanelView;
+
+pub const PANEL_W: f32 = 640.0; // placement::COMPACT_W
+pub const CARD_RADIUS: f32 = 12.0;
+/// How far the resize probe grows the window, upward.
+pub const PROBE_GROW: i32 = 200;
+
+/// The panel's window and its view.
+pub struct Panel {
+    pub window: WindowHandle<Root>,
+    pub view: Entity<PanelView>,
+}
+
+/// Opens the panel's window, hidden. `raise` is where the view sends its inputs (`Queue::push` through
+/// `defer_native`). GPUI opens a window on the loop's next turn, so the panel comes back as a task.
+///
+/// A pop-up with no title bar that takes no focus and isn't shown, can't be moved, resized or minimized, and is
+/// see-through, 640 × `PANEL_BASE_H`, centered; the native host restyles and places it. Its title is the app's name
+/// (the smoke checks find the panel by it). The window follows the system's light and dark for its life.
+pub fn open(cx: &mut App, raise: Rc<dyn Fn(Input)>) -> Task<gpui::Result<Panel>> {
+    view::bind_keys(cx);
+    let bounds = Bounds::centered(None, size(px(PANEL_W), px(PANEL_BASE_H as f32)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: None,
+        focus: false,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    };
+    let made = Rc::new(RefCell::new(None));
+    let m = made.clone();
+    let opening = cx.open_window(options, move |window, cx| {
+        window.set_window_title(notrino_app::APP_NAME);
+        let view = cx.new(|cx| PanelView::new(raise, window, cx));
+        // The view keeps the observer for its life, which is the window's.
+        let follow = crate::theme::follow_system(window);
+        view.update(cx, |v, _| v.keep(follow));
+        *m.borrow_mut() = Some(view.clone());
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    cx.spawn(async move |_| {
+        let window = opening.await?;
+        let view = made.borrow_mut().take().ok_or_else(|| std::io::Error::other("the panel's window built no view"))?;
+        Ok(Panel { window, view })
+    })
+}
+
+/// `PanelUi` over the window: each call updates the view through an `AsyncApp` handle. The shell host calls it outside
+/// any GPUI update (from the job task's turn); a call that finds the app busy is dropped, with a warning.
+pub struct PanelUiHandle {
+    cx: AsyncApp,
+    window: WindowHandle<Root>,
+    view: Entity<PanelView>,
+}
+
+impl PanelUiHandle {
+    pub fn new(panel: &Panel, cx: &App) -> PanelUiHandle {
+        PanelUiHandle { cx: cx.to_async(), window: panel.window, view: panel.view.clone() }
+    }
+
+    fn update(&self, what: &str, f: impl FnOnce(&mut PanelView, &mut Window, &mut Context<PanelView>)) {
+        let (view, mut cx) = (self.view.clone(), self.cx.clone());
+        if let Err(e) = self.window.update(&mut cx, |_, window, cx| view.update(cx, |v, cx| f(v, window, cx))) {
+            log::warn!("panel: {what} didn't reach the view: {e:#}");
+        }
+    }
+}
+
+impl PanelUi for PanelUiHandle {
+    fn fresh_show(&self) {
+        self.update("fresh_show", |v, window, cx| v.fresh_show(window, cx));
+    }
+
+    fn focus_field(&self) {
+        self.update("focus_field", |v, window, cx| v.focus_field(window, cx));
+    }
+
+    /// The probe field has nothing to bring back.
+    fn returned(&self) {}
+}
