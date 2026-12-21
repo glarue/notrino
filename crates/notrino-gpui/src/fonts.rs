@@ -20,13 +20,16 @@ pub const UI: &[&str] = &["Segoe UI"];
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub const UI: &[&str] = &["DejaVu Sans"];
 
-/// The monospace's candidates, first choice first.
+/// The monospace's candidates, first choice first. The last one is never gpui-component's platform default (Menlo,
+/// Consolas, DejaVu Sans Mono): the library treats a theme font equal to its default as unchosen and swaps it for one it
+/// finds installed (`theme/mono_font.rs`), so a last-resort pick that equalled it would not stay ours. On Linux the
+/// tail is the library's own alternates.
 #[cfg(target_os = "macos")]
 pub const MONO: &[&str] = &["Menlo", "SF Mono", "Monaco"];
 #[cfg(target_os = "windows")]
 pub const MONO: &[&str] = &["Consolas", "Cascadia Mono", "Courier New"];
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub const MONO: &[&str] = &["DejaVu Sans Mono"];
+pub const MONO: &[&str] = &["DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", "Ubuntu Mono"];
 
 /// The first candidate `ok` takes, and whether that wasn't the first choice. With none taken: the last, `true`.
 pub fn pick(candidates: &[&str], ok: impl Fn(&str) -> bool) -> (String, bool) {
