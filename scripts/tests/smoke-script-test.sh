@@ -82,6 +82,7 @@ new_case() {
   UNDER_TEST="$R"
   REAL="$C/realhome"
   APP=""       # SMOKE_APP, when set
+  OTHER=""     # NOTRINO_SMOKE_OTHER_BIN, when set
   NO_BUILD=1   # NOTRINO_SMOKE_NO_BUILD=1, unless cleared (with a fake cargo first on the PATH, CARGO_DIR)
   CARGO_DIR=""
 }
@@ -106,7 +107,7 @@ start_smoke() {
   env NOTRINO_SMOKE_DRIVER="$CTL/driver" ${NO_BUILD:+NOTRINO_SMOKE_NO_BUILD=1} NOTRINO_SMOKE_LOCK_DIR="$C/lock" \
     NOTRINO_SMOKE_REAL_HOME="$REAL" TMPDIR="$C/tmp/" ${BIN:+NOTRINO_SMOKE_BIN="$BIN"} \
     ${EXTRA:+NOTRINO_SMOKE_EXTRA_CHECKS="$EXTRA"} ${LSOF_SEAM:+NOTRINO_SMOKE_LSOF="$LSOF_SEAM"} \
-    ${APP:+SMOKE_APP="$APP"} ${CARGO_DIR:+PATH="$CARGO_DIR:$PATH"} \
+    ${APP:+SMOKE_APP="$APP"} ${OTHER:+NOTRINO_SMOKE_OTHER_BIN="$OTHER"} ${CARGO_DIR:+PATH="$CARGO_DIR:$PATH"} \
     bash "$UNDER_TEST/scripts/smoke.sh" "$@" >"$C/out" 2>"$C/err" &
   SMOKE_PID=$!
 }
@@ -205,6 +206,9 @@ armed_runs_only_the_worktree_app_and_no_seams() {
   LSOF_SEAM=/usr/bin/true
   refused_when_armed "refusing NOTRINO_SMOKE_LSOF" || ok=1
   LSOF_SEAM=""
+  OTHER="$CTL/app"
+  refused_when_armed "refusing NOTRINO_SMOKE_OTHER_BIN" || ok=1
+  OTHER=""
   # Any other app that isn't a fake is refused, armed or not.
   cp /usr/bin/true "$CTL/app"
   BIN="$CTL/app"
@@ -216,8 +220,8 @@ check "a compiled NOTRINO_SMOKE_BIN still needs arming" a_compiled_bin_still_nee
 check "armed runs only the worktree's app, and no seam" armed_runs_only_the_worktree_app_and_no_seams
 
 # --- the app (SMOKE_APP) ---
-# SMOKE_APP=gpui builds the GPUI app's package and, with no check named, runs its own (launch), which reads the app's
-# log: here the fake app's. A fake cargo first on the PATH stands in for the build. Armed, the real app is this
+# The build builds both apps' packages (second-launch starts the other app's binary). The launch check reads the
+# app's log: here the fake app's. A fake cargo first on the PATH stands in for the build. Armed, the real app is this
 # worktree's target/debug/notrino-gpui (or its deps hard link) alone, and the Slint app's binary is refused.
 gpui_app_uses_its_binary_and_checks() {
   local root ok=0 log n=0
@@ -226,9 +230,10 @@ gpui_app_uses_its_binary_and_checks() {
   mkdir -p "$CARGO_DIR"
   printf '#!/bin/bash\necho "$*" >>"%s"\n' "$CTL/cargo.log" >"$CARGO_DIR/cargo"
   chmod +x "$CARGO_DIR/cargo"
-  run_smoke
+  run_smoke launch
   { [ "$RC" -eq 0 ] && [ "$(sed -E 's/ [0-9]+s$/ Ns/' "$C/out")" = "$(printf 'PASS launch Ns\nsmoke: pass')" ] &&
-    [ "$(cat "$CTL/cargo.log")" = "build -p notrino-gpui" ] && grep -qF "building: cargo build -p notrino-gpui" "$C/err" &&
+    [ "$(cat "$CTL/cargo.log")" = "build -p notrino -p notrino-gpui" ] &&
+    grep -qF "building: cargo build -p notrino -p notrino-gpui" "$C/err" &&
     [ "$(n_launched)" -eq 1 ] && all_gone && lock_gone; } || { show; ok=1; }
   # The launch check reads the log: a tray or hotkey manager that failed, or no tray built, fails it.
   for log in 'WARN notrino_gpui::app: tray failed: x|tray failed: x' \
@@ -280,9 +285,106 @@ a_check_the_app_lacks_is_refused() {
     { [ "$RC" -eq 2 ] && grep -qxF "NOT RUN $check · the $app app has no check $check" "$C/out" &&
       last_line_is "smoke: not run" && nothing_launched && [ ! -s "$CTL/driver.log" ] && lock_gone; } || { show; ok=1; }
   done
+  # Each refused check names itself; one the app has names the checks that stopped the run.
+  new_case lacks-mixed
+  APP=gpui
+  run_smoke launch new-note append
+  { [ "$RC" -eq 2 ] && [ "$(cat "$C/out")" = "$(printf '%s\n' \
+    'NOT RUN launch · refused with the run: the gpui app has no checks new-note, append' \
+    'NOT RUN new-note · the gpui app has no check new-note' 'NOT RUN append · the gpui app has no check append' \
+    'smoke: not run')" ] && nothing_launched; } || { show; ok=1; }
   return $ok
 }
+# SMOKE_APP=gpui with no check named runs its own, in order: launch, shell and second-launch. shell, on the fake's
+# panel: the show (shown, focused, Close), "hello gpui" typed and then in the panel's AX tree as the field's value,
+# cmd+shift+g six times with a clean resize_probe after each, Esc and hidden, shown again to an empty field, Close and
+# hidden; and the log names the fonts, none of them fallen back. Each of those missing fails it, with its reason.
+gpui_checks_are_launch_shell_and_second_launch() {
+  local ok=0 p want log
+  new_case gpui-checks
+  APP=gpui OTHER="$CTL/other-app"
+  cp "$FAKE_APP" "$OTHER"
+  run_smoke
+  { [ "$RC" -eq 0 ] &&
+    [ "$(sed -E 's/ [0-9]+s$/ Ns/' "$C/out")" = "$(printf 'PASS launch Ns\nPASS shell Ns\nPASS second-launch Ns\nsmoke: pass')" ] &&
+    [ "$(n_launched)" -eq 5 ] && all_gone && lock_gone; } || { show; ok=1; }
+  # shell's own launch (the second) got exactly this, in this order (then the teardown's quit).
+  p="$(launched | sed -n 2p)"
+  want="$(printf 'type hello gpui\n'; for _ in 1 2 3 4 5 6; do echo 'key cmd+shift+g'; done; printf 'key esc\npress Close\nquit')"
+  [ "$(cat "$CTL/inbox.$p" 2>/dev/null)" = "$want" ] || { echo "shell's input:"; cat "$CTL/inbox.$p"; ok=1; }
+  # A probe that wasn't clean stops the check there.
+  shell_fails probe-dirty app.ctl 'FAKE_PROBE_DIRTY=3' 'resize probe 3 of 6 wasn.t clean: .*"clean":false' || ok=1
+  [ "$(cat "$CTL"/inbox.* | grep -c '^key cmd+shift+g$')" -eq 6 ] && ! grep -qx 'key esc' "$CTL"/inbox.* ||
+    { echo "a dirty probe 3 went on"; ok=1; }
+  shell_fails probe-none app.ctl 'FAKE_PROBE_NONE=1' 'no resize_probe after probe 1' || ok=1
+  # The typed text missing from the panel's tree (GPUI's window read from outside) prints the labels.
+  shell_fails no-text driver.ctl 'FAKE_NO_FIELD_TEXT=1' 'the panel.s AX tree has no AXTextArea holding "hello gpui"' || ok=1
+  grep -qF 'labels:' "$C/err" || { echo "no labels printed"; ok=1; }
+  shell_fails not-empty app.ctl 'FAKE_ESC_KEEPS_TEXT=1' 'shown again, the field isn.t empty' || ok=1
+  shell_fails close-stays app.ctl 'FAKE_CLOSE_STAYS=1' 'no hidden after pressing Close' || ok=1
+  log=$'INFO notrino_gpui::fonts: fonts: ui A, mono B\nWARN notrino_gpui::fonts: font fell back: wanted A, using B'
+  shell_fails fell-back app.ctl "$(printf 'FAKE_LOG=%q' "$log")" 'the log says: WARN .*font fell back: wanted A' || ok=1
+  shell_fails no-fonts app.ctl "$(printf 'FAKE_LOG=%q' 'INFO notrino_gpui::app: tray: built')" 'the log has no "fonts: ui "' || ok=1
+  return $ok
+}
+# shell under SMOKE_APP=gpui with the line $3 in the fake's $2 (app.ctl or driver.ctl), in case $1: it fails (twice)
+# with the ERE $4 in its summary line.
+shell_fails() {
+  new_case "shell-$1"
+  APP=gpui
+  printf '%s\n' "$3" >"$CTL/$2"
+  run_smoke shell
+  [ "$RC" -eq 1 ] && grep -E '^FAIL shell [0-9]+s · ' "$C/out" | grep -qE -- "$4" && [ "$(n_launched)" -eq 2 ] && all_gone ||
+    { show; return 1; }
+}
+# The Slint app's checks gain second-launch, last. With the app up, second-launch starts the same binary again, then
+# the other app's (NOTRINO_SMOKE_OTHER_BIN, a fake only), each from the sandbox with exactly the app's environment: each
+# hands off and exits 0, the instance lock still holds the app's pid, and the app runs on. A second launch that exits
+# non-zero or takes the lock fails it; one that outlives 10 s fails it and is killed, that pid alone.
+slint_checks_gain_second_launch() {
+  local ok=0 checks p p1 p2 p3 hung
+  checks="$(cd "$R" && bash -c '. scripts/smoke/lib.sh && pick_app && echo "$APP_CHECKS"')"
+  [ "$checks" = "new-note append draft delete-undo delete-commit two-window relaunch second-launch" ] ||
+    { echo "the slint app's checks: $checks"; ok=1; }
+  new_case second
+  OTHER="$CTL/other-app"
+  cp "$FAKE_APP" "$OTHER"
+  run_smoke second-launch
+  { [ "$RC" -eq 0 ] && out_has '^PASS second-launch [0-9]+s$' && [ "$(n_launched)" -eq 3 ] && all_gone; } || { show; ok=1; }
+  p1="$(launched | sed -n 1p)" p2="$(launched | sed -n 2p)" p3="$(launched | sed -n 3p)"
+  [ "$(cat "$CTL/bin.$p1" "$CTL/bin.$p2" "$CTL/bin.$p3" 2>/dev/null | tr '\n' ' ')" = "app app other-app " ] ||
+    { echo "launched: $(cat "$CTL"/bin.* | tr '\n' ' ')"; ok=1; }
+  for p in "$p2" "$p3"; do
+    [ "$(grep -vE '^(_|PWD|SHLVL)=' "$CTL/env.$p" | sort)" = "$(grep -vE '^(_|PWD|SHLVL)=' "$CTL/env.$p1" | sort)" ] &&
+      [ "$(cat "$CTL/cwd.$p")" = "$(cat "$CTL/cwd.$p1")" ] || { echo "second launch $p: another env or folder"; ok=1; }
+  done
+  second_fails exit 'FAKE_AGAIN_EXIT=3' 'the second launch of .*/app exited 3' || ok=1
+  second_fails lock 'FAKE_AGAIN_TAKES_LOCK=1' 'instance.lock holds [0-9]+, not the app.s [0-9]+' || ok=1
+  second_fails hang 'FAKE_AGAIN_HANG=1' 'the second launch of .*/app was still running after 10 s: killed' || ok=1
+  for hung in $(launched | sed -n '2p;4p'); do
+    kill -0 "$hung" 2>/dev/null && { echo "the hung second launch $hung still runs"; ok=1; }
+  done
+  bystander_alive || ok=1
+  # The other app's seam takes a fake only.
+  new_case second-real-other
+  OTHER=/usr/bin/true
+  run_smoke second-launch
+  { [ "$RC" -eq 1 ] && grep -qF "refusing NOTRINO_SMOKE_OTHER_BIN=/usr/bin/true" "$C/err" && nothing_launched; } ||
+    { show; ok=1; }
+  return $ok
+}
+# second-launch with the line $2 in the fake app's app.ctl, in case $1: it fails (twice) with the ERE $3 in its line.
+second_fails() {
+  new_case "second-$1"
+  OTHER="$CTL/other-app"
+  cp "$FAKE_APP" "$OTHER"
+  printf '%s\n' "$2" >"$CTL/app.ctl"
+  run_smoke second-launch
+  [ "$RC" -eq 1 ] && grep -E '^FAIL second-launch [0-9]+s · ' "$C/out" | grep -qE -- "$3" && all_gone || { show; return 1; }
+}
 check "SMOKE_APP=gpui uses its binary and its checks" gpui_app_uses_its_binary_and_checks
+check "the GPUI app's checks are launch, shell and second-launch" gpui_checks_are_launch_shell_and_second_launch
+check "the Slint app's checks gain second-launch" slint_checks_gain_second_launch
 check "an unknown SMOKE_APP is not run" an_unknown_smoke_app_is_not_run
 check "a check the app lacks is refused" a_check_the_app_lacks_is_refused
 

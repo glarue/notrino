@@ -12,13 +12,14 @@ With no check named it runs all of the app's checks, in the order below (the scr
 Each check gets a fresh sandbox and a fresh launch.
 
 ## The app: `SMOKE_APP`
-- `slint` (the default): the Slint app, `cargo build -p notrino`, `target/debug/notrino`, and every check below but
-  launch.
-- `gpui`: the GPUI port, `cargo build -p notrino-gpui`, `target/debug/notrino-gpui`, and its own checks: launch.
+- `slint` (the default): the Slint app, `target/debug/notrino`, and every check below but launch and shell.
+- `gpui`: the GPUI port, `target/debug/notrino-gpui`, and its own checks: launch, shell and second-launch.
 
+Either way the build is `cargo build -p notrino -p notrino-gpui`: second-launch starts the other app's binary too.
 Anything else is `not run` (exit 2). A check named that the app doesn't have (new-note under `gpui`, launch under
-`slint`) is `NOT RUN` with exit 2, before the lock, the build or a launch. The arming gate, the orphan gate and the
-build all take the chosen app's binary.
+`slint`) is `NOT RUN` with exit 2, before the lock, the build or a launch; each such check names itself, and the
+others named with it say the run was refused for them. The arming gate and the orphan gate take the chosen app's
+binary.
 
 ## What it covers
 - **new-note:** show, type a line, ⌘↩: one new note holds the line, and the panel hides.
@@ -38,9 +39,18 @@ build all take the chosen app's binary.
   the draft back (so draft covers ↺, and this ⌥⌘Z).
 - **screenshot** (only with `--with-screenshot`): ⌘⇧S with the caret on a note's first line puts a `screen-1-…` line
   after it, and the file is in the note's `.assets`.
+- **second-launch** (both apps): with the app up, its own binary started again, then the other app's (the GPUI
+  app's under `slint`, the Slint app's under `gpui`), each from the sandbox with the same environment: each hands off
+  to the running app and exits 0 within 10 s (one that doesn't is killed, that pid alone), and after each the instance
+  lock still holds the app's pid and the app still runs. The tripwire watches the app, not these short launches; the
+  app's own sandbox guard holds them to the sandbox.
 - **launch** (the GPUI app's, `SMOKE_APP=gpui`): past the checks before any input, the app's log in the sandbox
   (`home/Library/Logs/Notrino/notrino.log`) holds `tray: built`, and no `tray failed` or `hotkey manager failed`. The
   quit and the freed instance lock are the harness's own teardown.
+- **shell** (the GPUI app's): the first read of a GPUI window from outside. Show (shown, focused, the panel's Close),
+  type `hello gpui`: the panel's AX tree has an unlabeled text area holding exactly that. The resize probe (⌘⇧G) six
+  times, each followed by a `resize_probe` event with `"clean":true`. Esc: hidden; shown again, the field is empty.
+  Close: hidden. The log holds a `fonts: ui ` line and no `font fell back`.
 
 ## What it doesn't
 - How anything looks: layout, color, motion, and the wording of toasts and prompts (the delete's footer line is the one
@@ -51,6 +61,8 @@ build all take the chosen app's binary.
   clicks and drags (presses go through Accessibility), and dropped or pasted pictures.
 - Search, the browse pages beyond Today, tags, sync and conflicts, Settings.
 - The installed bundle: it runs the debug binary, `target/debug/notrino` (or `target/debug/notrino-gpui`).
+- Whether the GPUI panel's resize looks clean: shell reads the probe's own verdict (every frame painted after the ask
+  at the new size), not the screen. The hand check looks.
 
 The daily loop's lines that a check fully covers end in `(smoke)` (see `docs/notes/daily-loop.md`).
 
@@ -114,7 +126,7 @@ the log and the app's output, and the panel's Accessibility tree. Inside it:
 - `home/Library/Logs/jot-spike/notrino.jsonl`: the trace (`notrino.first.jsonl` is the first launch's in relaunch);
 - `home/Library/Logs/Notrino/notrino.log`: the log;
 - `home/Library/Application Support/Notrino/`: settings, drafts, state;
-- `app-output.log`: the app's stdout and stderr.
+- `app-output.log`: the app's stdout and stderr (`app-output.second.log`: second-launch's second launches').
 
 Delete it when you're done. A passing run's sandbox is deleted unless `--keep`; the screenshot check's always is.
 

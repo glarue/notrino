@@ -9,7 +9,8 @@
 #   $DRIVER  the driver, called as "$DRIVER" <command> …: it runs the input watch before each step, and refuses any
 #            pid but $PID.
 # and lib.sh's smoke_show (the show signal), smoke_relaunch (quit, then the same app again in the same sandbox, checked
-# as at launch), smoke_sleep, trace_mark and new_notes_with. A check returns non-zero with a reason on stdout. Waits are
+# as at launch), smoke_launch_again (a second launch of a binary while the app runs: BIN_REAL, the app's, or OTHER_BIN,
+# the other app's), smoke_sleep, trace_mark and new_notes_with. A check returns non-zero with a reason on stdout. Waits are
 # on trace events, $T_WAIT_MS each; a state no event marks (a button, a row, the editor's text) is polled through the AX
 # tree for as long. The fixed waits are the panel kept shown past a delete's 8 s, after its Undo (delete-undo,
 # two-window).
@@ -49,26 +50,27 @@ body_of() { awk 'fm >= 2 { print; next } /^---$/ { fm++ }' "$1"; }
 # The first line of the seeded note $1 after its front matter (a Recent row is named by it).
 first_line() { body_of "$SMOKE_DIR/seed/$1" | awk 'NF { print; exit }'; }
 
-# Whether `driver labels` (a line per element: role, label and value, tab-separated) has a line holding the text $1;
-# with $2 = panel, in the panel's window alone. 0 yes, 1 no, 2 the driver couldn't say (a refused step, the input
-# watch, the app gone).
+# Whether `driver labels` (a line per element: role, label and value, tab-separated) has a line holding the text $1
+# (with $3 = line, a line that is exactly $1); with $2 = panel, in the panel's window alone. 0 yes, 1 no, 2 the driver
+# couldn't say (a refused step, the input watch, the app gone).
 ax_has() {
-  local out
+  local out whole=""
   out="$("$DRIVER" labels "$PID" 2>/dev/null)" || return 2
   if [ "${2:-}" = panel ]; then
     out="$(printf '%s\n' "$out" | awk -F '\t' -v w="$W_PANEL" '$1 == "AXWindow" { on = ($2 == w) } on')"
   fi
-  printf '%s\n' "$out" | grep -qF -- "$1" && return 0
+  [ "${3:-}" = line ] && whole=-x
+  printf '%s\n' "$out" | grep -qF $whole -- "$1" && return 0
   return 1
 }
 # An element labeled exactly $1: the label is the field between the two tabs.
 has_label() { ax_has "$(printf '\t%s\t' "$1")" "${2:-}"; }
-# Waits for ax_has $1 $2. The first AX query of a launch wakes accesskit and finds the window alone: the polling
+# Waits for ax_has $1 $2 $3. The first AX query of a launch wakes accesskit and finds the window alone: the polling
 # covers that too.
 wait_ax() {
   local end=$((SECONDS + T_WAIT_MS / 1000 + 1)) rc
   while :; do
-    ax_has "$1" "${2:-}"
+    ax_has "$1" "${2:-}" "${3:-}"
     rc=$?
     [ $rc -eq 1 ] || return $rc
     [ $SECONDS -lt $end ] || return 1
@@ -421,4 +423,53 @@ check_launch() {
   bad="$(grep -m 1 -F -e 'tray failed' -e 'hotkey manager failed' "$log")"
   [ -z "$bad" ] || { echo "the log says: $(one_line "$bad")"; return 1; }
   grep -qF 'tray: built' "$log" || { echo "the log has no \"tray: built\""; return 1; }
+}
+
+# shell (the GPUI app's, SMOKE_APP=gpui): the first time a check reads and types into a GPUI window from outside. The
+# panel shows with the field's focus and its Close; typed text is the field's value in the panel's AX tree (an
+# unlabeled text area); the resize probe (cmd+shift+g) six times, each followed by a clean resize_probe; Esc hides, and
+# shown again (a fresh show) the field is empty; Close hides. The log names the fonts, and none fell back. A failure to
+# find the window, its Close or the text prints the panel's AX tree (the labels).
+check_shell() {
+  local text="hello gpui" from n=0 log="$S/home/Library/Logs/Notrino/notrino.log" bad
+  show_panel || return 1
+  "$DRIVER" type "$PID" "$text" || { echo "typing \"$text\" failed"; return 1; }
+  wait_ax "$(printf 'AXTextArea\t\t%s' "$text")" panel line ||
+    { echo "the panel's AX tree has no AXTextArea holding \"$text\""; return 1; }
+  while [ $n -lt 6 ]; do
+    n=$((n + 1))
+    from="$(trace_mark)"
+    "$DRIVER" key "$PID" cmd+shift+g || { echo "cmd+shift+g failed"; return 1; }
+    "$DRIVER" wait-trace "$TRACE" resize_probe "$T_WAIT_MS" "$from" >/dev/null ||
+      { echo "no resize_probe after probe $n"; return 1; }
+    case "$EV" in *'"clean":true'*) ;; *) echo "resize probe $n of 6 wasn't clean: $EV"; return 1 ;; esac
+  done
+  from="$(trace_mark)"
+  "$DRIVER" key "$PID" esc || { echo "esc failed"; return 1; }
+  "$DRIVER" wait-trace "$TRACE" hidden "$T_WAIT_MS" "$from" >/dev/null || { echo "no hidden after esc"; return 1; }
+  show_panel || return 1
+  wait_ax "$(printf 'AXTextArea\t\t')" panel line || { echo "shown again, the field isn't empty"; return 1; }
+  from="$(trace_mark)"
+  press_label "$L_CLOSE" || return 1
+  "$DRIVER" wait-trace "$TRACE" hidden "$T_WAIT_MS" "$from" >/dev/null ||
+    { echo "no hidden after pressing $L_CLOSE"; return 1; }
+  [ -f "$log" ] || { echo "no log at $log"; return 1; }
+  grep -qF 'fonts: ui ' "$log" || { echo "the log has no \"fonts: ui \" line"; return 1; }
+  bad="$(grep -m 1 -F 'font fell back' "$log")"
+  [ -z "$bad" ] || { echo "the log says: $(one_line "$bad")"; return 1; }
+}
+
+# second-launch (both apps): with the app up, its own binary started again, then the other app's (the GPUI app's under
+# slint, the Slint app's under gpui), each from the sandbox with the same environment. Each hands off to the running
+# app and exits 0 within 10 s; after each, the instance lock still holds the app's pid, and the app runs on.
+check_second_launch() {
+  local lockf="$S/home/Library/Application Support/Notrino/instance.lock" bin v
+  for bin in "$BIN_REAL" "$OTHER_BIN"; do
+    [ -f "$bin" ] && [ -x "$bin" ] || { echo "no app at $bin to launch again"; return 1; }
+    smoke_launch_again "$bin" || return 1
+    v="$(tr -d ' \t\n' <"$lockf" 2>/dev/null)"
+    [ "$v" = "$PID" ] ||
+      { echo "after the second launch of $bin instance.lock holds ${v:-nothing}, not the app's $PID"; return 1; }
+    child_alive || { echo "the app (pid $PID) didn't outlive the second launch of $bin"; return 1; }
+  done
 }

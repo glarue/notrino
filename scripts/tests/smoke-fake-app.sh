@@ -2,12 +2,13 @@
 # A stand-in for Nōtrino in scripts/tests/smoke-script-test.sh. It is never the real app and never puts a window on
 # screen. The test copies it into a control folder; `app.ctl` there (sourced, FAKE_* variables) says how it behaves,
 # and the fake driver leaves the keys and quits it is sent in `inbox.<pid>` there. It writes what the app writes: the
-# guard's stderr line, the trace, the log (FAKE_LOG; by default the line the GPUI app logs once its menu-bar icon is
-# built), the instance lock, notes and drafts. What the panel shows for the fake driver's labels and value is
-# `ui.<pid>` (its elements, a line each) and `buffer.<pid>` (the editor's text) there: a blank editor, with Restore
-# draft (↺) while there are drafts; Recent (⌥↑, the newest note's row); a note open for editing (Return on that row);
-# the delete prompt (its trash button, Delete, or ⇧⌘⌫); a delete (Return in the prompt: a blank new note, the footer
-# line and Undo); and Undo.
+# guard's stderr line, the trace, the log (FAKE_LOG; by default the lines the GPUI app logs once its fonts are picked
+# and its menu-bar icon is built), the instance lock, notes and drafts. What the panel shows for the fake driver's
+# labels and value is `ui.<pid>` (its elements, a line each) and `buffer.<pid>` (the editor's text) there: a blank
+# editor, with Restore draft (↺) while there are drafts; Recent (⌥↑, the newest note's row); a note open for editing
+# (Return on that row); the delete prompt (its trash button, Delete, or ⇧⌘⌫); a delete (Return in the prompt: a blank
+# new note, the footer line and Undo); and Undo. ⌘⇧G is the GPUI panel's resize probe (a clean resize_probe), and
+# Close hides. Started while another fake holds the instance lock, it is a second launch: it hands off and exits.
 CTL="$(cd "$(dirname "$0")" && pwd -P)"
 [ -f "$CTL/app.ctl" ] && . "$CTL/app.ctl"
 ME=$$
@@ -19,6 +20,7 @@ ev() { printf '{"stack":"notrino","ev":"%s","t_us":%s000000%s}\n' "$1" "$(date +
 
 # What it was given, for the test to look at.
 echo "$ME" >>"$CTL/launched"
+basename "$0" >"$CTL/bin.$ME"
 env >"$CTL/env.$ME"
 pwd -P >"$CTL/cwd.$ME"
 cp "$SUPPORT/settings.toml" "$CTL/settings.$ME" 2>/dev/null
@@ -29,6 +31,16 @@ if [ -n "${FAKE_EXIT:-}" ]; then
   exit "$FAKE_EXIT"
 fi
 mkdir -p "$(dirname "$TRACE")" "$SUPPORT"
+# A second launch: the instance lock names another live pid. It hands off and exits as the app does, with a log line
+# and FAKE_AGAIN_EXIT (0); FAKE_AGAIN_TAKES_LOCK writes its own pid to the lock first; FAKE_AGAIN_HANG stays up.
+held="$(tr -d ' \t\n' <"$SUPPORT/instance.lock" 2>/dev/null)"
+if [ -n "$held" ] && [ "$held" != "$ME" ] && kill -0 "$held" 2>/dev/null; then
+  [ -n "${FAKE_AGAIN_TAKES_LOCK:-}" ] && printf '%s' "$ME" >"$SUPPORT/instance.lock"
+  mkdir -p "$HOME/Library/Logs/Notrino"
+  echo "INFO notrino: Nōtrino is already running (pid $held); handed off to it" >>"$HOME/Library/Logs/Notrino/notrino.log"
+  [ -n "${FAKE_AGAIN_HANG:-}" ] && exec sleep "${FAKE_MAX_LIFE:-90}"
+  exit "${FAKE_AGAIN_EXIT:-0}"
+fi
 [ -n "${FAKE_OPEN_AT_LAUNCH:-}" ] && exec 3<"$FAKE_OPEN_AT_LAUNCH"
 [ -n "${FAKE_WRITE_AT_LAUNCH:-}" ] && exec 5>>"$FAKE_WRITE_AT_LAUNCH"
 if [ -z "${FAKE_NO_SANDBOX_ON:-}" ]; then
@@ -37,7 +49,8 @@ if [ -z "${FAKE_NO_SANDBOX_ON:-}" ]; then
 fi
 printf '%s' "${FAKE_LOCK_PID:-$ME}" >"$SUPPORT/instance.lock"
 mkdir -p "$HOME/Library/Logs/Notrino"
-printf '%s\n' "${FAKE_LOG:-INFO notrino_gpui::app: tray: built}" >>"$HOME/Library/Logs/Notrino/notrino.log"
+LOG_DEFAULT=$'INFO notrino_gpui::fonts: fonts: ui .AppleSystemUIFont, mono Menlo\nINFO notrino_gpui::app: tray: built'
+printf '%s\n' "${FAKE_LOG:-$LOG_DEFAULT}" >>"$HOME/Library/Logs/Notrino/notrino.log"
 # A relaunch (smoke_relaunch set the first launch's trace aside) whose ready names another pid.
 [ -n "${FAKE_RELAUNCH_READY_PID:-}" ] && [ -f "${TRACE%.jsonl}.first.jsonl" ] && FAKE_READY_PID=$FAKE_RELAUNCH_READY_PID
 ev ready ",\"pid\":${FAKE_READY_PID:-$ME}"
@@ -146,6 +159,17 @@ save() {
   ev hidden
   set_buf ""
 }
+# ⌘⇧G, the GPUI panel's resize probe: a clean resize_probe; FAKE_PROBE_DIRTY=n makes the n-th not clean, and
+# FAKE_PROBE_NONE logs none.
+PROBES=0
+probe() {
+  local clean=true
+  PROBES=$((PROBES + 1))
+  [ -n "${FAKE_PROBE_NONE:-}" ] && return
+  [ "$PROBES" = "${FAKE_PROBE_DIRTY:-}" ] && clean=false
+  ev resize_probe \
+    ",\"asked\":[640,420],\"window\":[640,420],\"first_paint\":[640,420],\"stale_paints\":0,\"clean\":$clean"
+}
 quit() {
   [ -n "${FAKE_IGNORE_QUIT:-}" ] && return
   # Flushing on the way out: a file held open while it quits.
@@ -167,6 +191,9 @@ handle() {
     "key opt+cmd+z" | "press Restore draft") restore ;;
     "key cmd+shift+delete" | "press Delete") ask_trash ;;
     "press Undo") undo ;;
+    "key cmd+shift+g") probe ;;
+    # Close hides the panel (not with FAKE_CLOSE_STAYS).
+    "press Close") [ -n "${FAKE_CLOSE_STAYS:-}" ] || ev hidden ;;
   esac
 }
 

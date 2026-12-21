@@ -1,6 +1,7 @@
-//! The panel: its GPUI window (`open`) and view, the trace's frame events, the resize probe, and the two seams the
-//! shell host drives it through (`ops`).
+//! The panel: its GPUI window (`open`) and view, the trace's frame events, the resize probe, the two seams the shell
+//! host drives it through (`ops`), and the native window on this system (`host`).
 pub mod frames;
+pub mod host;
 pub mod ops;
 pub mod probe;
 pub mod view;

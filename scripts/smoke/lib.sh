@@ -3,7 +3,8 @@
 # A run, in order:
 #  1. the run lock (a mkdir lock holding the pid: a live holder means not run, a dead one is taken);
 #  2. the arming gate (the real binary runs only once scripts/smoke/armed exists; a fake script bypasses it);
-#  3. the build (cargo build -p notrino, or -p notrino-gpui; then build-tools.sh for the driver);
+#  3. the build (cargo build -p notrino -p notrino-gpui, both apps: second-launch starts the other's binary; then
+#     build-tools.sh for the driver);
 #  4. the gates (no sandbox app an earlier run left behind, check-access, idle >= 180 s unless --now, session-ok, no
 #     other Nōtrino window on screen);
 #  5. per check, a fresh sandbox; 6. the launch, and the checks before any input (sandbox-on names the sandbox,
@@ -13,22 +14,25 @@
 #  12. The trap quits the child, stops the tripwire and frees the lock on INT, TERM, HUP or EXIT. Bash runs a trap only
 #     between commands, so no wait in a check runs longer than about half a second at a time.
 #
-# Signals go only to the child this script launched ($PID, checked to be alive and the script's own child), and to
-# its own tripwire helper. The one SIGKILL is the hung-child fallback (and the tripwire's, on an escape or a blind look):
-# the child pid alone. Nothing here lists or reads the account's home, or stats anything in it but this repo's target/
+# Signals go only to the child this script launched ($PID, checked to be alive and the script's own child), to its own
+# tripwire helper, and to a second launch it started ($AGAIN_PID, its own child too) that outlives its wait. The one
+# SIGKILL is the hung-child fallback (and the tripwire's, on an escape or a blind look): the child pid alone; and that
+# second launch's. Nothing here lists or reads the account's home, or stats anything in it but this repo's target/
 # (the binary's hard links): the tripwire asks lsof which files the child has open, and resolves the home folder's own
 # path. The orphan gate reads the process list (pid, parent, executable path) and matches this worktree's binary by its
 # path; it signals nothing.
 #
 # SMOKE_APP picks the app under test: slint (the default), the Slint app (cargo package notrino, target/debug/notrino)
-# and its checks; or gpui, the GPUI port (notrino-gpui, target/debug/notrino-gpui) and its own (launch). Anything else
-# is not run. A named check that only the other app has is refused before anything runs.
+# and its checks; or gpui, the GPUI port (notrino-gpui, target/debug/notrino-gpui) and its own (launch, shell,
+# second-launch). Anything else is not run. A named check that only the other app has is refused before anything runs.
+# The other app's binary is second-launch's second hand-off.
 #
 # Test seams, honored only as named: NOTRINO_SMOKE_BIN (the app; a script bypasses arming, anything else must be this
 # worktree's binary of the app under test), NOTRINO_SMOKE_DRIVER, NOTRINO_SMOKE_NO_BUILD=1, NOTRINO_SMOKE_REAL_HOME
 # (one more tree the tripwire guards), NOTRINO_SMOKE_LOCK_DIR, NOTRINO_SMOKE_EXTRA_CHECKS (a file of check functions to
-# source), NOTRINO_SMOKE_LSOF (the tripwire's lsof). NOTRINO_SMOKE_DRIVER, NOTRINO_SMOKE_EXTRA_CHECKS and NOTRINO_SMOKE_LSOF are
-# refused unless the app is a fake.
+# source), NOTRINO_SMOKE_LSOF (the tripwire's lsof), NOTRINO_SMOKE_OTHER_BIN (the other app, a fake as well; a fake
+# app's other is itself without it). NOTRINO_SMOKE_DRIVER, NOTRINO_SMOKE_EXTRA_CHECKS, NOTRINO_SMOKE_LSOF and
+# NOTRINO_SMOKE_OTHER_BIN are refused unless the app is a fake.
 #
 # scripts/smoke/allow-paths: open paths under a guarded tree the tripwire lets through, one absolute path per line (the
 # path or anything under it; blank lines and lines starting with # are skipped). Only a read is ever let through: an
@@ -39,14 +43,15 @@ SMOKE_ROOT="$(cd "$SMOKE_DIR/../.." && pwd -P)"
 SMOKE_SHELL=$$
 
 # The checks, in run order. With none named, those that checks.sh defines run; screenshot only with --with-screenshot.
-SMOKE_ALL_CHECKS="new-note append draft delete-undo delete-commit two-window relaunch"
+SMOKE_ALL_CHECKS="new-note append draft delete-undo delete-commit two-window relaunch second-launch"
 # The GPUI app's checks (SMOKE_APP=gpui), in run order.
-SMOKE_GPUI_CHECKS="launch"
+SMOKE_GPUI_CHECKS="launch shell second-launch"
 
 T_READY=15        # s: the launch's ready
 T_WAIT_MS=5000    # any other wait
 T_QUIT_MS=10000   # quit, then the hung-child fallback
 T_AFTER_CMDQ=10   # s: after the fallback's ⌘Q, before the kill
+T_AGAIN=10        # s: a second launch's exit (second-launch), then the kill
 POST_SLACK_MS=300 # input this soon after our last post counts as the post's own
 IDLE_MIN=180      # s: the idle rule
 STEP_MS=500       # a long wait's step: the input watch and the tripwire between steps, and a signal's trap
@@ -55,8 +60,8 @@ LSOF=/usr/sbin/lsof
 OPT_NOW=0 OPT_KEEP=0 OPT_SHOT=0
 CHECKS="" SUMMARY="" ANY_FAIL=0 ANY_NOTRUN=0 STOPPED="" DONE_CHECKS=0 EV=""
 LOCK="" LOCK_HELD=0 RUN_DIR="" BIN="" BIN_REAL="" FAKE=0 DRV="" GUARDED="" RUN_T0_MS=""
-APP_NAME="" APP_PKG="" APP_BIN="" APP_LINK="" APP_CHECKS="" APP_HAS="" APP_WHY=""
-S="" PID="" TRACE="" TRIP_PID="" DRIVER=smoke_drv DEFERRED="" CLEANED=0 CLEANUP_TRIP="" CUR_CHECK="" CUR_T0=0 VERIFIED=0
+APP_NAME="" APP_PKG="" APP_BIN="" APP_LINK="" APP_CHECKS="" APP_HAS="" APP_WHY="" APP_OTHER_BIN="" OTHER_BIN=""
+S="" PID="" AGAIN_PID="" TRACE="" TRIP_PID="" DRIVER=smoke_drv DEFERRED="" CLEANED=0 CLEANUP_TRIP="" CUR_CHECK="" CUR_T0=0 VERIFIED=0
 
 # The summary goes to fd 9 and messages to fd 8, the script's own stdout and stderr, saved at the start: a trap can run
 # while a command's output is redirected. The child gets neither.
@@ -81,26 +86,44 @@ EOF
 # --- the app ---
 
 # The app under test, from SMOKE_APP: its cargo package, its binary in this worktree, the prefix of the binary's cargo
-# hard link in target/debug/deps, the checks run when none is named, and the checks it has. Anything else: APP_WHY.
+# hard link in target/debug/deps, the checks run when none is named, the checks it has, and the other app's binary in
+# this worktree. Anything else: APP_WHY.
 pick_app() {
+  local other
   APP_NAME="${SMOKE_APP:-slint}"
   case "$APP_NAME" in
-    slint) APP_PKG=notrino APP_LINK=notrino- APP_CHECKS="$SMOKE_ALL_CHECKS" APP_HAS="$SMOKE_ALL_CHECKS screenshot" ;;
-    gpui) APP_PKG=notrino-gpui APP_LINK=notrino_gpui- APP_CHECKS="$SMOKE_GPUI_CHECKS" APP_HAS="$SMOKE_GPUI_CHECKS" ;;
+    slint)
+      APP_PKG=notrino APP_LINK=notrino- other=notrino-gpui
+      APP_CHECKS="$SMOKE_ALL_CHECKS" APP_HAS="$SMOKE_ALL_CHECKS screenshot"
+      ;;
+    gpui)
+      APP_PKG=notrino-gpui APP_LINK=notrino_gpui- other=notrino
+      APP_CHECKS="$SMOKE_GPUI_CHECKS" APP_HAS="$SMOKE_GPUI_CHECKS"
+      ;;
     *) APP_WHY="unknown SMOKE_APP=$APP_NAME (slint or gpui)"; return 1 ;;
   esac
   APP_BIN="$SMOKE_ROOT/target/debug/$APP_PKG"
+  APP_OTHER_BIN="$SMOKE_ROOT/target/debug/$other"
 }
-# Whether the app under test has every named check that is one of the apps' own (a fake app's extra checks are
-# load_checks' to find). On a refusal, APP_WHY names the check.
+# Whether $1 is one of the apps' own checks that the app under test doesn't have (a fake app's extra checks are
+# load_checks' to find).
+app_lacks() {
+  case " $SMOKE_ALL_CHECKS screenshot $SMOKE_GPUI_CHECKS " in *" $1 "*) ;; *) return 1 ;; esac
+  case " $APP_HAS " in *" $1 "*) return 1 ;; esac
+}
+# Whether the app under test has every named check that is one of the apps' own. On a refusal, APP_WHY names the
+# checks it lacks.
 app_has_checks() {
-  local c
+  local c lacks="" n=0
   for c in $CHECKS; do
-    case " $SMOKE_ALL_CHECKS screenshot $SMOKE_GPUI_CHECKS " in *" $c "*) ;; *) continue ;; esac
-    case " $APP_HAS " in *" $c "*) continue ;; esac
-    APP_WHY="the $APP_NAME app has no check $c"
-    return 1
+    app_lacks "$c" || continue
+    lacks="$lacks, $c"
+    n=$((n + 1))
   done
+  [ $n -eq 0 ] && return 0
+  if [ $n -eq 1 ]; then APP_WHY="the $APP_NAME app has no check"; else APP_WHY="the $APP_NAME app has no checks"; fi
+  APP_WHY="$APP_WHY ${lacks#, }"
+  return 1
 }
 
 # --- paths ---
@@ -517,19 +540,27 @@ arming() {
 seams() {
   if [ "$FAKE" = 1 ]; then
     LSOF="${NOTRINO_SMOKE_LSOF:-$LSOF}"
+    if [ -n "${NOTRINO_SMOKE_OTHER_BIN:-}" ] && ! is_fake "$NOTRINO_SMOKE_OTHER_BIN"; then
+      SEAM_WHY="refusing NOTRINO_SMOKE_OTHER_BIN=$NOTRINO_SMOKE_OTHER_BIN: the other app of a fake is a fake too"
+      return 1
+    fi
     return 0
   fi
   [ -z "${NOTRINO_SMOKE_LSOF:-}" ] ||
     { SEAM_WHY="refusing NOTRINO_SMOKE_LSOF: the tripwire of a real run uses $LSOF"; return 1; }
   [ -z "${NOTRINO_SMOKE_EXTRA_CHECKS:-}" ] ||
     { SEAM_WHY="refusing NOTRINO_SMOKE_EXTRA_CHECKS: extra checks run only against a fake app"; return 1; }
+  [ -z "${NOTRINO_SMOKE_OTHER_BIN:-}" ] ||
+    { SEAM_WHY="refusing NOTRINO_SMOKE_OTHER_BIN: the other app is only $APP_OTHER_BIN"; return 1; }
   [ -z "${NOTRINO_SMOKE_DRIVER:-}" ] ||
     { SEAM_WHY="refusing NOTRINO_SMOKE_DRIVER: the real app is driven only by target/smoke/driver"; return 1; }
 }
+# Both apps' packages: second-launch starts the other app's binary too.
 build() {
   if [ "${NOTRINO_SMOKE_NO_BUILD:-}" != 1 ]; then
-    say "building: cargo build -p $APP_PKG"
-    (cd "$SMOKE_ROOT" && cargo build -p "$APP_PKG") >&2 || { BUILD_WHY="cargo build -p $APP_PKG failed"; return 1; }
+    say "building: cargo build -p notrino -p notrino-gpui"
+    (cd "$SMOKE_ROOT" && cargo build -p notrino -p notrino-gpui) >&2 ||
+      { BUILD_WHY="cargo build -p notrino -p notrino-gpui failed"; return 1; }
   fi
   if [ "$FAKE" = 1 ] && [ -n "${NOTRINO_SMOKE_DRIVER:-}" ]; then
     DRV="$NOTRINO_SMOKE_DRIVER"
@@ -539,6 +570,12 @@ build() {
   [ -x "$DRV" ] || { BUILD_WHY="no driver at $DRV"; return 1; }
   [ -f "$BIN" ] && [ -x "$BIN" ] || { BUILD_WHY="no app at $BIN"; return 1; }
   BIN_REAL="$(real_path "$BIN")" || { BUILD_WHY="can't resolve $BIN"; return 1; }
+  # The other app's binary (second-launch): this worktree's; a fake's is the seam's fake, or itself.
+  if [ "$FAKE" = 1 ]; then
+    OTHER_BIN="${NOTRINO_SMOKE_OTHER_BIN:-$BIN_REAL}"
+  else
+    OTHER_BIN="$APP_OTHER_BIN"
+  fi
   [ -x "$LSOF" ] || { BUILD_WHY="no $LSOF for the tripwire"; return 1; }
   guarded_roots || { BUILD_WHY="can't tell the account's home (dscl) or NOTRINO_SMOKE_REAL_HOME"; return 1; }
 }
@@ -638,10 +675,13 @@ make_sandbox() {
 remove_sandbox() {
   [ -n "$S" ] && [ -d "$S" ] && sandbox_ok "$S" && rm -rf "$S"
 }
+# Becomes binary $1, from the sandbox, with exactly the sandbox's environment: every launch's. Run in a subshell.
+sandbox_exec() {
+  cd "$S" && exec env -i HOME="$S/home" CFFIXED_USER_HOME="$S/home" TMPDIR="$S/tmp" PATH=/usr/bin:/bin \
+    NOTRINO_TRACE=1 NOTRINO_SANDBOX="$S" NOTRINO_TRASH_DIR="$S/trash" "$1"
+}
 launch() {
-  (cd "$S" && exec env -i HOME="$S/home" CFFIXED_USER_HOME="$S/home" TMPDIR="$S/tmp" PATH=/usr/bin:/bin \
-    NOTRINO_TRACE=1 NOTRINO_SANDBOX="$S" NOTRINO_TRASH_DIR="$S/trash" "$BIN_REAL") \
-    </dev/null >"$S/app-output.log" 2>&1 8>&- 9>&- &
+  (sandbox_exec "$BIN_REAL") </dev/null >"$S/app-output.log" 2>&1 8>&- 9>&- &
   PID=$!
 }
 # Signals that land while a child or helper is being started wait until its pid is known.
@@ -765,6 +805,52 @@ smoke_relaunch() {
   VERIFIED=1
 }
 
+# Whether the second launch $AGAIN_PID runs: alive, not a zombie.
+again_alive() {
+  [ -n "$AGAIN_PID" ] && kill -0 "$AGAIN_PID" 2>/dev/null || return 1
+  case "$(ps -o stat= -p "$AGAIN_PID" 2>/dev/null)" in Z*) return 1 ;; esac
+  return 0
+}
+# Kills the second launch $AGAIN_PID, that pid alone, while it runs and is still this script's own child; then reaps it.
+kill_again() {
+  if again_alive && [ "$(ps -o ppid= -p "$AGAIN_PID" 2>/dev/null | tr -d ' ')" = "$SMOKE_SHELL" ]; then
+    kill -KILL "$AGAIN_PID" 2>/dev/null
+  fi
+  wait "$AGAIN_PID" 2>/dev/null
+  AGAIN_PID=""
+}
+# For a check, while the sandbox app runs: starts binary $1 again in the sandbox with the same environment (a second
+# launch, which hands off to the running app and exits), its output appended to app-output.second.log, and waits up to
+# T_AGAIN s for it to exit, in short steps (the trap, the tripwire's verdict and the input watch between them). 0 when it
+# exited 0; otherwise non-zero with a reason on stdout, and one that outlives the wait is killed (that pid alone). It
+# gets no input and no other signal.
+smoke_launch_again() {
+  local i=0 rc
+  [ -s "$RUN_DIR/tripwire" ] && { echo "the tripwire tripped before the second launch of $1"; return 98; }
+  input_watch || { echo "input before the second launch of $1"; return 99; }
+  defer_signals
+  (sandbox_exec "$1") </dev/null >>"$S/app-output.second.log" 2>&1 8>&- 9>&- &
+  AGAIN_PID=$!
+  arm_signals
+  while again_alive && [ $i -lt $((T_AGAIN * 10)) ]; do
+    sleep 0.1
+    i=$((i + 1))
+    if [ $((i % 5)) -eq 0 ]; then
+      [ -s "$RUN_DIR/tripwire" ] && { kill_again; echo "the tripwire tripped during the second launch of $1"; return 98; }
+      input_watch || { kill_again; echo "input during the second launch of $1"; return 99; }
+    fi
+  done
+  if again_alive; then
+    kill_again
+    echo "the second launch of $1 was still running after ${T_AGAIN} s: killed"
+    return 1
+  fi
+  wait "$AGAIN_PID" 2>/dev/null
+  rc=$?
+  AGAIN_PID=""
+  [ $rc -eq 0 ] || { echo "the second launch of $1 exited $rc"; return 1; }
+}
+
 # --- a check ---
 
 # After a failure: the sandbox's path, the trace, log and output tails, and the panel's AX tree ($1, taken before quit).
@@ -778,6 +864,10 @@ report_fail() {
     tail -n 20 "$S/home/Library/Logs/Notrino/notrino.log" 2>/dev/null | indent
     echo "app output tail:" | indent
     tail -n 20 "$S/app-output.log" 2>/dev/null | indent
+    if [ -s "$S/app-output.second.log" ]; then
+      echo "second launches' output tail:" | indent
+      tail -n 20 "$S/app-output.second.log" | indent
+    fi
   fi
   if [ -s "$1" ]; then
     echo "labels:" | indent
@@ -941,6 +1031,7 @@ smoke_cleanup() {
   [ "$CLEANED" = 1 ] && return 0
   CLEANED=1
   trap '' INT TERM HUP
+  [ -n "$AGAIN_PID" ] && kill_again
   if [ -n "$PID" ]; then quit_child gentle; fi
   stop_tripwire
   [ -n "$PID" ] && [ -d "$RUN_DIR" ] && CLEANUP_TRIP="$(tripped)"
@@ -974,7 +1065,13 @@ smoke_main() {
   parse_args "$@" || exit 1
   # Before the lock, the build or a launch.
   if ! app_has_checks; then
-    for c in $CHECKS; do add_line "NOT RUN $c · $APP_WHY"; done
+    for c in $CHECKS; do
+      if app_lacks "$c"; then
+        add_line "NOT RUN $c · the $APP_NAME app has no check $c"
+      else
+        add_line "NOT RUN $c · refused with the run: $APP_WHY"
+      fi
+    done
     ANY_NOTRUN=1
     finish
   fi

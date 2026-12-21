@@ -5,7 +5,8 @@
 # `driver.log`. The idle counters are the file `last-input` (epoch ms of the last input; 999 s ago when missing): like
 # the real driver's posts, its type, key and press reset it, then write $SMOKE_POST_STAMP when that is set. Its labels
 # are the panel's window, then the fake app's `ui.<pid>` lines (Save and Close when there is none), then the editor:
-# a text area holding `buffer.<pid>`, which value prints.
+# a text area holding `buffer.<pid>` (FAKE_NO_FIELD_TEXT: an empty one, as if the text never reached the tree), which
+# value prints.
 CTL="$(cd "$(dirname "$0")" && pwd -P)"
 [ -f "$CTL/driver.ctl" ] && . "$CTL/driver.ctl"
 echo "$*" >>"$CTL/driver.log"
@@ -76,7 +77,11 @@ case "$cmd" in
     pid_cmd "$1"
     printf 'AXWindow\tnotrino\t\n'
     if [ -f "$CTL/ui.$1" ]; then cat "$CTL/ui.$1"; else printf 'AXButton\tSave\t\nAXButton\tClose\t\n'; fi
-    printf 'AXTextArea\t\t%s\n' "$(cat "$CTL/buffer.$1" 2>/dev/null)"
+    if [ -n "${FAKE_NO_FIELD_TEXT:-}" ]; then
+      printf 'AXTextArea\t\t\n'
+    else
+      printf 'AXTextArea\t\t%s\n' "$(cat "$CTL/buffer.$1" 2>/dev/null)"
+    fi
     ;;
   wait-trace)
     f="$1" ev="$2" tries=$(($3 / 50)) from="${4:-1}" i=0

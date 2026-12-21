@@ -1,15 +1,16 @@
-//! The app's run: GPUI's event loop, the panel's window, the shared `Shell` behind the input queue, the menu-bar icon,
-//! the global shortcuts and the updater. The panel has no native host yet (`NullPanel`): its window stays hidden.
+//! The app's run: GPUI's event loop, the panel's window and its native host, the shared `Shell` behind the input queue,
+//! the menu-bar icon, the global shortcuts and the updater.
 use std::cell::OnceCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use futures::channel::mpsc::UnboundedReceiver;
 use global_hotkey::GlobalHotKeyManager;
-use gpui::{App, AsyncApp, Global, QuitMode, Task};
+use gpui::{App, AsyncApp, Global, QuitMode, Subscription, Task};
 use notrino_app::appstate::AppState;
 use notrino_app::error::Notice;
 use notrino_app::hotkey::ctl::{self as hotkey, HotkeyCtl, Slot};
+use notrino_app::platform::Backdrop;
 use notrino_app::shell::{Input, Shell};
 use notrino_app::toast::Toaster;
 use notrino_app::tray::{self, Tray, TraySwitch};
@@ -17,8 +18,10 @@ use notrino_app::{platform, trace};
 
 use crate::dispatch::{self, dispatch_later, Job, Queue};
 use crate::host::ShellHost;
-use crate::panel::ops::{NullPanel, PanelUi};
-use crate::panel::{self, PanelUiHandle};
+use crate::panel::host::PanelHost;
+use crate::panel::ops::{NullPanel, PanelOps, PanelUi};
+use crate::panel::{self, Panel, PanelUiHandle};
+use crate::theme::ThemeGlobal;
 use crate::{ui_loop, VERSION};
 
 /// Runs the app: in the tray, hidden, until the hotkey or the tray's "New note".
@@ -47,13 +50,14 @@ pub fn show_later() {
 }
 
 /// What the app keeps for its life: the job task, the menu-bar icon (dropping it takes the icon away), the shortcuts
-/// (dropping their manager unregisters them), the icon's switch and the toaster.
+/// (dropping their manager unregisters them), the icon's switch, the toaster, and the backdrop's theme observer.
 struct Kept {
     _jobs: Task<()>,
     _tray: Option<Tray>,
     _hotkeys: Rc<HotkeyCtl>,
     _tray_switch: Rc<TraySwitch>,
     _toaster: Toaster,
+    _backdrop: Subscription,
 }
 
 impl Global for Kept {}
@@ -67,8 +71,17 @@ impl PanelUi for NoPanelUi {
     fn returned(&self) {}
 }
 
-/// The queue's `push`, once the queue exists: where the panel's view sends its inputs.
+/// The queue's `push`, once the queue exists: where the panel's view and its native window send their inputs.
 type Push = Rc<OnceCell<Box<dyn Fn(Input)>>>;
+
+/// `i` to the queue (dropped before it exists, which nothing sends then: the native window's focus observers are
+/// attached in the loop turn that builds the queue, and the view's inputs come deferred, on the job task, which starts
+/// after it).
+fn send(push: &Push, i: Input) {
+    if let Some(push) = push.get() {
+        push(i);
+    }
+}
 
 /// The launch, once GPUI's loop runs, in the Slint app's order: the globals the panel reads, the job channel, the
 /// panel's window (the Slint app makes its panel first), then the rest once that window exists (`rest`).
@@ -84,49 +97,103 @@ fn launch(st: Arc<AppState>, cx: &mut App) {
     // The job channel before the panel: whatever is sent before the queue exists (a signal, a second launch's hand-off,
     // a native call deferred) waits in it, and the job task, spawned right after the queue, takes it in order.
     let rx = dispatch::install();
-    // The view's inputs reach the queue on the job task's next turn, outside any GPUI update; until the queue exists
-    // (the window is hidden until then) they go nowhere.
+    // The view's inputs reach the queue on the job task's next turn, outside any GPUI update. One sent before the
+    // queue exists waits: the job task, which runs the deferred calls, starts only once `push` is set.
     let push = Push::default();
     let p = push.clone();
     let raise: Rc<dyn Fn(Input)> = Rc::new(move |i| {
         let p = p.clone();
-        dispatch::defer_native(move || {
-            if let Some(push) = p.get() {
-                push(i);
-            }
-        });
+        dispatch::defer_native(move || send(&p, i));
     });
-    // GPUI opens the window on the loop's next turn; the rest follows once it exists. Without a panel the rest is
-    // built all the same, so the menu-bar icon and Quit still work.
+    // GPUI opens the window on the loop's next turn; its native host and the rest follow once it exists. Without a
+    // panel (or a native host for it) the rest is built all the same, over no window, so the menu-bar icon and Quit
+    // still work.
     let opening = panel::open(cx, raise);
+    let behavior = settings.window_behavior;
     cx.spawn(async move |cx: &mut AsyncApp| {
         let opened = opening.await;
-        cx.update(|cx| {
-            // The native window under the panel: none yet. The probe resizes the one the shell host drives.
-            let native = Rc::new(NullPanel::default());
-            match opened {
-                Ok(p) => {
-                    p.view.update(cx, |v, _| v.set_ops(native.clone()));
-                    let ui = PanelUiHandle::new(&p, cx);
-                    rest(st, settings, native, ui, rx, push, cx);
-                }
-                Err(e) => {
-                    log::error!("the panel's window didn't open: {e:#}");
-                    rest(st, settings, native, NoPanelUi, rx, push, cx);
-                }
+        // Between updates: `attach` makes its native calls outside any.
+        let native = match &opened {
+            Ok(p) => attach(p, behavior, &push, cx),
+            Err(e) => {
+                log::error!("the panel's window didn't open: {e:#}");
+                None
             }
+        };
+        cx.update(|cx| match (opened, native) {
+            (Ok(p), Some(native)) => {
+                // The probe resizes the window the shell host drives.
+                p.view.update(cx, |v, _| v.set_ops(native.clone()));
+                let ui = PanelUiHandle::new(&p, cx);
+                rest(st, settings, native, ui, rx, push, cx);
+            }
+            _ => rest(st, settings, Rc::new(NullPanel::default()), NoPanelUi, rx, push, cx),
         })
     })
     .detach();
 }
 
-/// The launch once the panel's window exists (or failed to open): the updater, the queue over the shell host and the
-/// job task, the terminate and reopen observers, the menu-bar icon, the shortcuts, the toaster and its notices, then
-/// `ready`.
-fn rest<U: PanelUi + 'static>(
+/// The panel's native host. Its raw handle is taken inside an update; `PanelHost::attach` runs outside it (AppKit calls
+/// back into GPUI's window while it is restyled), as do the focus observers it gets. They send straight to the queue
+/// (`Queue::push` takes an input raised while another is handled, as an order-out's resign, after it). None, logged,
+/// when GPUI's window gives no handle.
+#[cfg(target_os = "macos")]
+fn attach(p: &Panel, behavior: notrino_core::WindowBehavior, push: &Push, cx: &mut AsyncApp) -> Option<Rc<PanelHost>> {
+    use raw_window_handle::HasWindowHandle;
+    let handle = match p.window.update(cx, |_, window, _| HasWindowHandle::window_handle(window).map(|h| h.as_raw())) {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => {
+            log::error!("the panel's window gave no native handle: {e}");
+            return None;
+        }
+        Err(e) => {
+            log::error!("the panel's window gave no native handle: {e:#}");
+            return None;
+        }
+    };
+    let host = Rc::new(PanelHost::attach(handle, behavior));
+    let (resign, key) = (push.clone(), push.clone());
+    host.observe_focus(move || send(&resign, Input::ResignActive), move || send(&key, Input::BecameKey));
+    Some(host)
+}
+
+/// No native host off the Mac yet: `PanelHost` is `NullPanel` there.
+#[cfg(not(target_os = "macos"))]
+fn attach(_: &Panel, _: notrino_core::WindowBehavior, _: &Push, _: &mut AsyncApp) -> Option<Rc<PanelHost>> {
+    Some(Rc::new(PanelHost::default()))
+}
+
+/// The Slint app's `backdrop_for`: a blur below the card's full opacity, in the palette's polarity; none at full
+/// opacity (no blur view exists then).
+fn backdrop_for(card_alpha: f64, dark: bool) -> Backdrop {
+    if card_alpha < 1.0 {
+        Backdrop::Blur { dark }
+    } else {
+        Backdrop::None
+    }
+}
+
+/// Gives `native` the backdrop the theme asks for, now and at every theme change (a system light and dark flip), on the
+/// job task's next turn: outside the update the change comes in. The window keeps following while the subscription is
+/// kept.
+fn follow_backdrop<P: PanelOps + 'static>(native: Rc<P>, cx: &mut App) -> Subscription {
+    let set = move |cx: &mut App| {
+        let theme = cx.global::<ThemeGlobal>();
+        let b = backdrop_for(theme.card_alpha, theme.tokens.dark());
+        let native = native.clone();
+        dispatch::defer_native(move || native.set_backdrop(b));
+    };
+    set(cx);
+    cx.observe_global::<ThemeGlobal>(set)
+}
+
+/// The launch once the panel's window exists (or failed to open): the updater, the card's backdrop, the queue over the
+/// shell host and the job task, the terminate and reopen observers, the menu-bar icon, the shortcuts, the toaster and its
+/// notices, then `ready`.
+fn rest<P: PanelOps + 'static, U: PanelUi + 'static>(
     st: Arc<AppState>,
     settings: notrino_core::Settings,
-    native: Rc<NullPanel>,
+    native: Rc<P>,
     ui: U,
     rx: UnboundedReceiver<Job>,
     push: Push,
@@ -147,6 +214,7 @@ fn rest<U: PanelUi + 'static>(
         let handle = handle.clone();
         dispatch::defer_native(move || handle.update(|cx| cx.quit()));
     });
+    let backdrop = follow_backdrop(native.clone(), cx);
     let host = ShellHost::new(
         st.clone(),
         native,
@@ -219,8 +287,28 @@ fn rest<U: PanelUi + 'static>(
     }
     // A broken Open Nōtrino or a fallback folder shows the icon whatever the switch says.
     tray_switch.sync(&settings, &hotkeys, st.forces_icon());
-    cx.set_global(Kept { _jobs: jobs, _tray: tray, _hotkeys: hotkeys, _tray_switch: tray_switch, _toaster: toaster });
+    cx.set_global(Kept {
+        _jobs: jobs,
+        _tray: tray,
+        _hotkeys: hotkeys,
+        _tray_switch: tray_switch,
+        _toaster: toaster,
+        _backdrop: backdrop,
+    });
     if trace::enabled() {
         trace::log_ready(std::process::id(), platform::caret_blink_cycle().as_millis() as u64);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As the Slint app: a blur under the card below full opacity, in the palette's polarity; none at 100.
+    #[test]
+    fn the_card_is_blurred_only_below_full_opacity() {
+        assert_eq!(backdrop_for(0.8, true), Backdrop::Blur { dark: true });
+        assert_eq!(backdrop_for(0.5, false), Backdrop::Blur { dark: false });
+        assert_eq!(backdrop_for(1.0, true), Backdrop::None);
     }
 }

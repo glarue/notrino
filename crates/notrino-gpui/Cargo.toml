@@ -34,6 +34,13 @@ tray-icon = "0.26"
 raw-window-handle = "0.6"
 velopack = "=1.2.161"
 
+# The panel host (`panel::host::macos`), at notrino-app's versions.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSAppearance", "NSApplication", "NSBezierPath", "NSColor", "NSGraphics", "NSImage", "NSPanel", "NSResponder", "NSRunningApplication", "NSScreen", "NSView", "NSVisualEffectView", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSGeometry", "NSNotification", "NSObject", "NSOperation", "NSString"] }
+block2 = "0.6"
+
 [dev-dependencies]
 notrino-app = { path = "../notrino-app", features = ["test-support"] }
 gpui = { version = "=0.3.0", features = ["test-support"] }
