@@ -42,6 +42,8 @@ It builds the bench build, makes a sandbox with 2000 seeded notes, launches the 
 `Press Ctrl+Opt+Cmd+J to open the panel. Quit Nōtrino from its menu-bar icon to finish.` When the app quits, the
 sandbox is removed; with `--keep` it stays (its notes, settings, trace and the app's output) and its path is printed:
 remove it when you're done. Ctrl+C stops the app and removes the sandbox. No permission is needed: you press the keys.
+While the resize probe (Cmd+Shift+G) has grown the panel, the blur doesn't follow the new size yet: judge the blur with
+the panel at its normal size.
 
 ### Windows
 The Slint app has no Windows panel host; this hand check is for the GPUI app. `scripts/handcheck.ps1` runs beside
@@ -67,7 +69,8 @@ app `NOTRINO_SANDBOX_HANDCHECK=1`, which the sandbox guard needs to take that va
 `-Bench` replaces the wait with the bench run: per round, in a fresh sandbox, it starts the app, runs
 `notrino-bench.exe --stack gpui --log <trace> --pid <pid> --results results.jsonl --cycles <Cycles> --run-id <id> --round <n>`,
 stops that pid and removes the sandbox; then `notrino-bench.exe --summary`. `results.jsonl` and `results-<id>.txt` (the
-run's output and errors) land beside the script. Don't touch the keyboard or mouse until SUMMARY appears.
+run's output and errors, and the app's own stdout and stderr) land beside the script; the hand check writes the same
+`results-<id>.txt`. Don't touch the keyboard or mouse until SUMMARY appears.
 
 ## The bench run (macOS)
 ```zsh

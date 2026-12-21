@@ -15,6 +15,8 @@
 # show, type and hide cycles, then the idle windows), stops that pid and removes the sandbox; then notrino-bench.exe
 # --summary. Results go to results.jsonl beside this script, and the run's output to results-<run id>.txt. Don't touch
 # the keyboard or mouse meanwhile.
+# Both modes write results-<run id>.txt beside this script, and the app's stdout and stderr (a guard refusal, a host
+# warning) are copied into it when the app has quit or been stopped: send that file back.
 # Ctrl+C stops the app and removes the sandbox. Exit 0 when the app quit cleanly (-Bench: every round measured), 1
 # otherwise. Only the owner runs it (docs/notes/bench.md). ASCII only: Windows PowerShell 5.1 reads a script without a
 # BOM as ANSI.
@@ -128,6 +130,7 @@ function Initialize-Notes($sb) {
 # Starts -Exe in the sandbox with only the sandbox's env changed, for that process alone. $HandCheck adds the guard's
 # opt-in for hide_on_click_away; the unattended bench run never sets it.
 function Start-App($sb, [bool]$HandCheck) {
+    $script:Capture = $null
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $exePath
     $psi.WorkingDirectory = $sb.S
@@ -142,7 +145,22 @@ function Start-App($sb, [bool]$HandCheck) {
     }
     if ($HandCheck) { $vars['NOTRINO_SANDBOX_HANDCHECK'] = '1' }
     foreach ($k in $vars.Keys) { $psi.EnvironmentVariables[$k] = $vars[$k] }
-    return [System.Diagnostics.Process]::Start($psi)
+    # The app's output goes to two files in the sandbox, copied by .NET tasks while it runs (no script block, so no
+    # event needs this script's thread); Add-AppOutput appends them to the results file.
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $outPath = Join-Path $sb.S 'app-stdout.txt'
+    $errPath = Join-Path $sb.S 'app-stderr.txt'
+    $outFile = New-Object IO.FileStream -ArgumentList $outPath, ([IO.FileMode]::Create), ([IO.FileAccess]::Write), ([IO.FileShare]::Read)
+    $errFile = New-Object IO.FileStream -ArgumentList $errPath, ([IO.FileMode]::Create), ([IO.FileAccess]::Write), ([IO.FileShare]::Read)
+    $script:Capture = @{
+        OutPath = $outPath
+        ErrPath = $errPath
+        Files   = @($outFile, $errFile)
+        Tasks   = @($proc.StandardOutput.BaseStream.CopyToAsync($outFile), $proc.StandardError.BaseStream.CopyToAsync($errFile))
+    }
+    return $proc
 }
 
 function Stop-App($proc) {
@@ -150,6 +168,29 @@ function Stop-App($proc) {
         $proc.Kill()
         $null = $proc.WaitForExit(10000)
     }
+}
+
+# Ends the capture: waits briefly for the copies to drain (the app has exited or been killed), then closes the files.
+function Close-Capture {
+    $c = $script:Capture
+    if ($null -eq $c) { return }
+    try { $null = [Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]$c.Tasks, 5000) } catch { }
+    foreach ($f in $c.Files) { $f.Dispose() }
+}
+
+# Appends what the app printed (stdout, then stderr) to the results file, under $Label, and on screen.
+function Add-AppOutput([string]$Txt, [string]$Label) {
+    $c = $script:Capture
+    if ($null -eq $c) { return }
+    Close-Capture
+    foreach ($pair in @(@('stdout', $c.OutPath), @('stderr', $c.ErrPath))) {
+        $text = ''
+        try { $text = [IO.File]::ReadAllText($pair[1], [Text.Encoding]::UTF8).TrimEnd() } catch { $text = "(unreadable: $($_.Exception.Message))" }
+        if ($text.Length -eq 0) { $text = '(nothing)' }
+        Write-Both "-- ${Label} $($pair[0]):" $Txt
+        Write-Both $text $Txt
+    }
+    $script:Capture = $null
 }
 
 # The resize probe's runs in the trace: "resize probe: <n> runs, <m> not clean".
@@ -190,9 +231,14 @@ function Invoke-Bench([string]$Txt, [string[]]$BenchArgs) {
 }
 
 $code = 1
+$runId = Get-Date -Format 'yyyyMMdd-HHmmss'
+$txt = Join-Path $PSScriptRoot "results-${runId}.txt"
+$script:Capture = $null
 if (-not $Bench) {
     $sb = $null
     $p = $null
+    $null = New-Item -ItemType File -Path $txt
+    Write-Both "hand check ${runId}: $([IO.Path]::GetFileName($exePath)), window_behavior $Behavior" $txt
     try {
         $sb = New-Sandbox $Behavior
         Initialize-Notes $sb
@@ -209,6 +255,8 @@ if (-not $Bench) {
         }
     } finally {
         Stop-App $p
+        Add-AppOutput $txt 'app'
+        Write-Host "handcheck: this output is also in $txt (send it back)"
         if ($null -ne $sb) { Close-Sandbox $sb }
     }
     exit $code
@@ -222,9 +270,7 @@ if ($others.Count -gt 0) {
     $ids = ($others | ForEach-Object { $_.Id }) -join ', '
     throw "refusing: $($others[0].ProcessName) already runs (pid $ids); quit it first"
 }
-$runId = Get-Date -Format 'yyyyMMdd-HHmmss'
 $results = Join-Path $PSScriptRoot 'results.jsonl'
-$txt = Join-Path $PSScriptRoot "results-$runId.txt"
 $null = New-Item -ItemType File -Path $txt
 Write-Both "run ${runId}: $Rounds round(s) of $([IO.Path]::GetFileName($exePath)), $Cycles cycles each, $Notes notes, window_behavior normal" $txt
 Write-Both "Don't touch the keyboard or mouse until SUMMARY appears (about $([math]::Ceiling($Rounds * (($Cycles * 1.7 + 50) / 60))) minutes)." $txt
@@ -248,6 +294,7 @@ for ($round = 1; $round -le $Rounds; $round++) {
         $failed = $true
     } finally {
         Stop-App $p
+        Add-AppOutput $txt "round ${round} app"
         if ($null -ne $sb) { Close-Sandbox $sb }
     }
     if ($failed) { break }
