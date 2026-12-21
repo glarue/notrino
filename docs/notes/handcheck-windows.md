@@ -20,8 +20,8 @@ can't reach your notes, your settings or your Recycle Bin, and the script remove
 - **Tray:** the Nōtrino icon sits in the notification area (you may need to open the hidden icons with the up arrow).
   Its menu has Quit; quitting is how you finish. The script then removes the sandbox.
 - **Typing, tags, Browse, Settings:** use the panel as you would. Note anything that looks wrong or feels slow.
-- **Resize probe:** Ctrl+Shift+G, with the panel open. It resizes the panel through a few sizes and records whether the
-  window followed cleanly. When the app has quit the script prints `resize probe: <n> runs, <m> not clean`.
+- **Resize probe:** Ctrl+Shift+G, with the panel open. Each press grows the panel and the next shrinks it back, and each
+  records whether the window followed cleanly: press it a few times. When the app has quit the script prints `resize probe: <n> runs, <m> not clean`.
 - **Window behavior:** `-Behavior hide_on_click_away` (the default, as on a fresh install), `normal` or `always_on_top`:
   ```powershell
   powershell -ExecutionPolicy Bypass -File handcheck.ps1 -Exe .\notrino-gpui.exe -Behavior always_on_top
@@ -35,7 +35,7 @@ can't reach your notes, your settings or your Recycle Bin, and the script remove
 powershell -ExecutionPolicy Bypass -File handcheck.ps1 -Exe .\notrino-gpui.exe -Bench [-Rounds 3] [-Cycles 20]
 ```
 Per round it starts the app in a fresh sandbox, shows the panel with a test shortcut, types into it, hides it and
-measures it idle, then removes the sandbox. **Don't touch the keyboard or the mouse until SUMMARY appears** (about ten
+measures it idle, then removes the sandbox. It runs with `normal` window behavior; `-Behavior` is for the hand check only. **Don't touch the keyboard or the mouse until SUMMARY appears** (about five
 minutes for the defaults); keys are sent only to the app's own window, but a click elsewhere spoils the round. Close any
 other copy of the app first. The screen is kept awake meanwhile. Plug in the PC and turn off battery saver.
 

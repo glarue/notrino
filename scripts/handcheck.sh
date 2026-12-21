@@ -3,8 +3,9 @@
 # its new, empty notes folder, launches the app there and waits for it to quit; then removes the sandbox.
 #   scripts/handcheck.sh [slint|gpui] [--keep] [--behavior normal|hide_on_click_away|always_on_top]
 # --behavior rewrites the sandbox settings' window_behavior line (default: the template's normal). The app gets
-# NOTRINO_SANDBOX_HANDCHECK=1, which lets its sandbox guard take hide_on_click_away. --keep leaves the sandbox (notes, settings, trace and the app's output) and prints its path. Ctrl+C stops the app and
-# removes the sandbox. Exit 0 when the app quit cleanly, 1 when it didn't, 2 when it never started. Only the owner runs
+# NOTRINO_SANDBOX_HANDCHECK=1, which lets its sandbox guard take hide_on_click_away. --keep leaves the sandbox (notes,
+# settings, trace and the app's output) and prints its path. Ctrl+C stops the app and removes the sandbox. Exit 0 when
+# the app quit cleanly, 1 when it didn't, 2 when it never started. Only the owner runs
 # it (docs/notes/bench.md). Test seams, honored only as named (scripts/lib/sandbox.sh): NOTRINO_BENCH_APP,
 # NOTRINO_BENCH_HARNESS (the seeder), NOTRINO_BENCH_NO_BUILD=1.
 set -uo pipefail

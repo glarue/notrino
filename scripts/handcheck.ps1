@@ -7,8 +7,9 @@
 # TEMP, TMP or LOCALAPPDATA say): the bench build's guard takes a sandbox only there. It holds
 # home\AppData\Roaming\Notrino\settings.toml (no shortcut, no capture, the notes root inside), tmp, trash and notes.
 # -Exe gets NOTRINO_HOME, TEMP, TMP, NOTRINO_TRACE=1, NOTRINO_SANDBOX and NOTRINO_TRASH_DIR, set for that process only.
-# -Behavior is the settings' window_behavior (default hide_on_click_away, Windows' default; the app gets
-# NOTRINO_SANDBOX_HANDCHECK=1, which lets its sandbox guard take that value).
+# -Behavior is the settings' window_behavior for the hand check (default hide_on_click_away, Windows' default; the app
+# gets NOTRINO_SANDBOX_HANDCHECK=1, which lets its sandbox guard take that value). -Bench ignores it: it is unattended,
+# runs with normal and never sets the opt-in.
 # When the app has quit, the resize probe's result (Ctrl+Shift+G in the app) is read from its trace and printed.
 # -Bench replaces the wait: per round, in a fresh sandbox, it starts -Exe, runs notrino-bench.exe on that pid (-Cycles
 # show, type and hide cycles, then the idle windows), stops that pid and removes the sandbox; then notrino-bench.exe
@@ -90,7 +91,7 @@ if (-not (Test-Path -LiteralPath $benchExe -PathType Leaf)) { throw "no notrino-
 
 # A new sandbox: New-Item fails if the name is taken, so the notes folder the seeder gets is new and empty. Returns the
 # sandbox's folders, with the settings written (the template, its window_behavior line set to -Behavior).
-function New-Sandbox {
+function New-Sandbox([string]$WindowBehavior) {
     $name = 'notrino-bench.' + [guid]::NewGuid().ToString('N').Substring(0, 12)
     $root = (New-Item -ItemType Directory -Path (Join-Path $tempRoot $name)).FullName
     $sb = @{
@@ -107,7 +108,7 @@ function New-Sandbox {
         # The notes root as a TOML basic string; UTF-8 without a BOM.
         $rootToml = $sb.Notes.Replace('\', '\\').Replace('"', '\"')
         $settings = $SettingsTemplate.Replace('@NOTES@', $rootToml)
-        $line = 'window_behavior = "' + $Behavior + '"'
+        $line = 'window_behavior = "' + $WindowBehavior + '"'
         $settings = [regex]::Replace($settings, '(?m)^window_behavior = [^\r\n]*', $line)
         if (-not $settings.Contains($line)) { throw "no window_behavior line in the settings template" }
         $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
@@ -124,8 +125,9 @@ function Initialize-Notes($sb) {
     if ($LASTEXITCODE -ne 0) { throw "seeding $($sb.Notes) failed (exit $LASTEXITCODE)" }
 }
 
-# Starts -Exe in the sandbox with only the sandbox's env changed, for that process alone.
-function Start-App($sb) {
+# Starts -Exe in the sandbox with only the sandbox's env changed, for that process alone. $HandCheck adds the guard's
+# opt-in for hide_on_click_away; the unattended bench run never sets it.
+function Start-App($sb, [bool]$HandCheck) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $exePath
     $psi.WorkingDirectory = $sb.S
@@ -137,8 +139,8 @@ function Start-App($sb) {
         NOTRINO_TRACE     = '1'
         NOTRINO_SANDBOX   = $sb.S
         NOTRINO_TRASH_DIR = $sb.Trash
-        NOTRINO_SANDBOX_HANDCHECK = '1'
     }
+    if ($HandCheck) { $vars['NOTRINO_SANDBOX_HANDCHECK'] = '1' }
     foreach ($k in $vars.Keys) { $psi.EnvironmentVariables[$k] = $vars[$k] }
     return [System.Diagnostics.Process]::Start($psi)
 }
@@ -192,9 +194,9 @@ if (-not $Bench) {
     $sb = $null
     $p = $null
     try {
-        $sb = New-Sandbox
+        $sb = New-Sandbox $Behavior
         Initialize-Notes $sb
-        $p = Start-App $sb
+        $p = Start-App $sb $true
         Write-Host "Press Ctrl+Alt+Shift+J to open the panel. Ctrl+Shift+G runs the resize probe. Quit N$([char]0x014D)trino from its tray icon to finish."
         # Half a second at a time, so a Ctrl+C is seen between waits.
         while (-not $p.WaitForExit(500)) { }
@@ -212,7 +214,9 @@ if (-not $Bench) {
     exit $code
 }
 
-# -Bench: a hotkey is global, so another copy of the app must not run.
+# -Bench is unattended: the template's normal settings, and no hand-check opt-in, whatever -Behavior says.
+Write-Host "-Bench runs with window_behavior normal (-Behavior applies to the hand check only)."
+# A hotkey is global, so another copy of the app must not run.
 $others = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($exePath)) -ErrorAction SilentlyContinue)
 if ($others.Count -gt 0) {
     $ids = ($others | ForEach-Object { $_.Id }) -join ', '
@@ -222,7 +226,7 @@ $runId = Get-Date -Format 'yyyyMMdd-HHmmss'
 $results = Join-Path $PSScriptRoot 'results.jsonl'
 $txt = Join-Path $PSScriptRoot "results-$runId.txt"
 $null = New-Item -ItemType File -Path $txt
-Write-Both "run $runId: $Rounds round(s) of $([IO.Path]::GetFileName($exePath)), $Cycles cycles each, $Notes notes, window_behavior $Behavior" $txt
+Write-Both "run ${runId}: $Rounds round(s) of $([IO.Path]::GetFileName($exePath)), $Cycles cycles each, $Notes notes, window_behavior normal" $txt
 Write-Both "Don't touch the keyboard or mouse until SUMMARY appears (about $([math]::Ceiling($Rounds * (($Cycles * 1.7 + 50) / 60))) minutes)." $txt
 $failed = $false
 for ($round = 1; $round -le $Rounds; $round++) {
@@ -230,9 +234,9 @@ for ($round = 1; $round -le $Rounds; $round++) {
     $p = $null
     try {
         Write-Both "== round $round/$Rounds" $txt
-        $sb = New-Sandbox
+        $sb = New-Sandbox 'normal'
         Initialize-Notes $sb
-        $p = Start-App $sb
+        $p = Start-App $sb $false
         $rc = Invoke-Bench $txt @('--stack', 'gpui', '--log', $sb.Trace, '--pid', "$($p.Id)", '--results', $results,
             '--cycles', "$Cycles", '--run-id', $runId, '--round', "$round")
         if ($rc -ne 0) {

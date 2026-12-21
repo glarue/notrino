@@ -25,8 +25,8 @@ SANDBOX_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SANDBOX_ROOT="$(cd "$SANDBOX_LIB_DIR/../.." && pwd -P)"
 SANDBOX_SETTINGS="$SANDBOX_ROOT/scripts/smoke/settings.toml.in"
 S="" PID="" TRACE="" SANDBOX_WHY=""
-# Set to 1 by scripts/handcheck.sh alone: sandbox_launch then gives the app NOTRINO_SANDBOX_HANDCHECK=1 (the guard lets a
-# hand check use hide_on_click_away). The smoke run and the bench run never set it.
+# Set to 1 by scripts/handcheck.sh alone: sandbox_launch then gives the app NOTRINO_SANDBOX_HANDCHECK=1 (the guard
+# lets a hand check use hide_on_click_away). The smoke run and the bench run never set it.
 SANDBOX_HANDCHECK=""
 
 # Whether $1 is a sandbox: non-empty, absolute, strictly below /private/var/folders or /private/tmp, named

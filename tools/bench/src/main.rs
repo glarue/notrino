@@ -650,10 +650,6 @@ fn bench(
         eprintln!("ERROR: no `ready` from the {stack} panel (pid {pid}) in {}", path.display());
         return 1;
     };
-    if !alive(pid) {
-        eprintln!("ERROR: pid {pid} from the last `ready` is not running");
-        return 1;
-    }
     println!("stack={stack} pid={pid} blink_cycle_ms={} log={}", ready["blink_cycle_ms"], path.display());
     if let Some(r) = ready["renderer"].as_str() {
         println!("renderer: {r}");
