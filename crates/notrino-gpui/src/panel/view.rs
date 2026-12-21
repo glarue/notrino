@@ -58,7 +58,11 @@ impl PanelView {
         let field = cx.new(|cx| TextareaState::new(window, cx));
         let _subscriptions = vec![
             cx.subscribe_in(&field, window, Self::on_field),
-            cx.observe_window_activation(window, |this, window, cx| this.note_focus(window, cx)),
+            // The caret blinks only while the window is active: hidden, the panel keeps no timer.
+            cx.observe_window_activation(window, |this, window, cx| {
+                crate::theme::set_carets_blink(cx, window.is_window_active());
+                this.note_focus(window, cx);
+            }),
             cx.observe_global::<ThemeGlobal>(|_, cx| cx.notify()),
         ];
         PanelView { raise, field, ops: None, frames: Rc::default(), grown: false, asked_tall: false, _subscriptions }
@@ -83,7 +87,7 @@ impl PanelView {
         cx.notify();
     }
 
-    /// Gives the field GPUI's focus (and starts its caret).
+    /// Gives the field GPUI's focus (and starts its caret, which blinks once the window is active).
     pub fn focus_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.field.update(cx, |f, cx| f.focus(window, cx));
         self.note_focus(window, cx);
@@ -360,6 +364,63 @@ mod tests {
         show(&view, cx);
         let evs: Vec<String> = trace::take_logged_by(me).iter().filter_map(|e| e["ev"].as_str().map(str::to_string)).collect();
         assert_eq!(evs, ["focused", "frame"], "again on the next show");
+    }
+
+    /// How many times the field's caret changes phase while the clock moves on by `over` (each change notifies the
+    /// field; nothing else does while no one types).
+    fn blinks(field: &Entity<TextareaState>, cx: &mut VisualTestContext, over: Duration) -> usize {
+        cx.run_until_parked();
+        let n = Rc::new(Cell::new(0));
+        let c = n.clone();
+        let _watch = cx.update(|_, cx| cx.observe(field, move |_, _| c.set(c.get() + 1)));
+        cx.executor().advance_clock(over);
+        cx.run_until_parked();
+        n.get()
+    }
+
+    /// No timer is left to fire: the app would sleep until something comes in.
+    fn nothing_scheduled(cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        !cx.dispatcher.scheduler().has_pending_tasks()
+    }
+
+    /// Hidden, the panel wakes for nothing: a caret blinks only while its window is active (as in the Slint app), so
+    /// no timer is left once the panel is gone. gpui-component's blink stops only at a focus event, and GPUI hands
+    /// those out in a frame it draws: an ordered-out window draws none, so on the Mac every hide leaves the field
+    /// focused in an inactive window, its blink waking the app every half cycle. GPUI's test platform draws every frame
+    /// asked for, a hidden window's too, so a hide here (the window turning inactive) gets the frame that tells the
+    /// field; the first show below, made while the window is inactive, leaves the field in that same state (as a show
+    /// and a hide within one frame do on the Mac): focused, its window inactive, and no frame to tell it.
+    #[gpui::test]
+    fn the_hidden_panel_stops_waking(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        let field = view.read_with(cx, |v, _| v.field.clone());
+        // The system may ask for a steady caret: then nothing blinks even while shown.
+        let blinking = !(notrino_app::platform::caret_blink_cycle() / 2).is_zero();
+        show(&view, cx);
+        assert_eq!(blinks(&field, cx, Duration::from_secs(3)), 0, "a focused field in an inactive window blinks");
+        assert!(nothing_scheduled(cx), "a timer is left");
+
+        // Shown with the keyboard: the caret blinks and typing lands.
+        show(&view, cx);
+        activate(cx, true);
+        type_text(cx, "hi");
+        assert_eq!(field_text(cx), "hi");
+        let shown = blinks(&field, cx, Duration::from_secs(3));
+        assert!(if blinking { shown >= 4 } else { shown == 0 }, "{shown} blinks in 3 s shown");
+
+        // The hide: the window turns inactive.
+        activate(cx, false);
+        assert_eq!(blinks(&field, cx, Duration::from_secs(3)), 0, "the hidden field blinks");
+        assert!(nothing_scheduled(cx), "a timer is left");
+
+        // The next show: blinking again, and typing right after it lands.
+        show(&view, cx);
+        activate(cx, true);
+        type_text(cx, "d");
+        assert_eq!(field_text(cx), "d");
+        let again = blinks(&field, cx, Duration::from_secs(3));
+        assert!(if blinking { again >= 4 } else { again == 0 }, "{again} blinks in 3 s shown again");
     }
 
     /// The probe's window: answers `frame`, and at each `resize` records the frame asked for and whether the view had

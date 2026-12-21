@@ -33,6 +33,37 @@ struct Chosen(Appearance);
 
 impl Global for Chosen {}
 
+/// Whether carets blink now (`set_carets_blink`): no, until a window of ours is active.
+struct CaretsBlink(bool);
+
+impl Global for CaretsBlink {}
+
+/// The carets' blink: half the system's cycle, steady when the system asks for no blink or while none of our windows
+/// is active (`set_carets_blink`).
+fn caret_blink(cx: &App) -> CursorBlink {
+    let half = platform::caret_blink_cycle() / 2;
+    let on = cx.try_global::<CaretsBlink>().is_some_and(|b| b.0);
+    if half.is_zero() || !on {
+        CursorBlink::steady()
+    } else {
+        CursorBlink::blinking(half)
+    }
+}
+
+/// Carets blink only while one of our windows is active, as in the Slint app; each window with a field tells its
+/// activation here (phase 1: the panel's). A window that isn't active draws no caret anyway, but gpui-component's
+/// blink is a timer that runs while its field has the focus, whatever the window, and only a focus event stops it,
+/// which GPUI hands out in a frame it draws: a hidden window draws none, so its field would blink unseen, waking the
+/// app every half cycle. Steady, no caret keeps a timer.
+pub fn set_carets_blink(cx: &mut App, on: bool) {
+    if cx.try_global::<CaretsBlink>().is_some_and(|b| b.0 == on) {
+        return;
+    }
+    cx.set_global(CaretsBlink(on));
+    let blink = caret_blink(cx);
+    Theme::update(cx, |t| t.cursor_blink = blink);
+}
+
 /// Our color as GPUI's.
 pub fn color(c: Rgba) -> Hsla {
     gpui::Rgba { r: c.r as f32, g: c.g as f32, b: c.b as f32, a: c.a as f32 }.into()
@@ -59,7 +90,7 @@ pub fn install(cx: &mut App, a: &Appearance, system_dark: bool) {
     let tokens = readable::effective(&picked).tokens;
     let alpha = card_alpha(opacity_of(a.opacity), cfg!(windows), platform::reduce_transparency());
     let (ui, mono) = cx.try_global::<Fonts>().map(|f| (f.ui.clone(), f.mono.clone())).unzip();
-    let half = platform::caret_blink_cycle() / 2;
+    let blink = caret_blink(cx);
     let lib_mode = if mode == Mode::Dark { ThemeMode::Dark } else { ThemeMode::Light };
     // A mode change loads the mode's colors, so the palette goes on in a second update.
     Theme::change(lib_mode, None, cx);
@@ -73,7 +104,7 @@ pub fn install(cx: &mut App, a: &Appearance, system_dark: bool) {
         t.font_size = px(FONT_PX);
         t.radius = px(RADIUS_PX);
         t.focus_ring = false;
-        t.cursor_blink = if half.is_zero() { CursorBlink::steady() } else { CursorBlink::blinking(half) };
+        t.cursor_blink = blink;
         t.background = transparent_black();
         t.input = transparent_black();
         t.foreground = color(tokens.fg);
@@ -127,7 +158,6 @@ mod tests {
             let k = cx.global::<ThemeGlobal>().tokens;
             let f = cx.global::<Fonts>();
             let (ui, mono) = (f.ui.clone(), f.mono.clone());
-            let half = platform::caret_blink_cycle() / 2;
             let t = Theme::global(cx);
             assert_eq!(t.foreground, color(k.fg));
             assert_eq!(t.caret, color(k.fg));
@@ -146,8 +176,29 @@ mod tests {
             assert_eq!(t.font_family, ui);
             assert_eq!(t.mono_font_family, mono);
             assert!(!t.focus_ring);
-            let want = if half.is_zero() { CursorBlink::steady() } else { CursorBlink::blinking(half) };
-            assert_eq!(t.cursor_blink, want);
+        });
+    }
+
+    /// Steady until a window of ours is active, then half the system's cycle (steady when the system asks for no
+    /// blink), steady again once none is; a theme installed meanwhile (a system light/dark flip while the panel is
+    /// hidden) keeps it.
+    #[gpui::test]
+    fn carets_blink_only_while_a_window_is_active(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            install(cx, &Appearance::default(), true);
+            let half = platform::caret_blink_cycle() / 2;
+            let on = if half.is_zero() { CursorBlink::steady() } else { CursorBlink::blinking(half) };
+            let blink = |cx: &App| Theme::global(cx).cursor_blink;
+            assert_eq!(blink(cx), CursorBlink::steady(), "before any window is active");
+            set_carets_blink(cx, true);
+            assert_eq!(blink(cx), on);
+            install(cx, &Appearance::default(), false);
+            assert_eq!(blink(cx), on, "a theme change keeps it");
+            set_carets_blink(cx, false);
+            assert_eq!(blink(cx), CursorBlink::steady());
+            install(cx, &Appearance::default(), true);
+            assert_eq!(blink(cx), CursorBlink::steady(), "a theme change keeps it");
         });
     }
 
