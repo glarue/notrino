@@ -27,6 +27,9 @@ use crate::{appstate, logfile, platform, statefile, trace};
 pub const SANDBOX: &str = "NOTRINO_SANDBOX";
 /// The scratch trash folder, inside the sandbox: every trash goes there instead of the OS Trash.
 pub const TRASH_DIR: &str = "NOTRINO_TRASH_DIR";
+/// A hand check's opt-in (`1`): with it, a sandboxed run may use `window_behavior = hide_on_click_away`. Only
+/// `scripts/handcheck.sh` and `scripts/handcheck.ps1` set it; the smoke run and the bench run never do.
+pub const HANDCHECK: &str = "NOTRINO_SANDBOX_HANDCHECK";
 /// The gesture recorder's folder (`motion::record::Recorder::from_env`): inside the sandbox when it is set.
 pub const RECORD_GESTURES: &str = "NOTRINO_RECORD_GESTURES";
 /// The exit code of a refusal (`EX_CONFIG`).
@@ -56,6 +59,8 @@ pub struct Env {
     pub tmp: Option<OsString>,
     /// `NOTRINO_RECORD_GESTURES`, a folder the gesture recorder writes to (empty is off).
     pub record_gestures: Option<OsString>,
+    /// `NOTRINO_SANDBOX_HANDCHECK`: `1` lets the settings hide the panel on click-away (`check_settings`).
+    pub handcheck: Option<OsString>,
 }
 
 /// Every folder the app would use, as it builds them from the env.
@@ -101,7 +106,7 @@ pub fn check(env: &Env, places: &Places, loaded: &(Settings, bool), build: Build
         inside("the last good root", p, &sandbox.dir)?;
     }
     inside("the settings' notes root", &loaded.0.root, &sandbox.dir)?;
-    check_settings(loaded)?;
+    check_settings(loaded, env.handcheck.as_deref() == Some(OsStr::new("1")))?;
     Ok(Verdict::Sandboxed { dir: sandbox.dir, trash_dir: sandbox.trash })
 }
 
@@ -496,6 +501,7 @@ mod windows_rules {
                 tmpdir: Some(sb.join("tmp").into()),
                 tmp: Some(sb.join("tmp").into()),
                 record_gestures: None,
+                handcheck: None,
             };
             let root = fs::canonicalize(root).unwrap();
             Rig { top, me, root, sb, env }
@@ -685,8 +691,10 @@ fn resolve(path: &Path) -> Result<PathBuf, String> {
 }
 
 /// The loaded settings' part of `check`: readable, and nothing that reaches outside the sandbox (a global shortcut,
-/// a screen capture) or hides the panel on a focus blip (which would commit a waiting delete).
-fn check_settings((s, unreadable): &(Settings, bool)) -> Result<(), String> {
+/// a screen capture) or hides the panel on a focus blip (which would commit a waiting delete). The last rule protects
+/// the automated runs (smoke, bench), which no one watches; a hand check is driven by hand and tests exactly that
+/// behavior, so `handcheck` (the `NOTRINO_SANDBOX_HANDCHECK=1` opt-in) lifts it, and only it.
+fn check_settings((s, unreadable): &(Settings, bool), handcheck: bool) -> Result<(), String> {
     let why = if *unreadable {
         "the settings file can't be read (the defaults would turn on the shortcut and screen capture)".to_string()
     } else if !s.hotkey.is_empty() {
@@ -699,7 +707,7 @@ fn check_settings((s, unreadable): &(Settings, bool)) -> Result<(), String> {
         "the settings' screenshot_default is on: a sandboxed run never captures the screen".into()
     } else if s.ocr_enabled {
         "the settings' ocr_enabled is on: a sandboxed run never captures the screen".into()
-    } else if s.window_behavior == WindowBehavior::HideOnClickAway {
+    } else if s.window_behavior == WindowBehavior::HideOnClickAway && !handcheck {
         "the settings' window_behavior is hide_on_click_away: a focus blip would hide the panel".into()
     } else {
         return Ok(());
@@ -768,6 +776,7 @@ fn process_env() -> Env {
         tmpdir: std::env::var_os("TMPDIR"),
         tmp: None,
         record_gestures: std::env::var_os(RECORD_GESTURES),
+        handcheck: std::env::var_os(HANDCHECK),
     }
 }
 
@@ -783,6 +792,7 @@ fn process_env() -> Env {
         tmpdir: std::env::var_os("TEMP"),
         tmp: std::env::var_os("TMP"),
         record_gestures: std::env::var_os(RECORD_GESTURES),
+        handcheck: std::env::var_os(HANDCHECK),
     }
 }
 
@@ -968,6 +978,7 @@ mod tests {
             tmpdir: Some(p.join("tmp").into()),
             tmp: None,
             record_gestures: None,
+            handcheck: None,
         };
         let places = Places {
             config_home: lib.join("Application Support/Notrino"),
@@ -1495,6 +1506,24 @@ mod tests {
     }
 
     #[test]
+    fn a_hand_check_may_hide_on_click_away_and_nothing_else_is_relaxed() {
+        let mut f = fixture();
+        f.loaded.0.window_behavior = WindowBehavior::HideOnClickAway;
+        assert!(f.refused().contains("window_behavior"), "{}", f.refused());
+        f.env.handcheck = Some("1".into());
+        assert!(f.check().is_ok(), "the opt-in allows it: {:?}", f.check());
+        // Only the value 1 counts, and no other rule is relaxed.
+        f.env.handcheck = Some("0".into());
+        assert!(f.refused().contains("window_behavior"), "{}", f.refused());
+        f.env.handcheck = Some("1".into());
+        f.loaded.0.hotkey = "CmdOrCtrl+Shift+Space".into();
+        assert!(f.refused().contains("hotkey"), "{}", f.refused());
+        f.loaded.0.hotkey.clear();
+        f.loaded.0.ocr_enabled = true;
+        assert!(f.refused().contains("ocr_enabled"), "{}", f.refused());
+    }
+
+    #[test]
     fn a_release_build_refuses_either_variable() {
         let f = fixture();
         let release = |env: &Env| check(env, &f.places, &f.loaded, Build::Release);
@@ -1696,6 +1725,7 @@ mod windows_tests {
             tmpdir: Some(p.join("tmp").into()),
             tmp: Some(p.join("tmp").into()),
             record_gestures: None,
+            handcheck: None,
         };
         let places = Places {
             config_home: roaming.join("Notrino"),

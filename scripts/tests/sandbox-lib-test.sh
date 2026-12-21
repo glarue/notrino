@@ -363,6 +363,17 @@ bench_run_gpui() {
   [ $ok -eq 0 ] || show
   return $ok
 }
+# The bench run never gives the app the hand check's opt-in.
+bench_env_lacks_handcheck() {
+  new_case bench_env_lacks_handcheck
+  printf '#!/bin/bash\nenv >"%s"\nexec "%s"\n' "$CTL/env.copy" "$R/scripts/tests/sandbox-fake-app.sh" >"$CTL/env-app"
+  chmod +x "$CTL/env-app"
+  APP_SEAM="$CTL/env-app"
+  EXTRA="ROUNDS=1 SANDBOX_HANDCHECK=1 NOTRINO_SANDBOX_HANDCHECK=1"
+  run bench.sh
+  [ "$RC" -eq 0 ] && [ -s "$CTL/env.copy" ] && grep -q '^NOTRINO_SANDBOX=' "$CTL/env.copy" &&
+    ! grep -q HANDCHECK "$CTL/env.copy" || { show; cat "$CTL/env.copy" 2>/dev/null; return 1; }
+}
 bench_harness_fails() {
   new_case bench_harness_fails
   EXTRA="ROUNDS=2 FAKE_HARNESS_FAIL=measure"
@@ -501,12 +512,15 @@ handcheck_gpui_behavior() {
   local ok=0 st
   new_case handcheck_gpui_behavior
   st="$CTL/settings.copy"
-  printf '#!/bin/bash\ncp "$HOME/Library/Application Support/Notrino/settings.toml" "%s"\nexit 0\n' "$st" >"$CTL/copy-app"
+  printf '#!/bin/bash\ncp "$HOME/Library/Application Support/Notrino/settings.toml" "%s"\nenv >"%s"\nexit 0\n' \
+    "$st" "$CTL/env.copy" >"$CTL/copy-app"
   chmod +x "$CTL/copy-app"
   APP_SEAM="$CTL/copy-app"
   run handcheck.sh gpui --behavior always_on_top
   [ "$RC" -eq 0 ] && none_left && grep -qxF 'window_behavior = "always_on_top"' "$st" &&
     [ "$(grep -c '^window_behavior' "$st")" -eq 1 ] || { echo "always_on_top:"; show; ok=1; }
+  # The hand check, and only it, opts in to hide_on_click_away.
+  grep -qxF 'NOTRINO_SANDBOX_HANDCHECK=1' "$CTL/env.copy" || { echo "no NOTRINO_SANDBOX_HANDCHECK=1 in the app's env"; ok=1; }
   # The rest of the settings are the template's.
   [ "$(grep -v '^\(root\|window_behavior\) = ' "$st")" = "$(grep -v '^\(root\|window_behavior\) = ' "$R/scripts/smoke/settings.toml.in")" ] ||
     { echo "the other settings changed"; ok=1; }
@@ -553,7 +567,7 @@ ps1_settings_match() {
   # Windows PowerShell 5.1 reads a script without a BOM as ANSI: ASCII only.
   [ "$(LC_ALL=C tr -d '\000-\177' <"$ps1" | wc -c | tr -d ' ')" -eq 0 ] || { echo "handcheck.ps1 isn't ASCII"; return 1; }
   grep -qF 'Press Ctrl+Alt+Shift+J to open the panel.' "$ps1" || { echo "no Press line"; return 1; }
-  grep -qF "[string]\$Behavior = 'normal'" "$ps1" && grep -qF '"resize probe: $n runs, $bad not clean"' "$ps1" &&
+  grep -qF "[string]\$Behavior = 'hide_on_click_away'" "$ps1" && grep -qF '"resize probe: $n runs, $bad not clean"' "$ps1" &&
     grep -qF "'--stack', 'gpui'" "$ps1" || { echo "handcheck.ps1 lost -Behavior, the probe line or the -Bench call"; return 1; }
 }
 
@@ -565,6 +579,7 @@ check "remove: sandbox_remove deletes the sandbox" remove
 check "launch_env: the app gets only the sandbox's env" launch_env
 check "bench_run: a round with the fakes leaves no sandbox and no app" bench_run
 check "bench_run_gpui: APPS=\"slint gpui\" measures each app once per round" bench_run_gpui
+check "bench_env_lacks_handcheck: the bench run never opts in to hide_on_click_away" bench_env_lacks_handcheck
 check "bench_harness_fails: a failed round stops the run and cleans up" bench_harness_fails
 check "bench_refuses_running: no run while an app from target/bench runs" bench_refuses_running
 check "seam_refuses_binary: NOTRINO_BENCH_APP must be a script" seam_refuses_binary

@@ -7,8 +7,8 @@
 # TEMP, TMP or LOCALAPPDATA say): the bench build's guard takes a sandbox only there. It holds
 # home\AppData\Roaming\Notrino\settings.toml (no shortcut, no capture, the notes root inside), tmp, trash and notes.
 # -Exe gets NOTRINO_HOME, TEMP, TMP, NOTRINO_TRACE=1, NOTRINO_SANDBOX and NOTRINO_TRASH_DIR, set for that process only.
-# -Behavior is the settings' window_behavior (default normal: the sandbox guard refuses hide_on_click_away, because a
-# focus blip would hide the panel, so the app says so and quits when it is asked for).
+# -Behavior is the settings' window_behavior (default hide_on_click_away, Windows' default; the app gets
+# NOTRINO_SANDBOX_HANDCHECK=1, which lets its sandbox guard take that value).
 # When the app has quit, the resize probe's result (Ctrl+Shift+G in the app) is read from its trace and printed.
 # -Bench replaces the wait: per round, in a fresh sandbox, it starts -Exe, runs notrino-bench.exe on that pid (-Cycles
 # show, type and hide cycles, then the idle windows), stops that pid and removes the sandbox; then notrino-bench.exe
@@ -22,7 +22,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [ValidateRange(0, 1000000)][int]$Notes = 2000,
     [switch]$Keep,
-    [ValidateSet('hide_on_click_away', 'normal', 'always_on_top')][string]$Behavior = 'normal',
+    [ValidateSet('hide_on_click_away', 'normal', 'always_on_top')][string]$Behavior = 'hide_on_click_away',
     [switch]$Bench,
     [ValidateRange(1, 100)][int]$Rounds = 3,
     [ValidateRange(1, 1000)][int]$Cycles = 20
@@ -137,6 +137,7 @@ function Start-App($sb) {
         NOTRINO_TRACE     = '1'
         NOTRINO_SANDBOX   = $sb.S
         NOTRINO_TRASH_DIR = $sb.Trash
+        NOTRINO_SANDBOX_HANDCHECK = '1'
     }
     foreach ($k in $vars.Keys) { $psi.EnvironmentVariables[$k] = $vars[$k] }
     return [System.Diagnostics.Process]::Start($psi)
@@ -178,9 +179,11 @@ function Write-Both([string]$Text, [string]$Txt) {
     Add-Content -LiteralPath $Txt -Value $Text -Encoding UTF8
 }
 
-# Runs notrino-bench.exe with its output on screen and in $Txt (its errors go to the screen only). Returns its exit code.
+# Runs notrino-bench.exe with its output and its errors on screen and in $Txt. Returns its exit code. Continue, so that
+# Windows PowerShell 5.1 doesn't stop at the first line the exe writes to stderr.
 function Invoke-Bench([string]$Txt, [string[]]$BenchArgs) {
-    & $benchExe @BenchArgs | ForEach-Object { Write-Both "$_" $Txt }
+    $ErrorActionPreference = 'Continue'
+    & $benchExe @BenchArgs 2>&1 | ForEach-Object { Write-Both "$_" $Txt }
     return $LASTEXITCODE
 }
 

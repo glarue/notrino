@@ -34,8 +34,9 @@ anything else is left alone, and the script says so.
 ```zsh
 scripts/handcheck.sh [slint|gpui] [--keep] [--behavior normal|hide_on_click_away|always_on_top]
 ```
-`--behavior` sets the sandbox settings' `window_behavior` (default `normal`, the template's). The app's sandbox guard
-refuses `hide_on_click_away` (a focus blip would hide the panel), so that value makes the app say so and quit.
+`--behavior` sets the sandbox settings' `window_behavior` (default `normal`, the template's). The sandbox guard refuses
+`hide_on_click_away` (a focus blip would hide the panel and commit a waiting delete) unless the app's env has
+`NOTRINO_SANDBOX_HANDCHECK=1`, which only the two hand-check launchers set; the smoke run and the bench run never do.
 
 It builds the bench build, makes a sandbox with 2000 seeded notes, launches the app and prints
 `Press Ctrl+Opt+Cmd+J to open the panel. Quit Nōtrino from its menu-bar icon to finish.` When the app quits, the
@@ -60,12 +61,13 @@ and `notes`. The app gets `NOTRINO_HOME` (which stands in for the home folder on
 `NOTRINO_TRACE=1`, `NOTRINO_SANDBOX` and `NOTRINO_TRASH_DIR` for its own process only. Press Ctrl+Alt+Shift+J to
 open the panel and quit Nōtrino from its tray icon to finish; the sandbox is removed then (kept with `-Keep`). Ctrl+Shift+G
 runs the resize probe; when the app has quit, the script prints `resize probe: <n> runs, <m> not clean` from the trace.
-`-Behavior` sets the settings' `window_behavior` (default `normal`: the sandbox guard refuses `hide_on_click_away`).
+`-Behavior` sets the settings' `window_behavior` (default `hide_on_click_away`, Windows' default; the script gives the
+app `NOTRINO_SANDBOX_HANDCHECK=1`, which the sandbox guard needs to take that value).
 
 `-Bench` replaces the wait with the bench run: per round, in a fresh sandbox, it starts the app, runs
 `notrino-bench.exe --stack gpui --log <trace> --pid <pid> --results results.jsonl --cycles <Cycles> --run-id <id> --round <n>`,
 stops that pid and removes the sandbox; then `notrino-bench.exe --summary`. `results.jsonl` and `results-<id>.txt` (the
-run's output, errors excepted) land beside the script. Don't touch the keyboard or mouse until SUMMARY appears.
+run's output and errors) land beside the script. Don't touch the keyboard or mouse until SUMMARY appears.
 
 ## The bench run (macOS)
 ```zsh

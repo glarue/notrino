@@ -22,12 +22,11 @@ can't reach your notes, your settings or your Recycle Bin, and the script remove
 - **Typing, tags, Browse, Settings:** use the panel as you would. Note anything that looks wrong or feels slow.
 - **Resize probe:** Ctrl+Shift+G, with the panel open. It resizes the panel through a few sizes and records whether the
   window followed cleanly. When the app has quit the script prints `resize probe: <n> runs, <m> not clean`.
-- **Window behavior:** `-Behavior normal` (the default), `always_on_top`, or `hide_on_click_away`:
+- **Window behavior:** `-Behavior hide_on_click_away` (the default, as on a fresh install), `normal` or `always_on_top`:
   ```powershell
   powershell -ExecutionPolicy Bypass -File handcheck.ps1 -Exe .\notrino-gpui.exe -Behavior always_on_top
   ```
-  The sandbox guard refuses `hide_on_click_away` (a focus blip would hide the panel), so the app says so and quits at
-  once when you ask for it.
+  With `hide_on_click_away`, clicking away from the panel hides it; try that with a note open.
 - `-Keep` leaves the sandbox (notes, settings, trace, output) and prints its folder; delete the folder when you're done.
   `-Notes 500` seeds fewer notes.
 
