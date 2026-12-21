@@ -19,7 +19,8 @@ can't reach your notes, your settings or your Recycle Bin, and the script remove
 - **Open the panel:** Ctrl+Alt+Shift+J (the sandbox registers no other shortcut).
 - **Tray:** the Nōtrino icon sits in the notification area (you may need to open the hidden icons with the up arrow).
   Its menu has Quit; quitting is how you finish. The script then removes the sandbox.
-- **Typing, tags, Browse, Settings:** use the panel as you would. Note anything that looks wrong or feels slow.
+- **Typing:** use the panel as you would. Note anything that looks wrong or feels slow. The GPUI build is so far a
+  plain text field (no tags, Browse or Settings yet); with the Slint build, try those too.
 - **Resize probe:** Ctrl+Shift+G, with the panel open. Each press grows the panel and the next shrinks it back, and each
   records whether the window followed cleanly: press it a few times. When the app has quit the script prints `resize probe: <n> runs, <m> not clean`.
 - **Window behavior:** `-Behavior hide_on_click_away` (the default, as on a fresh install), `normal` or `always_on_top`:
