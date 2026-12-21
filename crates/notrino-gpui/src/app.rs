@@ -154,11 +154,11 @@ fn raw_handle(p: &Panel, cx: &mut AsyncApp) -> Option<raw_window_handle::RawWind
 /// The panel's native host. Its raw handle is taken inside an update; `PanelHost::attach` runs outside it (AppKit calls
 /// back into GPUI's window while it is restyled), as do the focus observers it gets. They send straight to the queue
 /// (`Queue::push` takes an input raised while another is handled, as an order-out's resign, after it). None, logged,
-/// when GPUI's window gives no handle.
+/// when GPUI's window gives no handle or the host can't attach to it.
 #[cfg(target_os = "macos")]
 fn attach(p: &Panel, behavior: notrino_core::WindowBehavior, push: &Push, cx: &mut AsyncApp) -> Option<Rc<PanelHost>> {
     let handle = raw_handle(p, cx)?;
-    let host = Rc::new(PanelHost::attach(handle, behavior));
+    let host = Rc::new(PanelHost::attach(handle, behavior)?);
     let (resign, key) = (push.clone(), push.clone());
     host.observe_focus(move || send(&resign, Input::ResignActive), move || send(&key, Input::BecameKey));
     Some(host)
@@ -167,11 +167,11 @@ fn attach(p: &Panel, behavior: notrino_core::WindowBehavior, push: &Push, cx: &m
 /// The panel's native host. Its raw handle is taken inside an update; `PanelHost::attach` restyles the window outside
 /// it (Win32 sends GPUI's window procedure the style and frame changes synchronously). Then pick 2: the window's
 /// activation, which GPUI observes, tells the queue of a click-away and of the keyboard coming back
-/// (`observe_activation`). None, logged, when GPUI's window gives no handle.
+/// (`observe_activation`). None, logged, when GPUI's window gives no handle or the host can't attach to it.
 #[cfg(windows)]
 fn attach(p: &Panel, behavior: notrino_core::WindowBehavior, push: &Push, cx: &mut AsyncApp) -> Option<Rc<PanelHost>> {
     let handle = raw_handle(p, cx)?;
-    let host = Rc::new(PanelHost::attach(handle, behavior));
+    let host = Rc::new(PanelHost::attach(handle, behavior)?);
     let (view, push) = (p.view.clone(), push.clone());
     if let Err(e) = p.window.update(cx, |_, window, cx| view.update(cx, |_, cx| observe_activation(window, cx, push))) {
         log::error!("the panel's window can't be observed: {e:#}; no click-away reaches the shell");

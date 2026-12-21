@@ -235,15 +235,19 @@ mod native {
         /// (`restyle`), a pop-up with no frame (`make_popup`), in the behavior's band (`set_behavior`). It stays hidden;
         /// nothing calls GPUI's `activate()`. Once, outside any GPUI update, with the window's raw handle
         /// (`RawWindowHandle::Win32`).
-        pub fn attach(handle: RawWindowHandle, b: WindowBehavior) -> PanelHost {
-            let RawWindowHandle::Win32(h) = handle else { panic!("the panel's window isn't a Win32 window") };
+        /// None, logged, when the handle isn't a Win32 window (the launch then runs without a panel).
+        pub fn attach(handle: RawWindowHandle, b: WindowBehavior) -> Option<PanelHost> {
+            let RawWindowHandle::Win32(h) = handle else {
+                log::error!("the panel's window isn't a Win32 window: no native panel");
+                return None;
+            };
             let hwnd = h.hwnd.get() as HWND;
             restyle(hwnd);
             make_popup(hwnd);
             let host = PanelHost { hwnd, prev: Cell::new(null_mut()), handed_back: Cell::new(false) };
             host.set_behavior(b);
             dlog!("panel attached: style {:#x}, ex-style {:#x}, rect {:?}", style_of(hwnd), ex_style_of(hwnd), window_rect(hwnd));
-            host
+            Some(host)
         }
 
         /// Remembers the foreground window unless it is the panel; a new record undoes the last hide's hand-back.
@@ -407,6 +411,15 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn attach_to_a_handle_of_the_wrong_kind_is_none() {
+        use raw_window_handle::{AppKitWindowHandle, RawWindowHandle};
+        let view = std::ptr::NonNull::<std::ffi::c_void>::dangling();
+        let h = RawWindowHandle::AppKit(AppKitWindowHandle::new(view));
+        assert!(PanelHost::attach(h, notrino_core::WindowBehavior::default()).is_none());
+    }
 
     #[test]
     fn the_popup_style_has_no_caption_or_frame() {

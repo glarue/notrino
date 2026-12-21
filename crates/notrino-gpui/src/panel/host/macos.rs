@@ -191,19 +191,32 @@ impl PanelHost {
     /// Restyles GPUI's hidden pop-up into the panel (`make_panel`, the behavior's level), gives GPUI's view the
     /// keyboard again, and orders the window out. Once, outside any GPUI update, with the window's raw handle (GPUI's
     /// view: `HasWindowHandle` gives `RawWindowHandle::AppKit`).
-    pub fn attach(handle: RawWindowHandle, b: WindowBehavior) -> PanelHost {
-        let mtm = MainThreadMarker::new().expect("PanelHost::attach must run on the main thread");
-        let RawWindowHandle::AppKit(h) = handle else { panic!("the panel's window isn't an AppKit window") };
+    /// None, logged, when the handle isn't a live AppKit view in a window (the launch then runs without a panel).
+    pub fn attach(handle: RawWindowHandle, b: WindowBehavior) -> Option<PanelHost> {
+        let RawWindowHandle::AppKit(h) = handle else {
+            log::error!("the panel's window isn't an AppKit window: no native panel");
+            return None;
+        };
+        let Some(mtm) = MainThreadMarker::new() else {
+            log::error!("the panel's host must attach on the main thread: no native panel");
+            return None;
+        };
         // SAFETY: GPUI's handle is its live view (an NSView subclass), kept by its window for the window's life.
-        let view = unsafe { Retained::retain(h.ns_view.as_ptr().cast::<NSView>()) }.expect("GPUI's view");
-        let win = view.window().expect("GPUI's view is in its window");
+        let Some(view) = (unsafe { Retained::retain(h.ns_view.as_ptr().cast::<NSView>()) }) else {
+            log::error!("the panel's window has no view: no native panel");
+            return None;
+        };
+        let Some(win) = view.window() else {
+            log::error!("the panel's view is in no window: no native panel");
+            return None;
+        };
         make_panel(&win);
         apply_level(&win, b);
         // A style-mask change makes AppKit drop the first responder. Without GPUI's view there, key-downs still reach
         // GPUI (`performKeyEquivalent:`), but no text input context is active and typed text is lost.
         win.makeFirstResponder(Some(&view));
         win.orderOut(None);
-        PanelHost { win, view, mtm, focus: RefCell::default(), blur: RefCell::new(None), card: Cell::new(None) }
+        Some(PanelHost { win, view, mtm, focus: RefCell::default(), blur: RefCell::new(None), card: Cell::new(None) })
     }
 
     /// Calls `on_resign` when the panel stops being key or the app resigns active, and `on_key` when the panel becomes
@@ -352,6 +365,13 @@ impl PanelOps for PanelHost {
 mod tests {
     use super::*;
     use notrino_app::placement::Rect;
+
+    #[test]
+    fn attach_to_a_handle_of_the_wrong_kind_is_none() {
+        use raw_window_handle::Win32WindowHandle;
+        let h = Win32WindowHandle::new(std::num::NonZeroIsize::new(1).unwrap());
+        assert!(PanelHost::attach(RawWindowHandle::Win32(h), notrino_core::WindowBehavior::default()).is_none());
+    }
 
     #[test]
     fn blur_frame_in_a_flipped_view_is_the_card_rect() {
