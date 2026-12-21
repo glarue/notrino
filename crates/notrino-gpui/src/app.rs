@@ -133,34 +133,71 @@ fn launch(st: Arc<AppState>, cx: &mut App) {
     .detach();
 }
 
+/// The panel window's raw handle, taken inside an update (the native host's `attach` runs after it returns). None,
+/// logged, when GPUI's window gives none.
+#[cfg(any(target_os = "macos", windows))]
+fn raw_handle(p: &Panel, cx: &mut AsyncApp) -> Option<raw_window_handle::RawWindowHandle> {
+    use raw_window_handle::HasWindowHandle;
+    match p.window.update(cx, |_, window, _| HasWindowHandle::window_handle(window).map(|h| h.as_raw())) {
+        Ok(Ok(h)) => Some(h),
+        Ok(Err(e)) => {
+            log::error!("the panel's window gave no native handle: {e}");
+            None
+        }
+        Err(e) => {
+            log::error!("the panel's window gave no native handle: {e:#}");
+            None
+        }
+    }
+}
+
 /// The panel's native host. Its raw handle is taken inside an update; `PanelHost::attach` runs outside it (AppKit calls
 /// back into GPUI's window while it is restyled), as do the focus observers it gets. They send straight to the queue
 /// (`Queue::push` takes an input raised while another is handled, as an order-out's resign, after it). None, logged,
 /// when GPUI's window gives no handle.
 #[cfg(target_os = "macos")]
 fn attach(p: &Panel, behavior: notrino_core::WindowBehavior, push: &Push, cx: &mut AsyncApp) -> Option<Rc<PanelHost>> {
-    use raw_window_handle::HasWindowHandle;
-    let handle = match p.window.update(cx, |_, window, _| HasWindowHandle::window_handle(window).map(|h| h.as_raw())) {
-        Ok(Ok(h)) => h,
-        Ok(Err(e)) => {
-            log::error!("the panel's window gave no native handle: {e}");
-            return None;
-        }
-        Err(e) => {
-            log::error!("the panel's window gave no native handle: {e:#}");
-            return None;
-        }
-    };
+    let handle = raw_handle(p, cx)?;
     let host = Rc::new(PanelHost::attach(handle, behavior));
     let (resign, key) = (push.clone(), push.clone());
     host.observe_focus(move || send(&resign, Input::ResignActive), move || send(&key, Input::BecameKey));
     Some(host)
 }
 
-/// No native host off the Mac yet: `PanelHost` is `NullPanel` there.
-#[cfg(not(target_os = "macos"))]
+/// The panel's native host. Its raw handle is taken inside an update; `PanelHost::attach` restyles the window outside
+/// it (Win32 sends GPUI's window procedure the style and frame changes synchronously). Then pick 2: the window's
+/// activation, which GPUI observes, tells the queue of a click-away and of the keyboard coming back
+/// (`observe_activation`). None, logged, when GPUI's window gives no handle.
+#[cfg(windows)]
+fn attach(p: &Panel, behavior: notrino_core::WindowBehavior, push: &Push, cx: &mut AsyncApp) -> Option<Rc<PanelHost>> {
+    let handle = raw_handle(p, cx)?;
+    let host = Rc::new(PanelHost::attach(handle, behavior));
+    let (view, push) = (p.view.clone(), push.clone());
+    if let Err(e) = p.window.update(cx, |_, window, cx| view.update(cx, |_, cx| observe_activation(window, cx, push))) {
+        log::error!("the panel's window can't be observed: {e:#}; no click-away reaches the shell");
+    }
+    Some(host)
+}
+
+/// No native host on this system: `PanelHost` is `NullPanel` here.
+#[cfg(not(any(target_os = "macos", windows)))]
 fn attach(_: &Panel, _: notrino_core::WindowBehavior, _: &Push, _: &mut AsyncApp) -> Option<Rc<PanelHost>> {
     Some(Rc::new(PanelHost::default()))
+}
+
+/// Pick 2 on Windows, where a window that takes the keyboard is the active one: the window turning inactive (a
+/// click-away, Alt+Tab, a hide that hands the foreground back) tells the queue `ResignActive`, turning active (a
+/// show, a raise, a click on it) `BecameKey`; the shared `Shell` does what the Window behavior setting says. GPUI calls
+/// the observer inside its update, so each goes on the job task's next turn (`defer_native`): the queue's handling
+/// makes native calls. Kept for the window's life (the view's).
+#[cfg(any(windows, test))]
+fn observe_activation<V: 'static>(window: &mut gpui::Window, cx: &mut gpui::Context<V>, push: Push) {
+    cx.observe_window_activation(window, move |_, window, _| {
+        let i = if window.is_window_active() { Input::BecameKey } else { Input::ResignActive };
+        let push = push.clone();
+        dispatch::defer_native(move || send(&push, i));
+    })
+    .detach();
 }
 
 /// The Slint app's `backdrop_for`: a blur below the card's full opacity, in the palette's polarity; none at full
@@ -220,7 +257,7 @@ fn rest<P: PanelOps + 'static, U: PanelUi + 'static>(
         native,
         ui,
         update.clone(),
-        Box::new(|| (platform::displays(), platform::cursor())),
+        Box::new(crate::panel::host::screens),
         quit,
     );
     let queue = Queue::new(Shell::new(settings.window_behavior), host, |h| h.finish_quit());
@@ -303,6 +340,9 @@ fn rest<P: PanelOps + 'static, U: PanelUi + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testrig;
+    use gpui::{div, Context, IntoElement, Render, TestAppContext, Window};
+    use std::cell::RefCell;
 
     /// As the Slint app: a blur under the card below full opacity, in the palette's polarity; none at 100.
     #[test]
@@ -310,5 +350,41 @@ mod tests {
         assert_eq!(backdrop_for(0.8, true), Backdrop::Blur { dark: true });
         assert_eq!(backdrop_for(0.5, false), Backdrop::Blur { dark: false });
         assert_eq!(backdrop_for(1.0, true), Backdrop::None);
+    }
+
+    struct Blank;
+
+    impl Render for Blank {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+
+    /// Pick 2 on Windows: the panel window turning inactive reaches the queue as ResignActive, turning active as
+    /// BecameKey, each on the job task's turn (`run_deferred`), never inside the GPUI update that observed it.
+    #[gpui::test]
+    fn the_windows_activation_reaches_the_queue_after_the_update(cx: &mut TestAppContext) {
+        let (view, cx) = testrig::open(cx, |_, _| Blank);
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let push = Push::default();
+        let g = got.clone();
+        let _ = push.set(Box::new(move |i| g.borrow_mut().push(i)));
+        cx.update(|window, cx| view.update(cx, |_, cx| observe_activation(window, cx, push.clone())));
+        cx.run_until_parked();
+        dispatch::run_deferred();
+        assert!(got.borrow().is_empty(), "{:?}", got.borrow());
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.is_window_active()));
+        assert!(got.borrow().is_empty(), "nothing inside the update: {:?}", got.borrow());
+        dispatch::run_deferred();
+        assert_eq!(*got.borrow(), [Input::BecameKey]);
+
+        cx.deactivate_window();
+        assert!(!cx.update(|window, _| window.is_window_active()));
+        assert_eq!(*got.borrow(), [Input::BecameKey], "nothing inside the update");
+        dispatch::run_deferred();
+        assert_eq!(*got.borrow(), [Input::BecameKey, Input::ResignActive]);
     }
 }

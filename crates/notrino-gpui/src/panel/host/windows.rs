@@ -1,0 +1,464 @@
+//! Windows' panel host: restyles GPUI's hidden pop-up into the panel, and carries out the shell host's calls on it
+//! (`PanelOps`). From the bench's shared Win32 host (which passed the Windows hand checklist), with the review's picks:
+//! a frameless tool window with no taskbar button, square corners and no shadow (pick 14), opaque (pick 13: no blur
+//! behind the card). Windows has no non-activating panel, so a show takes the foreground and the keyboard, and a hide
+//! hands them back.
+//!
+//! GPUI's pop-up (gpui_platform_windows 0.3.0) is `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` with style 0, to which Windows
+//! adds a caption; GPUI hides it by keeping the top edge in `WM_NCCALCSIZE`, but DWM still draws a frame (the white
+//! lines at the top corners and the ghost at the bottom on the bench). `WS_POPUP` leaves no frame at all: the window
+//! rect is the client rect. Created hidden, the window keeps Windows' default size until GPUI's `activate()` places
+//! it, which is never called here (it also injects a fake Alt press): `show_at` places and sizes it.
+//!
+//! Units: every rect in and out is in placement units (`win_units`: each edge × 96 / the monitor's dpi, GPUI's
+//! logical pixels); Win32 takes physical pixels, converted on one monitor (`px_on`, `units_on`).
+//!
+//! Main thread, and outside any GPUI update: Win32 sends the window's messages (activation, size, DPI) to GPUI's
+//! window procedure synchronously, and GPUI updates the app there.
+//!
+//! The styles and the units are pure and tested on every system; the Win32 calls (`native`) build only on Windows.
+use notrino_app::placement::{Display, Rect};
+use notrino_app::platform::win_units::{cursor_first, display_of, point_units, to_px, Monitor};
+
+#[cfg(windows)]
+pub use native::{screens, PanelHost};
+
+/// Win32's style bits (WinUser.h), copied so the pure functions build and test everywhere (Windows checks them
+/// against windows-sys's at compile time).
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+const WS_EX_TOPMOST: u32 = 0x0000_0008;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+/// 100 %: Windows' base DPI.
+const BASE_DPI: u32 = 96;
+
+#[cfg(windows)]
+const _: () = {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    assert!(WS_POPUP == wm::WS_POPUP && WS_OVERLAPPEDWINDOW == wm::WS_OVERLAPPEDWINDOW);
+    assert!(WS_EX_TOPMOST == wm::WS_EX_TOPMOST && WS_EX_TOOLWINDOW == wm::WS_EX_TOOLWINDOW && WS_EX_APPWINDOW == wm::WS_EX_APPWINDOW);
+};
+
+/// The window style with the caption and frame (`WS_OVERLAPPEDWINDOW`'s bits) swapped for a pop-up's.
+pub fn popup_style(style: u32) -> u32 {
+    (style & !WS_OVERLAPPEDWINDOW) | WS_POPUP
+}
+
+/// The ex-style of a tool window (no taskbar button, not in Alt+Tab) that is topmost only when `floating`.
+pub fn ex_style(ex: u32, floating: bool) -> u32 {
+    let tool = (ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+    if floating {
+        tool | WS_EX_TOPMOST
+    } else {
+        tool & !WS_EX_TOPMOST
+    }
+}
+
+/// `frame`, in the placement units of monitor `m`, in physical pixels [x, y, w, h]: its offset from the monitor's
+/// placement origin (`display_of`), scaled by `to_px`, from the monitor's pixel origin. (Scaling the frame's own x and y
+/// would miss by the rounding of the monitor's origin.)
+pub fn px_on(frame: Rect, m: &Monitor) -> [i32; 4] {
+    let origin = display_of(m).full;
+    let [dx, dy, w, h] = to_px(Rect { x: frame.x - origin.x, y: frame.y - origin.y, ..frame }, m.dpi);
+    [m.full[0] + dx, m.full[1] + dy, w, h]
+}
+
+/// A window rect in physical pixels [left, top, right, bottom] on monitor `m`, in that monitor's placement units:
+/// `px_on`'s inverse, each length × 96 / dpi rounded to nearest, so a frame shown with `px_on` reads back as itself
+/// (at 100 % and up).
+pub fn units_on(r: [i32; 4], m: &Monitor) -> Rect {
+    let origin = display_of(m).full;
+    let dpi = f64::from(if m.dpi == 0 { BASE_DPI } else { m.dpi });
+    let u = |v: i32| (f64::from(v) * f64::from(BASE_DPI) / dpi).round() as i32;
+    let [left, top, right, bottom] = r;
+    Rect { x: origin.x + u(left - m.full[0]), y: origin.y + u(top - m.full[1]), w: u(right - left), h: u(bottom - top) }
+}
+
+/// The displays (`display_of`) and the cursor (`point_units`) from one cursor reading, `cursor_px` in physical pixels:
+/// the monitor that holds it first (`cursor_first`), so the display a show is placed on is the one the cursor's units
+/// were taken on. Without a reading, the monitors as they came and no cursor.
+pub fn screens_at(monitors: Vec<Monitor>, cursor_px: Option<(i32, i32)>) -> (Vec<Display>, Option<(f64, f64)>) {
+    let Some(p) = cursor_px else { return (monitors.iter().map(display_of).collect(), None) };
+    let monitors = cursor_first(monitors, p);
+    let cursor = monitors.first().map(|m| point_units(m, p));
+    (monitors.iter().map(display_of).collect(), cursor)
+}
+
+#[cfg(windows)]
+mod native {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    use notrino_app::dlog;
+    use notrino_app::placement::{Display, Rect};
+    use notrino_app::platform::win_units::Monitor;
+    use notrino_app::platform::Backdrop;
+    use notrino_app::window::{self, DockPolicy, Level};
+    use notrino_core::WindowBehavior;
+    use raw_window_handle::RawWindowHandle;
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOP,
+        HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    };
+
+    use super::{ex_style, popup_style, px_on, screens_at, units_on, BASE_DPI, WS_EX_TOPMOST};
+    use crate::panel::ops::PanelOps;
+
+    /// The panel's window, the window that had the foreground before a show, and whether a hide handed it back.
+    pub struct PanelHost {
+        hwnd: HWND,
+        /// The foreground window before the latest show or `record_front`, when it wasn't the panel.
+        prev: Cell<HWND>,
+        /// The latest hide handed the foreground back to `prev`: `restore_front` has nothing to do.
+        handed_back: Cell<bool>,
+    }
+
+    /// The displays and the cursor for a show, from one cursor reading (`screens_at`). `monitors()` reads the cursor
+    /// too, for its own order; the order is set again here by this reading, so the list and the cursor agree.
+    pub fn screens() -> (Vec<Display>, Option<(f64, f64)>) {
+        screens_at(notrino_app::platform::windows::monitors(), cursor_px())
+    }
+
+    /// The mouse position in physical pixels (`GetCursorPos`); `None` when Windows won't say.
+    fn cursor_px() -> Option<(i32, i32)> {
+        let mut p = POINT { x: 0, y: 0 };
+        // SAFETY: a POINT for the call to fill.
+        let ok = unsafe { GetCursorPos(&mut p) } != 0;
+        ok.then_some((p.x, p.y))
+    }
+
+    fn style_of(hwnd: HWND) -> u32 {
+        // SAFETY: GPUI's live window, on its thread. A style is 32 bits.
+        unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 }
+    }
+
+    fn ex_style_of(hwnd: HWND) -> u32 {
+        // SAFETY: as `style_of`.
+        unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 }
+    }
+
+    /// The window rect in physical pixels [left, top, right, bottom].
+    fn window_rect(hwnd: HWND) -> [i32; 4] {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        // SAFETY: a RECT for the call to fill.
+        unsafe { GetWindowRect(hwnd, &mut r) };
+        [r.left, r.top, r.right, r.bottom]
+    }
+
+    /// One 4-byte DWM attribute. Windows 10 has neither of the panel's and refuses them (logged at debug).
+    fn dwm_set<T>(hwnd: HWND, attribute: i32, value: &T) {
+        let (ptr, size) = ((value as *const T).cast::<c_void>(), std::mem::size_of::<T>() as u32);
+        // SAFETY: `ptr` is the attribute's value, `size` bytes, alive for the call.
+        let hr = unsafe { DwmSetWindowAttribute(hwnd, attribute as u32, ptr, size) };
+        if hr != 0 {
+            dlog!("DwmSetWindowAttribute({attribute}) refused: {hr:#x}");
+        }
+    }
+
+    /// The tool-window bits (`ex_style`), DWM's corners square and its border none. The topmost bit is left as it is:
+    /// only `SetWindowPos` moves a window between the topmost band and the rest (`apply_level`).
+    fn restyle(hwnd: HWND) {
+        let ex = ex_style_of(hwnd);
+        let new = ex_style(ex, (ex & WS_EX_TOPMOST) != 0);
+        if new != ex {
+            // SAFETY: GPUI's live window, on its thread.
+            unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new as isize) };
+        }
+        dwm_set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DONOTROUND);
+        dwm_set(hwnd, DWMWA_BORDER_COLOR, &DWMWA_COLOR_NONE);
+    }
+
+    /// `WS_POPUP` for the caption and frame (`popup_style`), then `SWP_FRAMECHANGED` so Windows takes the frame away
+    /// now: no white lines at the top corners, no ghost of the frame, no shadow (pick 14).
+    fn make_popup(hwnd: HWND) {
+        let style = popup_style(style_of(hwnd));
+        // SAFETY: GPUI's live window, on its thread; nothing moves, sizes, activates or changes z-order.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
+            SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+
+    /// The window behavior's band: topmost only when floating (GPUI's pop-up starts topmost), without moving or
+    /// activating the window. A window whose ex-style then isn't `ex_style`'s is logged.
+    fn apply_level(hwnd: HWND, b: WindowBehavior) {
+        let floating = window::level(b) == Level::Floating;
+        let after = if floating { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        // SAFETY: GPUI's live window, on its thread.
+        unsafe { SetWindowPos(hwnd, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
+        let ex = ex_style_of(hwnd);
+        if ex != ex_style(ex, floating) {
+            log::warn!("panel: ex-style {ex:#x} for {b:?}, wanted {:#x}", ex_style(ex, floating));
+        }
+    }
+
+    /// `SetForegroundWindow(hwnd)`, and once more with this thread's input attached to the foreground window's thread
+    /// when Windows refuses the first (the foreground lock). True when `hwnd` is the foreground window after.
+    fn bring_forward(hwnd: HWND) -> bool {
+        // SAFETY: plain Win32 calls on window handles and thread ids; a gone window makes them fail, nothing more. The
+        // input attachment is undone before returning.
+        unsafe {
+            if SetForegroundWindow(hwnd) == 0 {
+                let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
+                let me = GetCurrentThreadId();
+                let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, 1) != 0;
+                SetForegroundWindow(hwnd);
+                if attached {
+                    AttachThreadInput(me, fg_thread, 0);
+                }
+            }
+            GetForegroundWindow() == hwnd
+        }
+    }
+
+    impl PanelHost {
+        /// Restyles GPUI's hidden pop-up into the panel: a tool window with square corners and no DWM border
+        /// (`restyle`), a pop-up with no frame (`make_popup`), in the behavior's band (`set_behavior`). It stays hidden;
+        /// nothing calls GPUI's `activate()`. Once, outside any GPUI update, with the window's raw handle
+        /// (`RawWindowHandle::Win32`).
+        pub fn attach(handle: RawWindowHandle, b: WindowBehavior) -> PanelHost {
+            let RawWindowHandle::Win32(h) = handle else { panic!("the panel's window isn't a Win32 window") };
+            let hwnd = h.hwnd.get() as HWND;
+            restyle(hwnd);
+            make_popup(hwnd);
+            let host = PanelHost { hwnd, prev: Cell::new(null_mut()), handed_back: Cell::new(false) };
+            host.set_behavior(b);
+            dlog!("panel attached: style {:#x}, ex-style {:#x}, rect {:?}", style_of(hwnd), ex_style_of(hwnd), window_rect(hwnd));
+            host
+        }
+
+        /// Remembers the foreground window unless it is the panel; a new record undoes the last hide's hand-back.
+        fn remember_front(&self) {
+            // SAFETY: a plain query.
+            let fg = unsafe { GetForegroundWindow() };
+            if !fg.is_null() && fg != self.hwnd {
+                self.prev.set(fg);
+            }
+            self.handed_back.set(false);
+        }
+
+        /// The keyboard to the panel: the foreground (`bring_forward`) and the focus. Logged when Windows refused the
+        /// foreground: typing then goes elsewhere.
+        fn take_keyboard(&self, what: &str) {
+            let foreground = bring_forward(self.hwnd);
+            // SAFETY: GPUI's live window, on its thread.
+            unsafe { SetFocus(self.hwnd) };
+            if !foreground {
+                log::warn!("panel: {what} didn't get the foreground (Windows refused it): typing goes to the window in front");
+            }
+        }
+
+        /// The window's DPI at the virtual desktop's origin: units with no monitor's offset, when no monitor is known.
+        fn no_monitor(&self) -> Monitor {
+            // SAFETY: a plain query; 0 for a gone window, which `win_units` reads as 100 %.
+            let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+            Monitor { id: String::new(), full: [0; 4], work: [0; 4], dpi }
+        }
+
+        /// The monitor the window is on (`MonitorFromWindow`: the one it overlaps most, else the nearest): its pixel
+        /// rects and effective DPI.
+        fn monitor(&self) -> Monitor {
+            const NONE: RECT = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, rcMonitor: NONE, rcWork: NONE, dwFlags: 0 };
+            let (mut dpi, mut dpi_y) = (0u32, 0u32);
+            // SAFETY: GPUI's live window; a MONITORINFO with its size set and two u32s, alive for the calls.
+            let (read, dpi_read) = unsafe {
+                let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let read = !mon.is_null() && GetMonitorInfoW(mon, &mut info) != 0;
+                (read, read && GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) == 0)
+            };
+            if !read {
+                return self.no_monitor();
+            }
+            let edges = |r: RECT| [r.left, r.top, r.right, r.bottom];
+            let dpi = if dpi_read && dpi > 0 { dpi } else { BASE_DPI };
+            Monitor { id: String::new(), full: edges(info.rcMonitor), work: edges(info.rcWork), dpi }
+        }
+
+        /// Logs what Windows applied for `asked`: at debug when it is `asked`, as a warning when it isn't.
+        fn check(&self, what: &str, asked: Rect) {
+            let applied = self.frame();
+            if applied == asked {
+                dlog!("{what} asked {asked:?}, applied {applied:?}");
+            } else {
+                log::warn!("panel: {what} asked for {asked:?}, Windows applied {applied:?} ({:?} px)", window_rect(self.hwnd));
+            }
+        }
+    }
+
+    impl PanelOps for PanelHost {
+        /// On the monitor under the cursor (`monitors()`'s first): one `SetWindowPos` that moves, sizes and shows the
+        /// window at the front of its band without activating it. A move onto a monitor of another DPI changes the
+        /// window's DPI, and GPUI then takes Windows' suggested rect (`WM_DPICHANGED`, scaled from the old size): the
+        /// rect is applied again, now at the new DPI. Then the keyboard (the window that had the foreground is
+        /// remembered first).
+        fn show_at(&self, frame: Rect) {
+            self.remember_front();
+            let m = notrino_app::platform::windows::monitors().into_iter().next().unwrap_or_else(|| self.no_monitor());
+            let [x, y, w, h] = px_on(frame, &m);
+            // SAFETY: GPUI's live window, on its thread, outside any GPUI update.
+            unsafe { SetWindowPos(self.hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW) };
+            if window_rect(self.hwnd) != [x, y, x + w, y + h] {
+                dlog!("show_at: {:?} px after the move, applying [{x}, {y}, {w}, {h}] again", window_rect(self.hwnd));
+                // SAFETY: as above.
+                unsafe { SetWindowPos(self.hwnd, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER) };
+            }
+            self.check("show_at", frame);
+            self.take_keyboard("show");
+        }
+
+        /// The foreground and the keyboard again, where it is.
+        fn raise(&self) {
+            self.take_keyboard("raise");
+        }
+
+        /// When the panel has the foreground, it goes back to the window that had it before the show (if that is still
+        /// a window), then the panel hides. After a click-away the panel hasn't the foreground: nothing is handed back.
+        fn hide(&self) {
+            let prev = self.prev.get();
+            // SAFETY: plain Win32 calls on window handles; a gone `prev` fails `IsWindow`.
+            unsafe {
+                if GetForegroundWindow() == self.hwnd && !prev.is_null() && IsWindow(prev) != 0 {
+                    self.handed_back.set(SetForegroundWindow(prev) != 0);
+                }
+                ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+
+        /// The window rect in the placement units of the monitor it is on.
+        fn frame(&self) -> Rect {
+            units_on(window_rect(self.hwnd), &self.monitor())
+        }
+
+        /// One `SetWindowPos` with the new position and size together, on the monitor the window is on. GPUI's window
+        /// procedure takes the size inside it (`WM_SIZE`: its renderer and viewport).
+        fn resize(&self, frame: Rect) {
+            let [x, y, w, h] = px_on(frame, &self.monitor());
+            // SAFETY: GPUI's live window, on its thread, outside any GPUI update.
+            unsafe { SetWindowPos(self.hwnd, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER) };
+            self.check("resize", frame);
+        }
+
+        fn is_key(&self) -> bool {
+            // SAFETY: a plain query.
+            unsafe { GetForegroundWindow() == self.hwnd }
+        }
+
+        fn set_behavior(&self, b: WindowBehavior) {
+            apply_level(self.hwnd, b);
+        }
+
+        /// No Dock on Windows.
+        fn set_dock(&self, _: DockPolicy) {}
+
+        fn record_front(&self) {
+            self.remember_front();
+        }
+
+        /// False when the last hide handed the foreground back already; otherwise it goes back to the remembered window
+        /// (if that is still a window), and true. The record is used once.
+        fn restore_front(&self) -> bool {
+            let prev = self.prev.replace(null_mut());
+            if self.handed_back.replace(false) {
+                return false;
+            }
+            // SAFETY: a plain query; a gone window fails it.
+            if prev.is_null() || unsafe { IsWindow(prev) } == 0 {
+                return false;
+            }
+            bring_forward(prev);
+            true
+        }
+
+        /// The panel is opaque on Windows (pick 13): no blur behind the card.
+        fn set_backdrop(&self, _: Backdrop) {}
+
+        /// Nothing to frame: no blur.
+        fn set_card_rect(&self, _: f64, _: f64, _: f64) {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_popup_style_has_no_caption_or_frame() {
+        const WS_POPUP: u32 = 0x8000_0000;
+        const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+        const WS_VISIBLE: u32 = 0x1000_0000;
+        assert_eq!(popup_style(WS_OVERLAPPEDWINDOW | WS_VISIBLE), WS_POPUP | WS_VISIBLE);
+        assert_eq!(popup_style(0), WS_POPUP);
+    }
+
+    #[test]
+    fn the_panel_is_a_tool_window_and_topmost_only_when_floating() {
+        const WS_EX_TOPMOST: u32 = 0x0000_0008;
+        const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+        const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+        assert_eq!(ex_style(WS_EX_APPWINDOW | WS_EX_TOPMOST, false), WS_EX_TOOLWINDOW);
+        assert_eq!(ex_style(0, true), WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
+    }
+
+    /// A 150 % monitor whose left edge is on no whole placement unit: 1921 × 96 / 144 = 1280.67, rounded down to 1280.
+    fn at_150() -> Monitor {
+        Monitor { id: "b".into(), full: [1921, 0, 5761, 2160], work: [1921, 0, 5761, 2112], dpi: 144 }
+    }
+
+    #[test]
+    fn a_frame_is_shown_in_pixels_from_its_monitors_own_origin() {
+        // 100 units in from the monitor's placement origin is 150 px in from its pixel origin, 1921 (scaling 1380 itself
+        // would give 2070).
+        assert_eq!(px_on(Rect { x: 1380, y: 40, w: 640, h: 220 }, &at_150()), [2071, 60, 960, 330]);
+        // At 100 %, pixels are units.
+        let a = Monitor { id: "a".into(), full: [0, 0, 1920, 1080], work: [0, 0, 1920, 1040], dpi: 96 };
+        assert_eq!(px_on(Rect { x: 10, y: 20, w: 640, h: 220 }, &a), [10, 20, 640, 220]);
+    }
+
+    #[test]
+    fn a_window_rect_reads_back_in_the_units_it_was_shown_in() {
+        assert_eq!(units_on([2071, 60, 3031, 390], &at_150()), Rect { x: 1380, y: 40, w: 640, h: 220 });
+        // At every scale Windows offers from 100 % up, on monitors left of and above the primary too, a frame shown with
+        // `px_on` reads back as itself.
+        for dpi in [96, 120, 144, 168, 192, 216, 240, 288] {
+            for full in [[0, 0, 3840, 2160], [1921, 0, 5761, 2160], [-2881, -7, 1, 1613]] {
+                let m = Monitor { id: String::new(), full, work: full, dpi };
+                let o = display_of(&m).full;
+                for (dx, dy, w, h) in [(0, 0, 640, 220), (13, 7, 641, 221), (101, 333, 639, 419), (-3, -1, 1, 3)] {
+                    let frame = Rect { x: o.x + dx, y: o.y + dy, w, h };
+                    let [px, py, pw, ph] = px_on(frame, &m);
+                    assert_eq!(units_on([px, py, px + pw, py + ph], &m), frame, "dpi {dpi}, monitor {full:?}");
+                }
+            }
+        }
+    }
+
+    /// `monitors()` ordered the list by its own cursor reading (on a); the cursor has moved to b since. One reading
+    /// orders the list and gives the cursor's units, so the display under the cursor is b.
+    #[test]
+    fn the_displays_and_the_cursor_come_from_one_reading() {
+        let a = Monitor { id: "a".into(), full: [0, 0, 1920, 1080], work: [0, 0, 1920, 1040], dpi: 96 };
+        let b = Monitor { id: "b".into(), full: [1920, 0, 5760, 2160], work: [1920, 0, 5760, 2120], dpi: 144 };
+        let ids = |ds: &[Display]| ds.iter().map(|d| d.id.clone()).collect::<Vec<_>>();
+        let (displays, cursor) = screens_at(vec![a.clone(), b.clone()], Some((2100, 500)));
+        assert_eq!(ids(&displays), ["b", "a"]);
+        assert_eq!(cursor, Some((1400.0, 500.0 * 96.0 / 144.0)));
+        // In placement units b starts at 1280, inside a: the first display that holds the cursor is the one under it.
+        assert_eq!(notrino_app::placement::under_cursor(&displays, cursor.unwrap()).map(|d| d.id.as_str()), Some("b"));
+        // No reading: the list as it came, and no cursor.
+        let (displays, cursor) = screens_at(vec![a, b], None);
+        assert_eq!(ids(&displays), ["a", "b"]);
+        assert_eq!(cursor, None);
+    }
+}

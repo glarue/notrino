@@ -3,7 +3,9 @@
 //!
 //! Units: macOS = logical points (one global y-down space shared by all displays; tao's "physical" values are
 //! logical * the scale of the display/window they belong to, so they don't compare across displays and are
-//! always converted with [`rect_units`]). Windows = physical pixels (one virtual desktop).
+//! always converted with [`rect_units`]). Windows = logical pixels: each monitor's physical edges × 96 / its dpi
+//! ([`crate::platform::win_units`]), so monitors of different scales can overlap (the one under the cursor is listed
+//! first). The Slint app's own window rects on Windows are still physical pixels (`rect_units` with `logical` false).
 //!
 //! Scheme: per display (keyed by [`crate::platform::displays`] ids) we store the panel's horizontal center as a
 //! fraction of the display's work-area width (`cx`) and its BOTTOM edge as a fraction of the work-area height
@@ -37,7 +39,8 @@ pub struct Display {
     pub id: String,
     pub full: Rect,
     pub work: Rect,
-    /// Device pixels per point: `NSScreen.backingScaleFactor`; 1 elsewhere.
+    /// Device pixels per placement unit: `NSScreen.backingScaleFactor` on the Mac, dpi / 96 on Windows
+    /// (`win_units::display_of`).
     pub scale: f64,
 }
 
