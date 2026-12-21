@@ -1,18 +1,31 @@
-# The hand check of the bench build on Windows: makes a throwaway sandbox, seeds it with notrino-bench.exe (from this
-# script's folder), starts -Exe there and waits for it to quit, then removes the sandbox (-Keep leaves it and prints
-# its path).
-#   powershell -ExecutionPolicy Bypass -File handcheck.ps1 -Exe <the bench build's notrino.exe> [-Notes 2000] [-Keep]
+# The hand check of the GPUI app's bench build on Windows: makes a throwaway sandbox, seeds it with notrino-bench.exe
+# (from this script's folder), starts -Exe there and waits for it to quit, then removes the sandbox (-Keep leaves it and
+# prints its path).
+#   powershell -ExecutionPolicy Bypass -File handcheck.ps1 -Exe <the bench build's notrino-gpui.exe> [-Notes 2000] [-Keep]
+#       [-Behavior normal|hide_on_click_away|always_on_top] [-Bench [-Rounds 3] [-Cycles 20]]
 # The sandbox is <LocalAppData>\Temp\notrino-bench.<random>, LocalAppData being the system's known folder (whatever
 # TEMP, TMP or LOCALAPPDATA say): the bench build's guard takes a sandbox only there. It holds
 # home\AppData\Roaming\Notrino\settings.toml (no shortcut, no capture, the notes root inside), tmp, trash and notes.
 # -Exe gets NOTRINO_HOME, TEMP, TMP, NOTRINO_TRACE=1, NOTRINO_SANDBOX and NOTRINO_TRASH_DIR, set for that process only.
-# Ctrl+C stops it and removes the sandbox. Exit 0 when the app quit cleanly, 1 otherwise. Only the owner runs it
-# (docs/notes/bench.md). ASCII only: Windows PowerShell 5.1 reads a script without a BOM as ANSI.
+# -Behavior is the settings' window_behavior (default normal: the sandbox guard refuses hide_on_click_away, because a
+# focus blip would hide the panel, so the app says so and quits when it is asked for).
+# When the app has quit, the resize probe's result (Ctrl+Shift+G in the app) is read from its trace and printed.
+# -Bench replaces the wait: per round, in a fresh sandbox, it starts -Exe, runs notrino-bench.exe on that pid (-Cycles
+# show, type and hide cycles, then the idle windows), stops that pid and removes the sandbox; then notrino-bench.exe
+# --summary. Results go to results.jsonl beside this script, and the run's output to results-<run id>.txt. Don't touch
+# the keyboard or mouse meanwhile.
+# Ctrl+C stops the app and removes the sandbox. Exit 0 when the app quit cleanly (-Bench: every round measured), 1
+# otherwise. Only the owner runs it (docs/notes/bench.md). ASCII only: Windows PowerShell 5.1 reads a script without a
+# BOM as ANSI.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
     [ValidateRange(0, 1000000)][int]$Notes = 2000,
-    [switch]$Keep
+    [switch]$Keep,
+    [ValidateSet('hide_on_click_away', 'normal', 'always_on_top')][string]$Behavior = 'normal',
+    [switch]$Bench,
+    [ValidateRange(1, 100)][int]$Rounds = 3,
+    [ValidateRange(1, 1000)][int]$Cycles = 20
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
@@ -72,65 +85,168 @@ function Remove-Sandbox([string]$Path, [string]$TempRoot) {
 $tempRoot = Get-TempRoot
 $exePath = (Resolve-Path -LiteralPath $Exe).ProviderPath
 if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) { throw "-Exe $Exe isn't a file" }
-$seeder = Join-Path $PSScriptRoot 'notrino-bench.exe'
-if (-not (Test-Path -LiteralPath $seeder -PathType Leaf)) { throw "no notrino-bench.exe beside this script ($PSScriptRoot)" }
+$benchExe = Join-Path $PSScriptRoot 'notrino-bench.exe'
+if (-not (Test-Path -LiteralPath $benchExe -PathType Leaf)) { throw "no notrino-bench.exe beside this script ($PSScriptRoot)" }
 
-$S = $null
-$p = $null
-$code = 1
-try {
-    # A new folder: New-Item fails if the name is taken, so the notes folder the seeder gets is new and empty.
+# A new sandbox: New-Item fails if the name is taken, so the notes folder the seeder gets is new and empty. Returns the
+# sandbox's folders, with the settings written (the template, its window_behavior line set to -Behavior).
+function New-Sandbox {
     $name = 'notrino-bench.' + [guid]::NewGuid().ToString('N').Substring(0, 12)
-    $S = (New-Item -ItemType Directory -Path (Join-Path $tempRoot $name)).FullName
-    $sbHome = Join-Path $S 'home'
-    $sbTmp = Join-Path $S 'tmp'
-    $sbTrash = Join-Path $S 'trash'
-    $sbNotes = Join-Path $S 'notes'
-    $config = Join-Path $sbHome 'AppData\Roaming\Notrino'
-    foreach ($d in @($config, $sbTmp, $sbTrash, $sbNotes)) { $null = New-Item -ItemType Directory -Path $d }
-    # The notes root as a TOML basic string; UTF-8 without a BOM.
-    $rootToml = $sbNotes.Replace('\', '\\').Replace('"', '\"')
-    $settings = $SettingsTemplate.Replace('@NOTES@', $rootToml) + "`n"
-    $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
-    [IO.File]::WriteAllText((Join-Path $config 'settings.toml'), $settings, $utf8)
+    $root = (New-Item -ItemType Directory -Path (Join-Path $tempRoot $name)).FullName
+    $sb = @{
+        S     = $root
+        Home  = Join-Path $root 'home'
+        Tmp   = Join-Path $root 'tmp'
+        Trash = Join-Path $root 'trash'
+        Notes = Join-Path $root 'notes'
+    }
+    $sb.Trace = Join-Path $sb.Home 'Library\Logs\jot-spike\notrino.jsonl'
+    try {
+        $config = Join-Path $sb.Home 'AppData\Roaming\Notrino'
+        foreach ($d in @($config, $sb.Tmp, $sb.Trash, $sb.Notes)) { $null = New-Item -ItemType Directory -Path $d }
+        # The notes root as a TOML basic string; UTF-8 without a BOM.
+        $rootToml = $sb.Notes.Replace('\', '\\').Replace('"', '\"')
+        $settings = $SettingsTemplate.Replace('@NOTES@', $rootToml)
+        $line = 'window_behavior = "' + $Behavior + '"'
+        $settings = [regex]::Replace($settings, '(?m)^window_behavior = [^\r\n]*', $line)
+        if (-not $settings.Contains($line)) { throw "no window_behavior line in the settings template" }
+        $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
+        [IO.File]::WriteAllText((Join-Path $config 'settings.toml'), $settings + "`n", $utf8)
+    } catch {
+        Remove-Sandbox $root $tempRoot
+        throw
+    }
+    return $sb
+}
 
-    & $seeder seed --root $sbNotes --notes $Notes
-    if ($LASTEXITCODE -ne 0) { throw "seeding $sbNotes failed (exit $LASTEXITCODE)" }
+function Initialize-Notes($sb) {
+    & $benchExe seed --root $sb.Notes --notes $Notes
+    if ($LASTEXITCODE -ne 0) { throw "seeding $($sb.Notes) failed (exit $LASTEXITCODE)" }
+}
 
+# Starts -Exe in the sandbox with only the sandbox's env changed, for that process alone.
+function Start-App($sb) {
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $exePath
-    $psi.WorkingDirectory = $S
+    $psi.WorkingDirectory = $sb.S
     $psi.UseShellExecute = $false
     $vars = [ordered]@{
-        NOTRINO_HOME      = $sbHome
-        TEMP              = $sbTmp
-        TMP               = $sbTmp
+        NOTRINO_HOME      = $sb.Home
+        TEMP              = $sb.Tmp
+        TMP               = $sb.Tmp
         NOTRINO_TRACE     = '1'
-        NOTRINO_SANDBOX   = $S
-        NOTRINO_TRASH_DIR = $sbTrash
+        NOTRINO_SANDBOX   = $sb.S
+        NOTRINO_TRASH_DIR = $sb.Trash
     }
     foreach ($k in $vars.Keys) { $psi.EnvironmentVariables[$k] = $vars[$k] }
-    $p = [System.Diagnostics.Process]::Start($psi)
-    Write-Host "Press Ctrl+Alt+Shift+J to open the panel. Quit N$([char]0x014D)trino from its tray icon to finish."
-    # Half a second at a time, so a Ctrl+C is seen between waits.
-    while (-not $p.WaitForExit(500)) { }
-    $p.WaitForExit()
-    if ($p.ExitCode -eq 0) {
-        $code = 0
-    } else {
-        Write-Warning "the app exited with code $($p.ExitCode)"
-    }
-} finally {
-    if ($null -ne $p -and -not $p.HasExited) {
-        $p.Kill()
-        $null = $p.WaitForExit(10000)
-    }
-    if ($null -ne $S) {
-        if ($Keep) {
-            Write-Host "handcheck: kept the sandbox $S"
-        } else {
-            Remove-Sandbox $S $tempRoot
-        }
+    return [System.Diagnostics.Process]::Start($psi)
+}
+
+function Stop-App($proc) {
+    if ($null -ne $proc -and -not $proc.HasExited) {
+        $proc.Kill()
+        $null = $proc.WaitForExit(10000)
     }
 }
+
+# The resize probe's runs in the trace: "resize probe: <n> runs, <m> not clean".
+function Write-ProbeResult($sb) {
+    $n = 0
+    $bad = 0
+    if (Test-Path -LiteralPath $sb.Trace -PathType Leaf) {
+        foreach ($l in [IO.File]::ReadAllLines($sb.Trace)) {
+            if ($l -match '"ev"\s*:\s*"resize_probe"') {
+                $n++
+                if ($l -match '"clean"\s*:\s*false') { $bad++ }
+            }
+        }
+    }
+    Write-Host "resize probe: $n runs, $bad not clean"
+}
+
+# The sandbox goes, or stays with -Keep.
+function Close-Sandbox($sb) {
+    if ($Keep) {
+        Write-Host "handcheck: kept the sandbox $($sb.S)"
+    } else {
+        Remove-Sandbox $sb.S $tempRoot
+    }
+}
+
+function Write-Both([string]$Text, [string]$Txt) {
+    Write-Host $Text
+    Add-Content -LiteralPath $Txt -Value $Text -Encoding UTF8
+}
+
+# Runs notrino-bench.exe with its output on screen and in $Txt (its errors go to the screen only). Returns its exit code.
+function Invoke-Bench([string]$Txt, [string[]]$BenchArgs) {
+    & $benchExe @BenchArgs | ForEach-Object { Write-Both "$_" $Txt }
+    return $LASTEXITCODE
+}
+
+$code = 1
+if (-not $Bench) {
+    $sb = $null
+    $p = $null
+    try {
+        $sb = New-Sandbox
+        Initialize-Notes $sb
+        $p = Start-App $sb
+        Write-Host "Press Ctrl+Alt+Shift+J to open the panel. Ctrl+Shift+G runs the resize probe. Quit N$([char]0x014D)trino from its tray icon to finish."
+        # Half a second at a time, so a Ctrl+C is seen between waits.
+        while (-not $p.WaitForExit(500)) { }
+        $p.WaitForExit()
+        Write-ProbeResult $sb
+        if ($p.ExitCode -eq 0) {
+            $code = 0
+        } else {
+            Write-Warning "the app exited with code $($p.ExitCode)"
+        }
+    } finally {
+        Stop-App $p
+        if ($null -ne $sb) { Close-Sandbox $sb }
+    }
+    exit $code
+}
+
+# -Bench: a hotkey is global, so another copy of the app must not run.
+$others = @(Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($exePath)) -ErrorAction SilentlyContinue)
+if ($others.Count -gt 0) {
+    $ids = ($others | ForEach-Object { $_.Id }) -join ', '
+    throw "refusing: $($others[0].ProcessName) already runs (pid $ids); quit it first"
+}
+$runId = Get-Date -Format 'yyyyMMdd-HHmmss'
+$results = Join-Path $PSScriptRoot 'results.jsonl'
+$txt = Join-Path $PSScriptRoot "results-$runId.txt"
+$null = New-Item -ItemType File -Path $txt
+Write-Both "run $runId: $Rounds round(s) of $([IO.Path]::GetFileName($exePath)), $Cycles cycles each, $Notes notes, window_behavior $Behavior" $txt
+Write-Both "Don't touch the keyboard or mouse until SUMMARY appears (about $([math]::Ceiling($Rounds * (($Cycles * 1.7 + 50) / 60))) minutes)." $txt
+$failed = $false
+for ($round = 1; $round -le $Rounds; $round++) {
+    $sb = $null
+    $p = $null
+    try {
+        Write-Both "== round $round/$Rounds" $txt
+        $sb = New-Sandbox
+        Initialize-Notes $sb
+        $p = Start-App $sb
+        $rc = Invoke-Bench $txt @('--stack', 'gpui', '--log', $sb.Trace, '--pid', "$($p.Id)", '--results', $results,
+            '--cycles', "$Cycles", '--run-id', $runId, '--round', "$round")
+        if ($rc -ne 0) {
+            Write-Both "round ${round}: the harness failed (exit $rc)" $txt
+            $failed = $true
+        }
+    } catch {
+        Write-Both "round ${round}: $($_.Exception.Message)" $txt
+        $failed = $true
+    } finally {
+        Stop-App $p
+        if ($null -ne $sb) { Close-Sandbox $sb }
+    }
+    if ($failed) { break }
+}
+$rc = Invoke-Bench $txt @('--summary', '--run-id', $runId, '--results', $results)
+if ($rc -ne 0) { $failed = $true }
+Write-Both "results: $results (run id $runId); this output: $txt" $txt
+if (-not $failed) { $code = 0 }
 exit $code

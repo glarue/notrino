@@ -75,6 +75,7 @@ new_case() {
   APP_SEAM="$R/scripts/tests/sandbox-fake-app.sh"
   UNDER_TEST="$R"
   EXTRA=""
+  APPS_IN=""
   RC=""
 }
 # The test's stand-in for notrino-bench.
@@ -119,13 +120,13 @@ EOF
 }
 
 # Runs scripts/$1 of $UNDER_TEST (the rest are its arguments) in the background with the three seams, the case's
-# TMPDIR and $EXTRA (NAME=value words); finish waits for it (60 s at most) and sets RC.
+# TMPDIR, $EXTRA (NAME=value words) and APPS (when $APPS_IN is set, which may hold spaces); finish waits for it (60 s at most) and sets RC.
 start() {
   local script="$1"
   shift
   # shellcheck disable=SC2086 # EXTRA is NAME=value words
   env NOTRINO_BENCH_NO_BUILD=1 NOTRINO_BENCH_APP="$APP_SEAM" NOTRINO_BENCH_HARNESS="$CTL/harness" TMPDIR="$C/tmp/" \
-    $EXTRA bash "$UNDER_TEST/scripts/$script" "$@" >"$C/out" 2>&1 &
+    ${APPS_IN:+"APPS=$APPS_IN"} $EXTRA bash "$UNDER_TEST/scripts/$script" "$@" >"$C/out" 2>&1 &
   RUN_PID=$!
 }
 finish() {
@@ -146,6 +147,12 @@ run() {
   finish
 }
 
+# Whether $1 is a notrino-bench.XXXXXX folder directly in the case's TMPDIR (a case's ? matches a /, so the rest is
+# checked alone).
+is_sb_name() {
+  case "$1" in "$SB_TMP"/notrino-bench.??????) ;; *) return 1 ;; esac
+  case "${1#"$SB_TMP"/}" in */*) return 1 ;; esac
+}
 # The notrino-bench.* folders in the case's TMPDIR.
 n_left() { ls -A "$C/tmp" | grep -c '^notrino-bench\.'; }
 none_left() { [ "$(n_left)" -eq 0 ]; }
@@ -177,7 +184,7 @@ make() {
   TMPDIR="$C/tmp/" sandbox_make || { echo "sandbox_make: $SANDBOX_WHY"; return 1; }
   st="$S/home/Library/Application Support/Notrino/settings.toml"
   sandbox_ok "$S" || { echo "sandbox_ok refuses $S: $SANDBOX_WHY"; ok=1; }
-  case "$S" in "$SB_TMP"/notrino-bench.??????) ;; *) echo "S=$S isn't a notrino-bench.XXXXXX folder in $SB_TMP"; ok=1 ;; esac
+  is_sb_name "$S" || { echo "S=$S isn't a notrino-bench.XXXXXX folder in $SB_TMP"; ok=1; }
   for d in home tmp trash notes; do [ -d "$S/$d" ] || { echo "no $d folder"; ok=1; }; done
   [ -f "$st" ] || { echo "no $st"; ok=1; }
   grep -qxF "root = \"$S/notes\"" "$st" || { echo "the settings' root isn't $S/notes"; ok=1; }
@@ -249,8 +256,9 @@ remove_guard_recorder() {
   rec="$C/rec/scripts/lib/sandbox.sh"
   mkdir -p "$C/rec/scripts/lib"
   sed 's#/bin/rm -rf#echo WOULD-REMOVE#' "$LIB" >"$rec"
-  if ! grep -qF 'echo WOULD-REMOVE "$S"' "$rec" || grep -nE '(^|[^A-Za-z_-])(/bin/)?rm[[:space:]]' "$rec"; then
-    echo "the recorder copy has no recorder or still holds an rm: nothing handed to it"
+  if ! grep -qF 'echo WOULD-REMOVE "$S"' "$rec" ||
+    /bin/bash -c '. "$1" && declare -f sandbox_remove' _ "$rec" | grep -nE '(^|[^A-Za-z_-])(/bin/)?rm[[:space:]]'; then
+    echo "the recorder copy has no recorder or sandbox_remove still holds an rm: nothing handed to it"
     return 1
   fi
   TMPDIR="$C/tmp/" sandbox_make || { echo "sandbox_make: $SANDBOX_WHY"; return 1; }
@@ -332,6 +340,29 @@ bench_run() {
   [ $ok -eq 0 ] || show
   return $ok
 }
+# APPS="slint gpui": the rounds interleave the two apps, each measured under its own label.
+bench_run_gpui() {
+  local ok=0 id
+  new_case bench_run_gpui
+  EXTRA="ROUNDS=1"
+  APPS_IN="slint gpui"
+  run bench.sh
+  [ "$RC" -eq 0 ] || { echo "exit $RC"; ok=1; }
+  none_left || { echo "a sandbox is left"; ok=1; }
+  pids_gone || { echo "a fake app still runs"; ok=1; }
+  [ "$(calls_grep -c '^--stack slint ')" -eq 1 ] && [ "$(calls_grep -c '^--stack gpui ')" -eq 1 ] &&
+    [ "$(calls_grep -c '^--stack ')" -eq 2 ] || { echo "not one measure call per app"; ok=1; }
+  [ "$(calls_grep -n '^--stack ' | sed 's/^\([0-9]*\):--stack \([a-z]*\) .*/\2/' | tr '\n' ' ')" = "slint gpui " ] ||
+    { echo "the apps weren't measured in order"; ok=1; }
+  id="$(calls | sed -n 's/^--stack slint .* --run-id \([^ ]*\) --round 1$/\1/p')"
+  calls_grep -qxF -- "--summary --run-id $id --results target/bench/results.jsonl" ||
+    { echo "no summary of run $id"; ok=1; }
+  [ -f "$R/target/bench/logs/$id-slint-r1.jsonl" ] && [ -f "$R/target/bench/logs/$id-gpui-r1.jsonl" ] ||
+    { echo "no trace copy for each app"; ok=1; }
+  [ "$(calls_grep -c '^seed ')" -eq 2 ] && [ "$(calls_grep -c '^--summary ')" -eq 1 ] || { echo "not 2 seeds, 1 summary"; ok=1; }
+  [ $ok -eq 0 ] || show
+  return $ok
+}
 bench_harness_fails() {
   new_case bench_harness_fails
   EXTRA="ROUNDS=2 FAKE_HARNESS_FAIL=measure"
@@ -399,8 +430,41 @@ EOF
     { echo "cargo was asked: $(cat "$CTL/cargo.log")"; ok=1; }
   return $ok
 }
+# bench_build gpui: cargo is asked for notrino-gpui's bench build, a new target/bench/notrino-gpui is moved into place,
+# a copy that fails leaves no .new file, and an app that has no bench build is refused with both names.
+bench_build_gpui() {
+  local ok=0 root out
+  new_case bench_build_gpui
+  root="$C/root"
+  copy_root "$root"
+  mkdir -p "$CTL/bin"
+  cat >"$CTL/bin/cargo" <<'EOF'
+#!/bin/bash
+LOG="$(cd "$(dirname "$0")/.." && pwd -P)/cargo.log"
+echo "$*" >>"$LOG"
+mkdir -p target/release && printf 'build %s\n' "$(grep -c . "$LOG")" >target/release/notrino-gpui && chmod +x target/release/notrino-gpui
+EOF
+  chmod +x "$CTL/bin/cargo"
+  out="$(fake_cargo_build "$root" gpui)" && [ "$out" = "$root/target/bench/notrino-gpui" ] ||
+    { echo "first build: '$out' $(cat "$C/err")"; return 1; }
+  ln "$root/target/bench/notrino-gpui" "$C/first"
+  out="$(fake_cargo_build "$root" gpui)" || { echo "second build: $(cat "$C/err")"; return 1; }
+  [ "$(cat "$C/first")" = "build 1" ] && [ "$(cat "$root/target/bench/notrino-gpui")" = "build 2" ] ||
+    { echo "the second build isn't a new file in place"; ok=1; }
+  [ "$(ls -A "$root/target/bench")" = notrino-gpui ] || { echo "target/bench holds $(ls -A "$root/target/bench")"; ok=1; }
+  [ "$(sort -u "$CTL/cargo.log")" = "build -p notrino-gpui --release --features bench" ] ||
+    { echo "cargo was asked: $(cat "$CTL/cargo.log")"; ok=1; }
+  # A cargo that builds nothing: the copy fails, and no .new file stays.
+  /bin/rm -rf "$root/target"
+  printf '#!/bin/bash\nmkdir -p target/release target/bench\n: >target/bench/notrino-gpui.new\n' >"$CTL/bin/cargo"
+  if fake_cargo_build "$root" gpui >/dev/null; then echo "a missing build output was taken"; ok=1; fi
+  [ -z "$(ls -A "$root/target/bench" 2>/dev/null)" ] || { echo "a failed copy left $(ls -A "$root/target/bench")"; ok=1; }
+  fake_cargo_build "$root" nope >/dev/null
+  grep -qF "slint" "$C/err" && grep -qF "gpui" "$C/err" || { echo "the unknown-app error says: $(cat "$C/err")"; ok=1; }
+  return $ok
+}
 fake_cargo_build() {
-  PATH="$CTL/bin:/usr/bin:/bin" /bin/bash -c '. "$1" && bench_build slint' _ "$1/scripts/lib/sandbox.sh" 2>"$C/err"
+  PATH="$CTL/bin:/usr/bin:/bin" /bin/bash -c '. "$1" && bench_build "$2"' _ "$1/scripts/lib/sandbox.sh" "${2:-slint}" 2>"$C/err"
 }
 
 # --- handcheck.sh ---
@@ -419,20 +483,43 @@ handcheck_run() {
   run handcheck.sh --keep
   kept="$(sed -n 's/^handcheck: kept the sandbox //p' "$C/out")"
   [ "$RC" -eq 0 ] || { show; ok=1; }
-  # Only a path in the case's own TMPDIR is handed to sandbox_remove.
-  case "$kept" in
-    "$SB_TMP"/notrino-bench.??????)
-      if [ -d "$kept" ]; then
-        S="$kept"
-        sandbox_remove || { echo "sandbox_remove refused the kept sandbox"; ok=1; }
-        [ ! -e "$kept" ] || { echo "the kept sandbox is still there"; ok=1; }
-      else
-        echo "the kept sandbox isn't there"
-        ok=1
-      fi
-      ;;
-    *) echo "--keep printed no sandbox in $SB_TMP: '$kept'"; ok=1 ;;
-  esac
+  # Only a path that passed the checks (a notrino-bench.XXXXXX folder directly in the case's own TMPDIR, there) is handed
+  # to sandbox_remove.
+  if is_sb_name "$kept" && [ -d "$kept" ]; then
+    S="$kept"
+    sandbox_remove || { echo "sandbox_remove refused the kept sandbox"; ok=1; }
+    S=""
+    [ ! -e "$kept" ] || { echo "the kept sandbox is still there"; ok=1; }
+  else
+    echo "--keep printed no sandbox folder in $SB_TMP: '$kept'"
+    ok=1
+  fi
+  return $ok
+}
+# --behavior rewrites the sandbox settings' window_behavior line (the app here copies its settings and exits at once).
+handcheck_gpui_behavior() {
+  local ok=0 st
+  new_case handcheck_gpui_behavior
+  st="$CTL/settings.copy"
+  printf '#!/bin/bash\ncp "$HOME/Library/Application Support/Notrino/settings.toml" "%s"\nexit 0\n' "$st" >"$CTL/copy-app"
+  chmod +x "$CTL/copy-app"
+  APP_SEAM="$CTL/copy-app"
+  run handcheck.sh gpui --behavior always_on_top
+  [ "$RC" -eq 0 ] && none_left && grep -qxF 'window_behavior = "always_on_top"' "$st" &&
+    [ "$(grep -c '^window_behavior' "$st")" -eq 1 ] || { echo "always_on_top:"; show; ok=1; }
+  # The rest of the settings are the template's.
+  [ "$(grep -v '^\(root\|window_behavior\) = ' "$st")" = "$(grep -v '^\(root\|window_behavior\) = ' "$R/scripts/smoke/settings.toml.in")" ] ||
+    { echo "the other settings changed"; ok=1; }
+  rm -f "$st"
+  # Without --behavior: the template's own normal.
+  run handcheck.sh gpui
+  [ "$RC" -eq 0 ] && grep -qxF 'window_behavior = "normal"' "$st" || { echo "default:"; show; ok=1; }
+  # An unknown value, or none, never starts the app.
+  : >"$CTL/calls.log"
+  run handcheck.sh gpui --behavior sideways
+  [ "$RC" -eq 2 ] && none_left && [ -z "$(calls)" ] || { echo "sideways:"; show; ok=1; }
+  run handcheck.sh --behavior
+  [ "$RC" -eq 2 ] && none_left && [ -z "$(calls)" ] || { echo "no value:"; show; ok=1; }
   return $ok
 }
 handcheck_app_fails() {
@@ -466,6 +553,8 @@ ps1_settings_match() {
   # Windows PowerShell 5.1 reads a script without a BOM as ANSI: ASCII only.
   [ "$(LC_ALL=C tr -d '\000-\177' <"$ps1" | wc -c | tr -d ' ')" -eq 0 ] || { echo "handcheck.ps1 isn't ASCII"; return 1; }
   grep -qF 'Press Ctrl+Alt+Shift+J to open the panel.' "$ps1" || { echo "no Press line"; return 1; }
+  grep -qF "[string]\$Behavior = 'normal'" "$ps1" && grep -qF '"resize probe: $n runs, $bad not clean"' "$ps1" &&
+    grep -qF "'--stack', 'gpui'" "$ps1" || { echo "handcheck.ps1 lost -Behavior, the probe line or the -Bench call"; return 1; }
 }
 
 check "make: a sandbox with the four folders and the smoke run's settings" make
@@ -475,11 +564,14 @@ check "remove_guard_recorder: the account's real paths are refused, and nothing 
 check "remove: sandbox_remove deletes the sandbox" remove
 check "launch_env: the app gets only the sandbox's env" launch_env
 check "bench_run: a round with the fakes leaves no sandbox and no app" bench_run
+check "bench_run_gpui: APPS=\"slint gpui\" measures each app once per round" bench_run_gpui
 check "bench_harness_fails: a failed round stops the run and cleans up" bench_harness_fails
 check "bench_refuses_running: no run while an app from target/bench runs" bench_refuses_running
 check "seam_refuses_binary: NOTRINO_BENCH_APP must be a script" seam_refuses_binary
 check "bench_build_replaces: a new bench binary replaces the old one, never rewrites it" bench_build_replaces
+check "bench_build_gpui: the GPUI bench build is cargo's, moved into place; a failed copy leaves no .new" bench_build_gpui
 check "handcheck_run: the hand check waits, then removes or keeps the sandbox" handcheck_run
+check "handcheck_gpui_behavior: --behavior sets the window behavior; an unknown one is refused" handcheck_gpui_behavior
 check "handcheck_app_fails: an app that fails is reported and the sandbox removed" handcheck_app_fails
 check "handcheck_interrupt: a TERM stops the app and removes the sandbox" handcheck_interrupt
 check "ps1_settings_match: handcheck.ps1 writes the smoke run's settings" ps1_settings_match

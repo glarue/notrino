@@ -8,7 +8,6 @@
 //!   notrino-bench --stack <label> --log <file> --pid <pid> [--results <file>] [--cycles 20] [--hidden-idle 30] [--shown-idle 10] [--run-id ID] [--round N]
 //!   notrino-bench --summary --run-id ID [--results <file>]
 //!   notrino-bench seed --root <dir> --notes <n>
-//!   notrino-bench --run [--rounds 3] [--cycles 20] [--stacks slint,slint-gl,gpui]     (Windows: the spike's panels, until phase 1)
 //!
 //! `<label>` ([a-z0-9-]+) names the app in the results. `--results` defaults to `results.jsonl` in the working folder.
 
@@ -25,7 +24,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
-use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
@@ -59,35 +57,6 @@ fn now_us() -> u64 {
 
 fn sleep_ms(ms: u64) {
     std::thread::sleep(Duration::from_millis(ms));
-}
-
-// ---- output ------------------------------------------------------------------------------------------------------
-
-/// `--run` (Windows) copies everything it prints here: results-<run_id>.txt next to the exe.
-static TEE: Mutex<Option<std::fs::File>> = Mutex::new(None);
-
-fn tee(s: &str) {
-    if let Some(f) = TEE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        let _ = writeln!(f, "{s}");
-    }
-}
-
-/// println!, and into the run's output file.
-macro_rules! out {
-    ($($t:tt)*) => {{
-        let s = format!($($t)*);
-        println!("{s}");
-        tee(&s);
-    }};
-}
-
-/// eprintln!, and into the run's output file.
-macro_rules! eout {
-    ($($t:tt)*) => {{
-        let s = format!($($t)*);
-        eprintln!("{s}");
-        tee(&s);
-    }};
 }
 
 // ---- the panel's log ---------------------------------------------------------------------------------------------
@@ -160,17 +129,6 @@ fn wait_for(path: &Path, ev: &str, after: u64, timeout: Duration) -> Option<u64>
     }
 }
 
-/// `--run` (Windows): where the spike's panels write their logs, `logs` next to the exe. Rewired in phase 1.
-#[cfg(windows)]
-fn log_dir() -> PathBuf {
-    win::exe_dir().join("logs")
-}
-
-#[cfg(windows)]
-fn log_path(stack: &str) -> PathBuf {
-    log_dir().join(format!("{stack}.jsonl"))
-}
-
 #[cfg(target_os = "macos")]
 fn alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
@@ -181,17 +139,17 @@ fn alive(pid: u32) -> bool {
     win::alive(pid)
 }
 
-/// The panel's `ready` event: the one with `pid` (waited for), or the latest one.
-fn wait_ready(path: &Path, pid: Option<u32>, timeout: Duration) -> Option<Value> {
+/// The panel's `ready` event with `pid`, waited for.
+fn wait_ready(path: &Path, pid: u32, timeout: Duration) -> Option<Value> {
     let start = Instant::now();
     loop {
         let found = with_events(path, |evs| {
-            evs.iter().rfind(|v| v["ev"] == "ready" && pid.is_none_or(|p| v["pid"].as_u64() == Some(p as u64))).cloned()
+            evs.iter().rfind(|v| v["ev"] == "ready" && v["pid"].as_u64() == Some(pid as u64)).cloned()
         });
         if found.is_some() {
             return found;
         }
-        if start.elapsed() > timeout || pid.is_some_and(|p| !alive(p)) {
+        if start.elapsed() > timeout || !alive(pid) {
             return None;
         }
         sleep_ms(20);
@@ -295,7 +253,7 @@ fn stat_row(name: &str, vals: Vec<f64>) -> Value {
     let mut s = vals;
     s.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let (p50, p95, max) = (pct(&s, 50.0), pct(&s, 95.0), s.last().copied().unwrap_or(f64::NAN));
-    out!("  {:<26} n={:<4} p50={:>8.2}  p95={:>8.2}  max={:>8.2}", name, s.len(), p50, p95, max);
+    println!("  {:<26} n={:<4} p50={:>8.2}  p95={:>8.2}  max={:>8.2}", name, s.len(), p50, p95, max);
     json!({"n": s.len(), "p50_ms": p50, "p95_ms": p95, "max_ms": max})
 }
 
@@ -325,7 +283,7 @@ fn latency(evs: &[Value], ev: &str, inject: u64) -> Option<f64> {
 }
 
 fn show_report(label: &str, cycles: &[Cycle]) -> Value {
-    out!("{label} ({} cycles)  [ms from injection]", cycles.len());
+    println!("{label} ({} cycles)  [ms from injection]", cycles.len());
     let col = |f: fn(&Cycle) -> Option<f64>| cycles.iter().filter_map(f).collect::<Vec<_>>();
     json!({
         "inject_to_hotkey": stat_row("inject->hotkey", col(|c| c.hotkey)),
@@ -337,7 +295,7 @@ fn show_report(label: &str, cycles: &[Cycle]) -> Value {
 
 fn key_report(label: &str, cycles: &[Cycle]) -> Value {
     let n: usize = cycles.iter().map(|c| c.key_text.len() + c.keys_dropped).sum();
-    out!("{label} ({n} keystrokes)  [ms from injection]");
+    println!("{label} ({n} keystrokes)  [ms from injection]");
     json!({
         "inject_to_text": stat_row("key inject->text", cycles.iter().flat_map(|c| c.key_text.clone()).collect()),
         "inject_to_typed_frame": stat_row("key inject->typed_frame", cycles.iter().flat_map(|c| c.key_frame.clone()).collect()),
@@ -475,7 +433,7 @@ fn idle_window(label: &str, pid: u32, secs: u64) -> Value {
     let csw = (b.context_switches - a.context_switches) as f64 / wall;
     let fp = b.footprint as f64 / MB;
     let cli = footprint_cli(pid);
-    out!(
+    println!(
         "{label} idle {wall:.1} s: CPU {cpu_pct:.3}%  wakeups {wakeups:.1}/s  context switches {csw:.1}/s  footprint {fp:.1} MB (footprint CLI {} MB)",
         cli["total_mb"].as_f64().map(|m| format!("{m:.1}")).unwrap_or("?".into())
     );
@@ -519,7 +477,7 @@ fn idle_window(label: &str, pid: u32, secs: u64) -> Value {
         Ok((d, s)) => (Some(*d as f64 / MB), Some(*s as f64 / MB)),
         Err(_) => (None, None),
     };
-    out!(
+    println!(
         "{label} idle {wall:.1} s: CPU {cpu_pct:.3}%  private {private:.1} MB  working set {ws:.1} MB  GPU dedicated {}  GPU shared {}  wakeups -  context switches -{}",
         mb(ded),
         mb(shared),
@@ -578,7 +536,7 @@ fn run_cycle(path: &Path, pid: u32, i: usize) -> (Cycle, bool) {
     press_hotkey();
     if wait_for(path, "frame", inject, Duration::from_secs(2)).is_none() {
         timed_out = true;
-        eout!("cycle {i}: timeout waiting for `frame`");
+        eprintln!("cycle {i}: timeout waiting for `frame`");
     }
     let mut c = with_events(path, |evs| Cycle {
         hotkey: latency(evs, "hotkey", inject),
@@ -615,11 +573,11 @@ fn run_cycle(path: &Path, pid: u32, i: usize) -> (Cycle, bool) {
     if !press_to_pid(pid, KVK_ESCAPE, "\u{1b}") {
         // Windows: never send Esc to another window. The hotkey hides the panel the same way.
         c.esc_by_hotkey = true;
-        eout!("cycle {i}: the panel isn't the foreground window; hiding it with the hotkey instead of Esc");
+        eprintln!("cycle {i}: the panel isn't the foreground window; hiding it with the hotkey instead of Esc");
         press_hotkey();
     }
     if wait_for(path, "hidden", esc, Duration::from_secs(2)).is_none() {
-        eout!("cycle {i}: timeout waiting for `hidden`; Esc again");
+        eprintln!("cycle {i}: timeout waiting for `hidden`; Esc again");
         let esc = now_us();
         if !press_to_pid(pid, KVK_ESCAPE, "\u{1b}") {
             c.esc_by_hotkey = true;
@@ -627,7 +585,7 @@ fn run_cycle(path: &Path, pid: u32, i: usize) -> (Cycle, bool) {
         }
         if wait_for(path, "hidden", esc, Duration::from_secs(2)).is_none() {
             timed_out = true;
-            eout!("cycle {i}: still not hidden");
+            eprintln!("cycle {i}: still not hidden");
         }
     }
     // Windows: the panel hands the foreground back before it hides and logs `hidden`.
@@ -647,7 +605,7 @@ fn run_cycle(path: &Path, pid: u32, i: usize) -> (Cycle, bool) {
         ),
         _ => String::new(),
     };
-    out!(
+    println!(
         "cycle {i:>2}: hotkey {} shown {} focused {} frame {} ms | keys {}/{} typed_frame p50 {:.1} ms{win_note}",
         f(c.hotkey),
         f(c.shown),
@@ -661,19 +619,13 @@ fn run_cycle(path: &Path, pid: u32, i: usize) -> (Cycle, bool) {
     (c, timed_out)
 }
 
-/// `--run` (Windows): results.jsonl next to the exe. Rewired in phase 1.
-#[cfg(windows)]
-fn results_path() -> PathBuf {
-    win::exe_dir().join("results.jsonl")
-}
-
 /// One round: the app logs to `log`, and the round's summary is appended to `results`.
 #[allow(clippy::too_many_arguments)]
 fn bench(
     stack: &str,
     log: &Path,
     results: &Path,
-    pid: Option<u32>,
+    pid: u32,
     cycles_n: usize,
     hidden_s: u64,
     shown_s: u64,
@@ -688,19 +640,23 @@ fn bench(
         );
         return 1;
     }
+    // Windows: the machine, and the display and the system stay awake while this round measures.
+    #[cfg(windows)]
+    println!("{}; {}; {}", win::os_version(), win::cpu_name(), win::display_and_power());
+    #[cfg(windows)]
+    let _awake = win::keep_awake();
     let path = log.to_path_buf();
     let Some(ready) = wait_ready(&path, pid, Duration::from_secs(60)) else {
-        eout!("ERROR: no `ready` from the {stack} panel{} in {}", pid.map(|p| format!(" (pid {p})")).unwrap_or_default(), path.display());
+        eprintln!("ERROR: no `ready` from the {stack} panel (pid {pid}) in {}", path.display());
         return 1;
     };
-    let pid = ready["pid"].as_u64().unwrap_or(0) as u32;
     if !alive(pid) {
-        eout!("ERROR: pid {pid} from the last `ready` is not running");
+        eprintln!("ERROR: pid {pid} from the last `ready` is not running");
         return 1;
     }
-    out!("stack={stack} pid={pid} blink_cycle_ms={} log={}", ready["blink_cycle_ms"], path.display());
+    println!("stack={stack} pid={pid} blink_cycle_ms={} log={}", ready["blink_cycle_ms"], path.display());
     if let Some(r) = ready["renderer"].as_str() {
-        out!("renderer: {r}");
+        println!("renderer: {r}");
     }
     // Let launch work settle before the cold cycle.
     sleep_ms(2000);
@@ -709,7 +665,7 @@ fn bench(
     let mut timeouts = 0;
     for i in 1..=cycles_n {
         if !alive(pid) {
-            eout!("ERROR: the panel (pid {pid}) exited during cycle {i}");
+            eprintln!("ERROR: the panel (pid {pid}) exited during cycle {i}");
             return 1;
         }
         let (c, to) = run_cycle(&path, pid, i);
@@ -717,36 +673,36 @@ fn bench(
         cycles.push(c);
     }
 
-    out!("");
+    println!();
     let first = show_report("show, cycle 1 (cold)", &cycles[..1.min(cycles.len())]);
     let rest = if cycles.len() > 1 { show_report("show, cycles 2..N", &cycles[1..]) } else { Value::Null };
     let keys_first = key_report("keystrokes, cycle 1", &cycles[..1.min(cycles.len())]);
     let keys_rest = if cycles.len() > 1 { key_report("keystrokes, cycles 2..N", &cycles[1..]) } else { Value::Null };
 
-    out!("\nhidden: idling {hidden_s} s...");
+    println!("\nhidden: idling {hidden_s} s...");
     let hidden = idle_window("hidden", pid, hidden_s);
 
-    out!("shown: hotkey, then 3 s, then idling {shown_s} s...");
+    println!("shown: hotkey, then 3 s, then idling {shown_s} s...");
     let inject = now_us();
     press_hotkey();
     let shown_ok = wait_for(&path, "frame", inject, Duration::from_secs(2)).is_some();
     if !shown_ok {
-        eout!("WARN: no `frame` after the shown-idle hotkey; the shown-idle numbers may be of a hidden panel");
+        eprintln!("WARN: no `frame` after the shown-idle hotkey; the shown-idle numbers may be of a hidden panel");
     }
     sleep_ms(3000);
     let mut shown = idle_window("shown", pid, shown_s);
     shown["frame_seen"] = json!(shown_ok);
     let esc = now_us();
     if !press_to_pid(pid, KVK_ESCAPE, "\u{1b}") {
-        eout!("WARN: the panel isn't the foreground window after the shown idle; hiding it with the hotkey");
+        eprintln!("WARN: the panel isn't the foreground window after the shown idle; hiding it with the hotkey");
         press_hotkey();
     }
     if wait_for(&path, "hidden", esc, Duration::from_secs(2)).is_none() {
-        eout!("WARN: the panel did not log `hidden` after the shown-idle Esc");
+        eprintln!("WARN: the panel did not log `hidden` after the shown-idle Esc");
     }
 
     let (bin_path, bin_bytes) = binary_bytes(pid).unwrap_or_default();
-    out!("binary: {bin_path} {:.2} MB", bin_bytes as f64 / MB);
+    println!("binary: {bin_path} {:.2} MB", bin_bytes as f64 / MB);
 
     let keys_dropped: usize = cycles.iter().map(|c| c.keys_dropped).sum();
     #[allow(unused_mut)]
@@ -768,7 +724,7 @@ fn bench(
         summary["shows_not_foreground"] = json!(count(|c| c.shown_foreground == Some(false)));
         summary["hides_by_hotkey"] = json!(count(|c| c.esc_by_hotkey));
         summary["focus_not_returned"] = json!(count(|c| c.focus_back == Some(false)));
-        out!(
+        println!(
             "windows: panel not foreground after {} of {cycles_n} shows; {} keys skipped; focus not back after {} hides; {} hides by hotkey",
             summary["shows_not_foreground"],
             summary["keys_not_foreground"],
@@ -780,9 +736,9 @@ fn bench(
     match std::fs::OpenOptions::new().create(true).append(true).open(&out) {
         Ok(mut f) => {
             let _ = writeln!(f, "{summary}");
-            out!("appended the summary to {}", out.display());
+            println!("appended the summary to {}", out.display());
         }
-        Err(e) => eout!("WARN: could not append to {}: {e}", out.display()),
+        Err(e) => eprintln!("WARN: could not append to {}: {e}", out.display()),
     }
     0
 }
@@ -843,10 +799,21 @@ const METRICS: &[(&str, &str)] = &[
     ("timeouts + dropped keys", ""),
 ];
 
+/// The summary's columns: the stacks in the run's rows, in the order first seen.
+fn summary_columns(rows: &[Value]) -> Vec<String> {
+    let mut stacks: Vec<String> = vec![];
+    for stack in rows.iter().filter_map(|r| r["stack"].as_str()) {
+        if !stacks.iter().any(|s| s == stack) {
+            stacks.push(stack.to_string());
+        }
+    }
+    stacks
+}
+
 /// The median over rounds of each headline number, per stack, for one `--run-id`, from `results`.
 fn summary(run_id: &str, results: &Path) -> i32 {
     let Ok(text) = std::fs::read_to_string(results) else {
-        eout!("ERROR: no {}", results.display());
+        eprintln!("ERROR: no {}", results.display());
         return 1;
     };
     let rows: Vec<Value> = text
@@ -855,12 +822,16 @@ fn summary(run_id: &str, results: &Path) -> i32 {
         .filter(|v| v["run_id"] == run_id)
         .collect();
     if rows.is_empty() {
-        eout!("ERROR: no results with run_id {run_id}");
+        eprintln!("ERROR: no results with run_id {run_id}");
         return 1;
     }
-    let stacks = ["slint", "slint-gl", "gpui"];
-    out!("\nSUMMARY run {run_id}: median over rounds (min..max)");
-    out!("  {:<40} {:>26} {:>26} {:>26}", "", "slint (wgpu)", "slint-gl", "gpui");
+    let stacks = summary_columns(&rows);
+    println!("\nSUMMARY run {run_id}: median over rounds (min..max)");
+    let mut head = format!("  {:<40}", "");
+    for stack in &stacks {
+        head.push_str(&format!(" {stack:>26}"));
+    }
+    println!("{head}");
     for &(name, ptr) in METRICS {
         let cell = |stack: &str| -> String {
             let vals: Vec<f64> = rows
@@ -880,144 +851,27 @@ fn summary(run_id: &str, results: &Path) -> i32 {
             let (lo, hi) = vals.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
             format!("{:.2} ({:.2}..{:.2}) n={}", median(vals.clone()), lo, hi, vals.len())
         };
-        out!("  {:<40} {:>26} {:>26} {:>26}", name, cell(stacks[0]), cell(stacks[1]), cell(stacks[2]));
+        let mut line = format!("  {name:<40}");
+        for stack in &stacks {
+            line.push_str(&format!(" {:>26}", cell(stack)));
+        }
+        println!("{line}");
     }
     // Windows: what each panel actually rendered with (its `ready`).
-    for stack in stacks {
-        let mut seen: Vec<&str> = rows.iter().filter(|r| r["stack"] == stack).filter_map(|r| r["renderer"].as_str()).collect();
+    for stack in &stacks {
+        let mut seen: Vec<&str> = rows.iter().filter(|r| r["stack"] == *stack).filter_map(|r| r["renderer"].as_str()).collect();
         seen.dedup();
         for r in seen {
-            out!("  renderer {stack}: {r}");
+            println!("  renderer {stack}: {r}");
         }
     }
     0
-}
-
-/// `--run` (Windows): the whole benchmark, as run.sh does on macOS.
-#[cfg(windows)]
-fn run_all(args: &[String]) -> i32 {
-    use std::sync::atomic::Ordering;
-    let get = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
-    let num = |k: &str, d: u64| get(k).and_then(|s| s.parse::<u64>().ok()).unwrap_or(d);
-    let rounds = num("--rounds", 3).max(1);
-    let cycles = num("--cycles", 20).max(1);
-    let (hidden_s, shown_s) = (num("--hidden-idle", 30), num("--shown-idle", 10));
-    let stacks: Vec<String> = get("--stacks")
-        .unwrap_or_else(|| "slint,slint-gl,gpui".into())
-        .split(',')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if let Some(bad) = stacks.iter().find(|s| !["slint", "slint-gl", "gpui"].contains(&s.as_str())) {
-        eprintln!("ERROR: unknown stack {bad} (slint, slint-gl, gpui)");
-        return 2;
-    }
-    let dir = win::exe_dir();
-    let exe_for = |stack: &str| dir.join(if stack == "gpui" { "gpui-panel.exe" } else { "slint-panel.exe" });
-    let missing: Vec<String> =
-        stacks.iter().map(|s| exe_for(s)).filter(|p| !p.exists()).map(|p| p.display().to_string()).collect();
-    if !missing.is_empty() {
-        eprintln!("ERROR: missing next to the harness: {}", missing.join(", "));
-        eprintln!("Unzip the whole gpui-bench-win artifact into one folder and run .\\harness.exe --run from there.");
-        return 1;
-    }
-    // A panel left over from an earlier run would hold the hotkey (and the new one would fail to start). Refuse; never
-    // kill what this harness didn't launch.
-    let running = win::running(&["slint-panel.exe", "gpui-panel.exe"]);
-    if !running.is_empty() {
-        let list: Vec<String> = running.iter().map(|(n, p)| format!("{n} (pid {p})")).collect();
-        eprintln!("ERROR: already running: {}. Close it first (Task Manager > Details).", list.join(", "));
-        return 1;
-    }
-
-    let run_id = win::local_run_id();
-    let logs = dir.join("logs");
-    let _ = std::fs::create_dir_all(&logs);
-    let txt = dir.join(format!("results-{run_id}.txt"));
-    match std::fs::File::create(&txt) {
-        Ok(f) => *TEE.lock().unwrap_or_else(|e| e.into_inner()) = Some(f),
-        Err(e) => eprintln!("WARN: could not create {}: {e}", txt.display()),
-    }
-    // Per stack and round: launch and `ready` ~2 s, settle 2 s, ~1.7 s per cycle, the two idle windows, 3 s shown
-    // before the shown idle, 3 s between launches.
-    let per = 2.0 + 2.0 + 1.7 * cycles as f64 + hidden_s as f64 + 3.0 + shown_s as f64 + 3.0;
-    let minutes = (per * rounds as f64 * stacks.len() as f64 / 60.0).ceil() as u64;
-    out!(
-        "run {run_id}: {rounds} rounds x ({}), {cycles} cycles each; {}; {}; {}",
-        stacks.join(", "),
-        win::os_version(),
-        win::cpu_name(),
-        win::display_and_power()
-    );
-    out!("folder: {}", dir.display());
-    out!("");
-    out!("About to launch each panel in turn ({} interleaved by round), show it with Ctrl+Alt+Shift+F19, type", stacks.join(", "));
-    out!("\"abcdefghij\" into it, hide it with Esc, and measure it idle. Keys are only sent while a panel is the");
-    out!("foreground window.");
-    out!("");
-    out!("DON'T TOUCH THE KEYBOARD OR MOUSE for about {minutes} minutes, until SUMMARY appears. Leave this window in front;");
-    out!("the screen is kept awake. Ctrl+C stops the run (and closes the panel it started).");
-    for s in (1..=5).rev() {
-        print!("\rstarting in {s} s... ");
-        let _ = std::io::stdout().flush();
-        sleep_ms(1000);
-    }
-    println!();
-    win::keep_awake(true);
-    win::kill_child_on_ctrl_c();
-
-    let mut failed = 0;
-    for round in 1..=rounds {
-        for stack in &stacks {
-            out!("\n== round {round}/{rounds}: {stack}");
-            let log = log_path(stack);
-            let _ = std::fs::write(&log, b""); // this launch's events only
-            let out_log = logs.join(format!("{stack}.out.log"));
-            let mut cmd = std::process::Command::new(exe_for(stack));
-            cmd.env("BENCH_STACK", stack).current_dir(&dir);
-            if stack == "slint-gl" {
-                // The same Slint panel on femtovg's OpenGL renderer.
-                cmd.env("BENCH_SLINT_RENDERER", "femtovg");
-            }
-            if let Ok(f) = std::fs::File::create(&out_log) {
-                if let Ok(f2) = f.try_clone() {
-                    cmd.stdout(f).stderr(f2);
-                }
-            }
-            let mut child = match cmd.spawn() {
-                Ok(c) => c,
-                Err(e) => {
-                    eout!("round {round} {stack}: could not start {}: {e}", exe_for(stack).display());
-                    failed = 1;
-                    continue;
-                }
-            };
-            win::CHILD.store(child.id(), Ordering::SeqCst);
-            if bench(stack, &log, &results_path(), Some(child.id()), cycles as usize, hidden_s, shown_s, &run_id, round) != 0 {
-                eout!("round {round} {stack}: the harness failed (see above and {})", out_log.display());
-                failed = 1;
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            win::CHILD.store(0, Ordering::SeqCst);
-            let _ = std::fs::copy(&log, logs.join(format!("{run_id}-{stack}-r{round}.jsonl")));
-            sleep_ms(3000);
-        }
-    }
-    win::keep_awake(false);
-
-    summary(&run_id, &results_path());
-    out!("");
-    out!("results: {} (run_id {run_id}); logs: {}\\{run_id}-*.jsonl; this output: {}", results_path().display(), logs.display(), txt.display());
-    out!("Please send back {} and the logs folder.", txt.display());
-    failed
 }
 
 const USAGE: &str = "\
 usage: notrino-bench --stack <label> --log <file> --pid <pid> [--results <file>] [--cycles 20] [--hidden-idle 30] [--shown-idle 10] [--run-id ID] [--round N]
        notrino-bench --summary --run-id ID [--results <file>]
        notrino-bench seed --root <dir> --notes <n>
-       notrino-bench --run [--rounds 3] [--cycles 20] [--stacks slint,slint-gl,gpui]   (Windows)
 <label> is [a-z0-9-]+; --results defaults to results.jsonl in the working folder.";
 
 fn usage() -> ! {
@@ -1048,15 +902,6 @@ fn main() {
             }
         }
     }
-    if args.iter().any(|a| a == "--run") {
-        #[cfg(windows)]
-        std::process::exit(run_all(&args));
-        #[cfg(not(windows))]
-        {
-            eprintln!("--run is the Windows runner; on macOS use scripts/bench.sh");
-            std::process::exit(2)
-        }
-    }
     let run_id = get("--run-id").unwrap_or_else(|| now_us().to_string());
     let results = PathBuf::from(get("--results").unwrap_or_else(|| "results.jsonl".into()));
     if args.iter().any(|a| a == "--summary") {
@@ -1072,7 +917,7 @@ fn main() {
         &stack,
         Path::new(&log),
         &results,
-        Some(pid),
+        pid,
         num("--cycles", 20).max(1) as usize,
         num("--hidden-idle", 30),
         num("--shown-idle", 10),
@@ -1087,16 +932,10 @@ fn main() {
 mod win {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
-    use std::path::PathBuf;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Instant;
-    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, SYSTEMTIME};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND};
     use windows_sys::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
-    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-    };
     use windows_sys::Win32::System::Performance::{
         PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
         PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_MORE_DATA,
@@ -1107,10 +946,10 @@ mod win {
     };
     use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
-    use windows_sys::Win32::System::SystemInformation::{GetLocalTime, OSVERSIONINFOW};
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
     use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, PROCESS_VM_READ,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
@@ -1119,8 +958,6 @@ mod win {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
     pub const VK_ESC: u16 = VK_ESCAPE;
-    /// The panel `--run` launched (0 when none): Ctrl+C terminates it.
-    pub static CHILD: AtomicU32 = AtomicU32::new(0);
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -1137,10 +974,6 @@ mod win {
             }
             String::from_utf16_lossy(std::slice::from_raw_parts(p, n))
         }
-    }
-
-    pub fn exe_dir() -> PathBuf {
-        std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| PathBuf::from("."))
     }
 
     struct Process(HANDLE);
@@ -1304,36 +1137,6 @@ mod win {
         Some(String::from_utf16_lossy(&buf[..n as usize]))
     }
 
-    /// Running processes with one of these exe names: (name, pid).
-    pub fn running(names: &[&str]) -> Vec<(String, u32)> {
-        let mut found = vec![];
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
-                return found;
-            }
-            let mut e: PROCESSENTRY32W = zeroed();
-            e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-            let mut ok = Process32FirstW(snap, &mut e) != 0;
-            while ok {
-                let name = from_wide(e.szExeFile.as_ptr());
-                if names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-                    found.push((name, e.th32ProcessID));
-                }
-                ok = Process32NextW(snap, &mut e) != 0;
-            }
-            CloseHandle(snap);
-        }
-        found
-    }
-
-    /// Local time as YYYYMMDD-HHMMSS (as run.sh's run id).
-    pub fn local_run_id() -> String {
-        let mut t: SYSTEMTIME = unsafe { zeroed() };
-        unsafe { GetLocalTime(&mut t) };
-        format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
-    }
-
     pub fn os_version() -> String {
         use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
         let mut v: OSVERSIONINFOW = unsafe { zeroed() };
@@ -1385,25 +1188,19 @@ mod win {
         format!("primary display {hz}; {power}")
     }
 
-    /// Keeps the display and the system awake while the run lasts (as `caffeinate -dimsu` on macOS).
-    pub fn keep_awake(on: bool) {
-        let flags = if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
-        unsafe { SetThreadExecutionState(flags) };
+    /// Keeps the display and the system awake while it lives (as `caffeinate -dimsu` on macOS).
+    pub struct KeepAwake;
+
+    /// The display and the system stay awake until the guard drops.
+    pub fn keep_awake() -> KeepAwake {
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
+        KeepAwake
     }
 
-    unsafe extern "system" fn on_ctrl(_ctrl_type: u32) -> i32 {
-        let pid = CHILD.swap(0, Ordering::SeqCst);
-        if pid != 0 {
-            if let Some(p) = open(pid, PROCESS_TERMINATE) {
-                TerminateProcess(p.0, 1);
-            }
+    impl Drop for KeepAwake {
+        fn drop(&mut self) {
+            unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
         }
-        0 // and on to the default handler, which ends the harness
-    }
-
-    /// Ctrl+C (or closing the console) terminates the panel this harness launched, and only that one.
-    pub fn kill_child_on_ctrl_c() {
-        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
     }
 }
 
@@ -1480,6 +1277,15 @@ mod tests {
         std::io::Write::write_all(&mut f, b"me\",\"t_us\":12}\n").unwrap();
         assert_eq!(find_after(&log, "frame", 11), Some(12));
         assert_eq!(with_events(&log, |evs| evs.len()), 4);
+    }
+
+    #[test]
+    fn the_summary_has_a_column_for_each_stack_in_the_run() {
+        let results = [("r1", "slint"), ("r1", "gpui"), ("r2", "other"), ("r1", "slint")];
+        let all: Vec<Value> = results.iter().map(|(run, stack)| serde_json::json!({"run_id": run, "stack": stack})).collect();
+        let rows_of = |run: &str| -> Vec<Value> { all.iter().filter(|r| r["run_id"] == run).cloned().collect() };
+        assert_eq!(summary_columns(&rows_of("r1")), ["slint", "gpui"]);
+        assert_eq!(summary_columns(&rows_of("r2")), ["other"]);
     }
 
     #[test]

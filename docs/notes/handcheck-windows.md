@@ -1,0 +1,47 @@
+# Hand check on Windows
+
+For whoever runs the unsigned Windows build of the GPUI app on a Windows PC. It runs only in a throwaway sandbox: it
+can't reach your notes, your settings or your Recycle Bin, and the script removes the sandbox when you're done.
+
+## Set up
+1. Download the `notrino-gpui-win` artifact and unzip the whole thing into one folder. It holds `notrino-gpui.exe`,
+   `notrino-bench.exe`, `handcheck.ps1` and this note. Keep the three files together: the script looks for
+   `notrino-bench.exe` beside itself.
+2. The files are unsigned, so SmartScreen may stop them ("Windows protected your PC"): choose **More info > Run
+   anyway**. Unblocking the zip first (Properties > **Unblock**) covers every file in it.
+3. Open PowerShell in that folder and run:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File handcheck.ps1 -Exe .\notrino-gpui.exe
+   ```
+   The script makes the sandbox with 2000 seeded notes, starts the app there and waits.
+
+## What to try
+- **Open the panel:** Ctrl+Alt+Shift+J (the sandbox registers no other shortcut).
+- **Tray:** the Nōtrino icon sits in the notification area (you may need to open the hidden icons with the up arrow).
+  Its menu has Quit; quitting is how you finish. The script then removes the sandbox.
+- **Typing, tags, Browse, Settings:** use the panel as you would. Note anything that looks wrong or feels slow.
+- **Resize probe:** Ctrl+Shift+G, with the panel open. It resizes the panel through a few sizes and records whether the
+  window followed cleanly. When the app has quit the script prints `resize probe: <n> runs, <m> not clean`.
+- **Window behavior:** `-Behavior normal` (the default), `always_on_top`, or `hide_on_click_away`:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File handcheck.ps1 -Exe .\notrino-gpui.exe -Behavior always_on_top
+  ```
+  The sandbox guard refuses `hide_on_click_away` (a focus blip would hide the panel), so the app says so and quits at
+  once when you ask for it.
+- `-Keep` leaves the sandbox (notes, settings, trace, output) and prints its folder; delete the folder when you're done.
+  `-Notes 500` seeds fewer notes.
+
+## The bench run
+```powershell
+powershell -ExecutionPolicy Bypass -File handcheck.ps1 -Exe .\notrino-gpui.exe -Bench [-Rounds 3] [-Cycles 20]
+```
+Per round it starts the app in a fresh sandbox, shows the panel with a test shortcut, types into it, hides it and
+measures it idle, then removes the sandbox. **Don't touch the keyboard or the mouse until SUMMARY appears** (about ten
+minutes for the defaults); keys are sent only to the app's own window, but a click elsewhere spoils the round. Close any
+other copy of the app first. The screen is kept awake meanwhile. Plug in the PC and turn off battery saver.
+
+## What to send back
+- For the hand check: what you saw that looked wrong or felt slow, the `resize probe:` line, and whether the tray icon,
+  the shortcut and Quit worked.
+- For `-Bench`: `results-<run id>.txt` and `results.jsonl`, both written beside `handcheck.ps1`.
+- Anything the script or the app printed in red.

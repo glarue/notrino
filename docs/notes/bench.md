@@ -1,7 +1,8 @@
 # The bench build, the hand checks and the bench run
 
-The **bench build** is the app built with the `bench` feature (`cargo build -p notrino --release --features bench`):
-optimized like a release, but it starts only in a sandbox. Without `NOTRINO_SANDBOX` and `NOTRINO_TRASH_DIR` it
+The **bench build** is an app built with the `bench` feature (`cargo build -p notrino --release --features bench` for the
+Slint app, `cargo build -p notrino-gpui --release --features bench` for the GPUI app): optimized like a release, but it
+starts only in a sandbox. Without `NOTRINO_SANDBOX` and `NOTRINO_TRASH_DIR` it
 refuses to start, and with them it runs every check of the smoke run's sandbox guard, so it can't reach your notes,
 your Trash or your settings. It registers only the test shortcuts, never the one in your settings:
 
@@ -31,33 +32,47 @@ anything else is left alone, and the script says so.
 ## Hand checks
 ### macOS
 ```zsh
-scripts/handcheck.sh [slint] [--keep]
+scripts/handcheck.sh [slint|gpui] [--keep] [--behavior normal|hide_on_click_away|always_on_top]
 ```
+`--behavior` sets the sandbox settings' `window_behavior` (default `normal`, the template's). The app's sandbox guard
+refuses `hide_on_click_away` (a focus blip would hide the panel), so that value makes the app say so and quit.
+
 It builds the bench build, makes a sandbox with 2000 seeded notes, launches the app and prints
 `Press Ctrl+Opt+Cmd+J to open the panel. Quit Nōtrino from its menu-bar icon to finish.` When the app quits, the
 sandbox is removed; with `--keep` it stays (its notes, settings, trace and the app's output) and its path is printed:
 remove it when you're done. Ctrl+C stops the app and removes the sandbox. No permission is needed: you press the keys.
 
 ### Windows
-The Slint app has no Windows panel host yet, so this hand check applies from phase 1, when the GPUI app's Windows panel exists.
-
-`scripts/handcheck.ps1` runs beside `notrino-bench.exe`, which seeds the notes. From the repo:
+The Slint app has no Windows panel host; this hand check is for the GPUI app. `scripts/handcheck.ps1` runs beside
+`notrino-bench.exe`, which seeds the notes. From the repo:
 ```powershell
-cargo build -p notrino --release --features bench
+cargo build -p notrino-gpui --release --features bench
 cargo build -p notrino-bench --release
 Copy-Item scripts\handcheck.ps1 target\release\
-powershell -ExecutionPolicy Bypass -File target\release\handcheck.ps1 -Exe target\release\notrino.exe [-Notes 2000] [-Keep]
+powershell -ExecutionPolicy Bypass -File target\release\handcheck.ps1 -Exe target\release\notrino-gpui.exe `
+    [-Notes 2000] [-Keep] [-Behavior normal|hide_on_click_away|always_on_top] [-Bench [-Rounds 3] [-Cycles 20]]
 ```
+CI uploads the same files as the `notrino-gpui-win` artifact, with `docs/notes/handcheck-windows.md` (the steps for the
+person running it).
 The sandbox is `notrino-bench.<random>` in the system's `LocalAppData\Temp` (the known folder, whatever `TEMP` or
 `TMP` say: the guard takes a sandbox only there), holding `home\AppData\Roaming\Notrino\settings.toml`, `tmp`, `trash`
 and `notes`. The app gets `NOTRINO_HOME` (which stands in for the home folder on Windows), `TEMP`, `TMP`,
 `NOTRINO_TRACE=1`, `NOTRINO_SANDBOX` and `NOTRINO_TRASH_DIR` for its own process only. Press Ctrl+Alt+Shift+J to
-open the panel and quit Nōtrino from its tray icon to finish; the sandbox is removed then (kept with `-Keep`).
+open the panel and quit Nōtrino from its tray icon to finish; the sandbox is removed then (kept with `-Keep`). Ctrl+Shift+G
+runs the resize probe; when the app has quit, the script prints `resize probe: <n> runs, <m> not clean` from the trace.
+`-Behavior` sets the settings' `window_behavior` (default `normal`: the sandbox guard refuses `hide_on_click_away`).
+
+`-Bench` replaces the wait with the bench run: per round, in a fresh sandbox, it starts the app, runs
+`notrino-bench.exe --stack gpui --log <trace> --pid <pid> --results results.jsonl --cycles <Cycles> --run-id <id> --round <n>`,
+stops that pid and removes the sandbox; then `notrino-bench.exe --summary`. `results.jsonl` and `results-<id>.txt` (the
+run's output, errors excepted) land beside the script. Don't touch the keyboard or mouse until SUMMARY appears.
 
 ## The bench run (macOS)
 ```zsh
 [ROUNDS=3] [CYCLES=20] [NOTES=2000] [APPS="slint"] scripts/bench.sh
 ```
+`APPS` is `slint`, `gpui` or both (`APPS="slint gpui"`): each round runs the apps one after the other, so the two
+interleave, which is how the phase gates run it.
 It builds each app's bench build (copied to `target/bench/notrino-<app>`) and the harness (`tools/bench`) once. Then,
 per round and app: a fresh sandbox seeded with `NOTES` notes, the app launched there, the harness on that pid
 (`CYCLES` show, type and hide cycles through the hotkey, then 30 s idle hidden and 10 s idle shown), that pid stopped,
@@ -65,8 +80,8 @@ its trace copied and the sandbox removed. About 80 s per round and app, so rough
 after the build; leave the computer alone meanwhile.
 
 - Results: one line per round in `target/bench/results.jsonl`; the run ends with the harness's summary of its run id
-  (`notrino-bench --summary --run-id <id> --results target/bench/results.jsonl`). The summary's columns are `slint`,
-  `slint-gl` and `gpui`, so the Slint app's runs are labeled `slint`.
+  (`notrino-bench --summary --run-id <id> --results target/bench/results.jsonl`). The summary has a column for each
+  stack in the run, in the order first seen (the labels are the `APPS` words: `slint`, `gpui`).
 - Traces: `target/bench/logs/<run id>-<app>-r<round>.jsonl`.
 - Exit 0 done, 1 a round failed (the run stops there, after printing the app's last output lines), 2 not started.
 - It warns in Low Power Mode (the numbers come out slower).

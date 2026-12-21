@@ -14,7 +14,7 @@
 #   sandbox_stop            stops $PID (TERM, then KILL after 5 s), only while it is this shell's own child
 #   bench_app <app>         prints the app to run: the NOTRINO_BENCH_APP seam, or target/bench/notrino-<app>
 #   bench_harness           prints the harness to run: the NOTRINO_BENCH_HARNESS seam, or target/release/notrino-bench
-#   bench_build <app>       builds the bench app (slint) into target/bench/notrino-<app> and prints its path
+#   bench_build <app>       builds the bench app (slint or gpui) into target/bench/notrino-<app> and prints its path
 #   bench_build_harness     builds the harness (tools/bench) and prints its path
 #
 # Test seams, honored only as named: NOTRINO_BENCH_APP (a fake app, refused unless a #! script), NOTRINO_BENCH_HARNESS
@@ -89,11 +89,12 @@ sandbox_make() {
 
 # Starts $1 in $S as the smoke run starts the app: in the sandbox, with only the sandbox's env.
 sandbox_launch() {
-  local bin
+  local bin dir
   PID=""
   sandbox_ok "${S:-}" || { SANDBOX_WHY="no sandbox to launch in: $SANDBOX_WHY"; return 1; }
   [ -f "${1:-}" ] && [ -x "$1" ] || { SANDBOX_WHY="${1:-(none)} isn't an executable file"; return 1; }
-  bin="$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")" || { SANDBOX_WHY="can't resolve $1"; return 1; }
+  dir="$(cd "$(dirname "$1")" && pwd -P)" || { SANDBOX_WHY="can't resolve $1"; return 1; }
+  bin="$dir/$(basename "$1")"
   TRACE="$S/home/Library/Logs/jot-spike/notrino.jsonl"
   (cd "$S" && exec env -i HOME="$S/home" CFFIXED_USER_HOME="$S/home" TMPDIR="$S/tmp" PATH=/usr/bin:/bin \
     NOTRINO_TRACE=1 NOTRINO_SANDBOX="$S" NOTRINO_TRASH_DIR="$S/trash" MallocLargeCache=0 "$bin") \
@@ -156,20 +157,27 @@ bench_harness() {
     bench_build_harness
   fi
 }
-# Cargo's output goes to stderr: stdout is the path alone.
+# Builds package $2 (binary $3) as a bench build and moves it to target/bench/notrino-$1. Cargo's output goes to stderr:
+# stdout is the path alone. The binary is a new file moved into place, never the old one rewritten: macOS can kill a
+# signed binary changed in place (its code signature is cached), and a bench app may still be running the old one. A
+# failed copy or move leaves no .new file.
+bench_build_pkg() {
+  local app="$1" pkg="$2" bin="$3" dest="$SANDBOX_ROOT/target/bench/notrino-$1"
+  (cd "$SANDBOX_ROOT" && cargo build -p "$pkg" --release --features bench) >&2 || return 1
+  if ! { mkdir -p "$SANDBOX_ROOT/target/bench" &&
+    cp "$SANDBOX_ROOT/target/release/$bin" "$dest.new" &&
+    mv -f "$dest.new" "$dest"; }; then
+    /bin/rm -f "$dest.new"
+    return 1
+  fi
+  echo "$dest"
+}
 bench_build() {
   case "${1:-}" in
-    slint)
-      (cd "$SANDBOX_ROOT" && cargo build -p notrino --release --features bench) >&2 || return 1
-      # A new file moved into place, never the old one rewritten: macOS can kill a signed binary changed in place (its
-      # code signature is cached), and a bench app may still be running the old one.
-      mkdir -p "$SANDBOX_ROOT/target/bench" &&
-        cp "$SANDBOX_ROOT/target/release/notrino" "$SANDBOX_ROOT/target/bench/notrino-slint.new" &&
-        mv -f "$SANDBOX_ROOT/target/bench/notrino-slint.new" "$SANDBOX_ROOT/target/bench/notrino-slint" || return 1
-      echo "$SANDBOX_ROOT/target/bench/notrino-slint"
-      ;;
+    slint) bench_build_pkg slint notrino notrino ;;
+    gpui) bench_build_pkg gpui notrino-gpui notrino-gpui ;;
     *)
-      echo "bench_build: no bench build for '${1:-}' (slint)" >&2
+      echo "bench_build: no bench build for '${1:-}' (slint, gpui)" >&2
       return 1
       ;;
   esac

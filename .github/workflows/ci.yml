@@ -66,9 +66,12 @@ jobs:
         run: cargo check -p notrino --features bench
       - if: runner.os == 'Windows'
         run: cargo test -p notrino-bench
-      # The Windows hand-check launcher: parsed, never run here.
+      # The Windows hand-check launcher: parsed, never run here, by PowerShell 7 and by Windows PowerShell 5.1.
       - if: runner.os == 'Windows'
         shell: pwsh
+        run: $null = [scriptblock]::Create((Get-Content -Raw scripts/handcheck.ps1))
+      - if: runner.os == 'Windows'
+        shell: powershell
         run: $null = [scriptblock]::Create((Get-Content -Raw scripts/handcheck.ps1))
       # The unsigned Windows build of the GPUI app (the bench build, sandbox-only), with the bench and the hand-check
       # launcher, for the hand check on a Windows PC.
@@ -80,7 +83,7 @@ jobs:
         shell: pwsh
         run: |
           $null = New-Item -ItemType Directory dist
-          Copy-Item target/release/notrino-gpui.exe, target/release/notrino-bench.exe, scripts/handcheck.ps1 dist/
+          Copy-Item target/release/notrino-gpui.exe, target/release/notrino-bench.exe, scripts/handcheck.ps1, docs/notes/handcheck-windows.md dist/
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:

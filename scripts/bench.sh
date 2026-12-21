@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # The bench run: each app's bench build, measured by the harness (tools/bench), in a fresh throwaway sandbox per round.
 #   [ROUNDS=3] [CYCLES=20] [NOTES=2000] [APPS="slint"] scripts/bench.sh
+# APPS: slint, gpui or both ("slint gpui"): each round runs the apps one after the other, so the two interleave.
 # It builds each app's bench build (target/bench/notrino-<app>) and the harness once, then per round and app: makes a
 # sandbox (scripts/lib/sandbox.sh), seeds NOTES notes into its new, empty notes folder, launches the app there, runs the
 # harness on that pid (CYCLES show, type and hide cycles, then the idle windows), stops that pid alone, copies the trace
 # to target/bench/logs/<run id>-<app>-r<round>.jsonl and removes the sandbox. Each round adds a line to
-# target/bench/results.jsonl; the run ends with the harness's summary of its run id (its columns are slint, slint-gl
-# and gpui). Exit 0 done, 1 a round failed (the run stops there), 2 not started.
+# target/bench/results.jsonl; the run ends with the harness's summary of its run id (a column per app).
+# Exit 0 done, 1 a round failed (the run stops there), 2 not started.
 # It refuses to start while an app from target/bench/ runs, and warns in Low Power Mode. Only the owner runs it
 # (docs/notes/bench.md): the harness posts the bench build's test hotkey and needs Accessibility for the terminal.
 # Test seams, honored only as named (scripts/lib/sandbox.sh): NOTRINO_BENCH_APP, NOTRINO_BENCH_HARNESS,
@@ -14,6 +15,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd -P)"
 . "$HERE/lib/sandbox.sh"
+set -f # no globbing: APPS is split unquoted below, and a '*' in it must stay a '*' (the label check refuses it)
 cd "$SANDBOX_ROOT" || exit 2
 
 RESULTS=target/bench/results.jsonl
@@ -35,8 +37,9 @@ for app in $APPS; do
   case "$app" in *[!a-z0-9-]*) not_started "APPS: '$app' isn't a label ([a-z0-9-]+)" ;; esac
 done
 
-# An app from any checkout's target/bench/ that still runs (an earlier run's, whose traps a SIGKILL skipped, or a hand check's) would
-# take the test hotkeys too. It is matched by the executable path in the process list; nothing is signaled.
+# An app from any checkout's target/bench/ that still runs (an earlier run's, whose traps a SIGKILL skipped, or a hand
+# check's) would take the test hotkeys too. It is matched by the executable path in the process list; nothing is
+# signaled.
 PROCS="$(ps -axww -o pid=,comm= 2>/dev/null)"
 [ -n "$PROCS" ] || not_started "can't list the processes (ps) to look for a bench app that still runs"
 while read -r pid path; do
