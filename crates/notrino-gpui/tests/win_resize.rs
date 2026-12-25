@@ -30,22 +30,26 @@ mod win {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use gpui::{div, prelude::*, px, rgb, size, AsyncApp, Bounds, Context, Entity, Window};
+    use gpui::{div, prelude::*, px, rgb, size, AsyncApp, Bounds, Context, Entity, MouseButton, Window};
     use gpui::{WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions};
     use notrino_app::placement::Rect;
     use notrino_gpui::panel::host::windows::PanelHost;
     use notrino_gpui::panel::ops::PanelOps;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::Graphics::Dwm::DwmFlush;
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, CreateRectRgn, CreateSolidBrush, GdiFlush, GetDC, RedrawWindow,
         SelectObject, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
     };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, RegisterClassW, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, RegisterClassW, SetCursorPos, SetWindowPos, HWND_TOPMOST, MA_NOACTIVATE,
+        SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     const W: i32 = 640;
@@ -54,8 +58,9 @@ mod win {
     const TALL: i32 = BASE + GROW;
     /// The tall frame's top-left corner.
     const AT: (i32, i32) = (100, 100);
-    /// Resizes per way: half grow, half shrink.
+    /// Resizes per way: half grow, half shrink. The tall window gets more: it is the one that must show none.
     const RESIZES: usize = 120;
+    const RESIZES_TALL: usize = 480;
 
     /// How the new rect and the new content are put on the screen.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,11 +77,14 @@ mod win {
 
     struct Card {
         grown: bool,
+        /// Left presses the panel's window got.
+        presses: usize,
     }
 
     impl Render for Card {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             div()
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, _| this.presses += 1))
                 .size_full()
                 .flex()
                 .flex_col()
@@ -86,13 +94,28 @@ mod win {
         }
     }
 
+    /// Left presses the window behind the panel got.
+    static BEHIND: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn behind(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        match msg {
+            // It stays behind the panel when clicked.
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+            WM_LBUTTONDOWN => {
+                BEHIND.fetch_add(1, Ordering::SeqCst);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w, l),
+        }
+    }
+
     /// A magenta window behind the panel, so what shows through is known.
     fn backdrop() {
         let class: Vec<u16> = "notrino-win-resize\0".encode_utf16().collect();
         // SAFETY: plain Win32 calls; the class name outlives them, the brush lives as long as the class.
         unsafe {
             let mut wc: WNDCLASSW = std::mem::zeroed();
-            wc.lpfnWndProc = Some(DefWindowProcW);
+            wc.lpfnWndProc = Some(behind);
             wc.hbrBackground = CreateSolidBrush(0x00ff_00ff);
             wc.lpszClassName = class.as_ptr();
             assert!(RegisterClassW(&wc) != 0, "RegisterClassW: {}", std::io::Error::last_os_error());
@@ -239,7 +262,8 @@ mod win {
             move || read(step, stop)
         });
         let t0 = Instant::now();
-        for i in 1..=RESIZES {
+        let resizes_asked = if way == Way::Tall { RESIZES_TALL } else { RESIZES };
+        for i in 1..=resizes_asked {
             // A press comes at any point of a frame: the waits differ by a few ms, 90 to 121.
             cx.background_executor().timer(Duration::from_millis(90 + (i as u64 * 13) % 32)).await;
             step.store(i, Ordering::SeqCst);
@@ -265,12 +289,48 @@ mod win {
             *kinds.entry(format!("{what} {}", look.iter().collect::<String>())).or_default() += 1;
         }
         println!(
-            "win_resize {way:?}: {} of {RESIZES} resizes showed a wrong frame; {} looks, one every {:.1} ms; wrong looks {kinds:?}",
+            "win_resize {way:?}: {} of {resizes_asked} resizes showed a wrong frame; {} looks, one every {:.1} ms; wrong looks {kinds:?}",
             resizes.len(),
             seen.looks,
             took.as_secs_f64() * 1000.0 / seen.looks as f64,
         );
         resizes.len()
+    }
+
+    /// Clicks at `y` px under the tall frame's top, with the real mouse; who got the press: (the panel, the window behind).
+    async fn click(y: i32, view: &Entity<Card>, cx: &mut AsyncApp) -> (usize, usize) {
+        let before = (view.read_with(cx, |v, _| v.presses), BEHIND.load(Ordering::SeqCst));
+        // SAFETY: plain input calls, with one mouse INPUT each.
+        unsafe {
+            SetCursorPos(AT.0 + W / 2, AT.1 + y);
+            for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+                let mut input: INPUT = std::mem::zeroed();
+                input.r#type = INPUT_MOUSE;
+                input.Anonymous.mi.dwFlags = flags;
+                SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+        cx.background_executor().timer(Duration::from_millis(300)).await;
+        (view.read_with(cx, |v, _| v.presses) - before.0, BEHIND.load(Ordering::SeqCst) - before.1)
+    }
+
+    /// The tall window's see-through part takes no click: the window behind gets it. The card takes its own, and so
+    /// does the band once the panel has grown over that place.
+    async fn clicks(hwnd: HWND, view: &Entity<Card>, cx: &mut AsyncApp) {
+        let mut got = Vec::new();
+        for (grown, y) in [(false, GROW + 50), (true, GROW / 2), (false, GROW / 2)] {
+            let mut app = cx.clone();
+            resize(Way::Tall, hwnd, grown, || {
+                view.update(&mut app, |v, cx| {
+                    v.grown = grown;
+                    cx.notify();
+                })
+            });
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            got.push(click(y, view, cx).await);
+        }
+        println!("win_resize clicks (panel, behind): card {:?}, band {:?}, above the card {:?}", got[0], got[1], got[2]);
+        assert_eq!(got, [(1, 0), (1, 0), (0, 1)]);
     }
 
     pub fn main() {
@@ -295,7 +355,7 @@ mod win {
             let made = Rc::new(RefCell::new(None));
             let m = made.clone();
             let opening = cx.open_window(options, move |_, cx| {
-                let view = cx.new(|_| Card { grown: false });
+                let view = cx.new(|_| Card { grown: false, presses: 0 });
                 *m.borrow_mut() = Some(view.clone());
                 view
             });
@@ -313,8 +373,10 @@ mod win {
                 // SAFETY: a plain query.
                 assert_eq!(unsafe { GetDpiForWindow(hwnd) }, 96, "the rects here are pixels: 100 % scaling only");
                 for way in [Way::Plain, Way::AtOnce, Way::Timed, Way::Tall] {
-                    measure(way, hwnd, &view, cx).await;
+                    let wrong = measure(way, hwnd, &view, cx).await;
+                    assert!(way != Way::Tall || wrong == 0, "the tall window showed {wrong} wrong frames");
                 }
+                clicks(hwnd, &view, cx).await;
                 cx.update(|cx| cx.quit());
             })
             .detach();
