@@ -1,4 +1,4 @@
-//! The panel's view: the card, the probe field, Close, and the resize probe. Its inputs go to the shell through
+//! The panel's view: the card, the probe field, Close, and the resize probe with its button. Its inputs go to the shell through
 //! `raise`; its native window calls go through `dispatch::defer_native`, outside any GPUI update.
 use std::rc::Rc;
 use std::time::Duration;
@@ -21,6 +21,7 @@ actions!(panel, [Dismiss, QuitApp, ResizeProbe]);
 const CONTEXT: &str = "NotrinoPanel";
 const CARD_PADDING: f32 = 16.0;
 const CLOSE_PX: f32 = 20.0;
+const PROBE_LABEL_PX: f32 = 11.0;
 /// How long after its ask the probe judges the resize.
 const PROBE_SETTLE: Duration = Duration::from_millis(250);
 
@@ -232,6 +233,28 @@ impl Render for PanelView {
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, _| (this.raise)(Input::Close)))
                     .child("×"),
+            )
+            // The resize probe's button, for when another app holds its key. Bottom right: the window grows upward, so
+            // it stays under the pointer.
+            .child(
+                div()
+                    .id("resize-probe")
+                    .role(Role::Button)
+                    .named("Resize probe")
+                    .absolute()
+                    .bottom(px(6.))
+                    .right(px(6.))
+                    .px(px(8.))
+                    .py(px(2.))
+                    .rounded(px(RADIUS_PX))
+                    .border_1()
+                    .border_color(color(k.hairline))
+                    .text_size(px(PROBE_LABEL_PX))
+                    .text_color(color(k.dim))
+                    .hover(|s| s.bg(color(k.hover)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, window, cx| this.probe(&ResizeProbe, window, cx)))
+                    .child("Resize probe"),
             )
             // The frame events: painted last in every frame.
             .child(canvas(|_, _, _| (), move |_, _, window, cx| frames.painted(window.viewport_size(), cx)).absolute().size_0())
@@ -497,5 +520,34 @@ mod tests {
         assert!(!view.read_with(cx, |v, _| v.grown));
         cx.executor().advance_clock(Duration::from_millis(250));
         assert_eq!(logged("resize_probe")[0]["asked"], serde_json::json!([640, 220]));
+    }
+
+    /// The probe's button does what its key does (another app may hold the key), press after press, and leaves the
+    /// keyboard in the field.
+    #[gpui::test]
+    fn the_probe_button_grows_and_shrinks_the_window_and_typing_still_lands(cx: &mut TestAppContext) {
+        cx.update(crate::ui_loop::install);
+        let (view, cx, _) = panel(cx);
+        let base = Rect { x: 100, y: 500, w: 640, h: 220 };
+        let ops = Rc::new(ProbeWindow {
+            at: Cell::new(base),
+            view: view.downgrade(),
+            app: cx.update(|_, cx| cx.to_async()),
+            resized: RefCell::default(),
+        });
+        let o = ops.clone();
+        cx.update(|_, cx| view.update(cx, |v, _| v.set_ops(o)));
+        show(&view, cx);
+        assert_eq!(find(cx, "Resize probe").expect("the button is in the tree").role, "Button");
+
+        for _ in 0..2 {
+            click(cx, "Resize probe");
+            crate::dispatch::run_deferred();
+            cx.run_until_parked();
+        }
+        let tall = Rect { x: 100, y: 300, w: 640, h: 420 };
+        assert_eq!(*ops.resized.borrow(), [(tall, false), (base, true)]);
+        type_text(cx, "abc");
+        assert_eq!(field_text(cx), "abc");
     }
 }

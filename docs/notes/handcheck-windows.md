@@ -21,8 +21,9 @@ can't reach your notes, your settings or your Recycle Bin, and the script remove
   A left click opens the panel; a right click opens the menu, which has Quit. Quitting is how you finish. The script then removes the sandbox.
 - **Typing:** use the panel as you would. Note anything that looks wrong or feels slow. The GPUI build is so far a
   plain text field (no tags, Browse or Settings yet).
-- **Resize probe:** Ctrl+Shift+G, with the panel open. Each press grows the panel and the next shrinks it back, and each
-  records whether the window followed cleanly: press it a few times. When the app has quit the script prints `resize probe: <n> runs, <m> not clean`.
+- **Resize probe:** the **Resize probe** button at the panel's bottom right (or Ctrl+Shift+G, unless another app has taken
+  it). Each press grows the panel and the next shrinks it back, and each records whether the window followed cleanly:
+  press it a few times. When the app has quit the script prints `resize probe: <n> runs, <m> not clean`.
   While the probe has grown the panel, any blur doesn't follow the new size yet (a known gap): judge the blur with the
   panel at its normal size.
 - **Window behavior:** `-Behavior hide_on_click_away` (the default, as on a fresh install), `normal` or `always_on_top`:
@@ -44,7 +45,7 @@ other copy of the app first. The screen is kept awake meanwhile. Plug in the PC 
 
 ## What to send back
 - For the hand check: `results-<run id>.txt`, written beside `handcheck.ps1` (it holds the app's own output, such as a
-  refusal or a warning), plus what you saw that looked wrong or felt slow, the `resize probe:` line, and whether the tray icon,
-  the shortcut and Quit worked.
+  refusal or a warning, the `resize probe:` line and the exit code), plus what you saw that looked wrong or felt slow,
+  and whether the tray icon, the shortcut and Quit worked.
 - For `-Bench`: `results-<run id>.txt` and `results.jsonl`, both written beside `handcheck.ps1`.
 - Anything the script or the app printed in red.

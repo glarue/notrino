@@ -42,8 +42,8 @@ It builds the bench build, makes a sandbox with 2000 seeded notes, launches the 
 `Press Ctrl+Opt+Cmd+J to open the panel. Quit Nōtrino from its menu-bar icon to finish.` When the app quits, the
 sandbox is removed; with `--keep` it stays (its notes, settings, trace and the app's output) and its path is printed:
 remove it when you're done. Ctrl+C stops the app and removes the sandbox. No permission is needed: you press the keys.
-While the resize probe (Cmd+Shift+G) has grown the panel, the blur doesn't follow the new size yet: judge the blur with
-the panel at its normal size.
+While the resize probe (its button, or Cmd+Shift+G) has grown the panel, the blur doesn't follow the new size yet:
+judge the blur with the panel at its normal size.
 
 ### Windows
 The Slint app has no Windows panel host; this hand check is for the GPUI app. `scripts/handcheck.ps1` runs beside
@@ -61,8 +61,9 @@ The sandbox is `notrino-bench.<random>` in the system's `LocalAppData\Temp` (the
 `TMP` say: the guard takes a sandbox only there), holding `home\AppData\Roaming\Notrino\settings.toml`, `tmp`, `trash`
 and `notes`. The app gets `NOTRINO_HOME` (which stands in for the home folder on Windows), `TEMP`, `TMP`,
 `NOTRINO_TRACE=1`, `NOTRINO_SANDBOX` and `NOTRINO_TRASH_DIR` for its own process only. Press Ctrl+Alt+Shift+J to
-open the panel and quit Nōtrino from its tray icon to finish; the sandbox is removed then (kept with `-Keep`). Ctrl+Shift+G
-runs the resize probe; when the app has quit, the script prints `resize probe: <n> runs, <m> not clean` from the trace.
+open the panel and quit Nōtrino from its tray icon to finish; the sandbox is removed then (kept with `-Keep`). The
+panel's Resize probe button (or Ctrl+Shift+G) runs the resize probe; when the app has quit, the script prints
+`resize probe: <n> runs, <m> not clean` from the trace, and the app's exit code.
 `-Behavior` sets the settings' `window_behavior` (default `hide_on_click_away`, Windows' default; the script gives the
 app `NOTRINO_SANDBOX_HANDCHECK=1`, which the sandbox guard needs to take that value).
 
