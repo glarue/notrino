@@ -13,6 +13,11 @@ path = "src/lib.rs"
 name = "notrino-gpui"
 path = "src/main.rs"
 
+# Opens a real window and reads the screen, on Windows only (elsewhere it does nothing): GPUI's loop wants its `main`.
+[[test]]
+name = "win_resize"
+harness = false
+
 [features]
 default = ["runtime-shaders"]
 # Compiles GPUI's Metal shaders at launch; needed where the build machine has no Metal Toolchain (spec §3).
