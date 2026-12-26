@@ -1,0 +1,168 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-25 17:33:46
++++ b/Cargo.toml	2026-12-25 17:34:04
+@@ -107,7 +107,14 @@
+     "Win32_Graphics_Direct3D11",
+     "Win32_Graphics_DirectComposition",
+     "Win32_Graphics_Dxgi_Common",
++    "Foundation_Numerics",
++    "System",
++    "UI_Composition_Desktop",
++    "Win32_System_WinRT_Composition",
+ ]
++
++[target.'cfg(target_os = "windows")'.dependencies.windows-numerics]
++version = "0.3"
+ 
+ [target.'cfg(target_os = "windows")'.build-dependencies.find-msvc-tools]
+ version = "0.1.11"
+diff -ruN a/src/directx_renderer.rs b/src/directx_renderer.rs
+--- a/src/directx_renderer.rs	2026-12-25 17:33:46
++++ b/src/directx_renderer.rs	2026-12-25 17:34:04
+@@ -44,10 +44,6 @@
+                 ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+                 ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
+             },
+-            DirectComposition::{
+-                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
+-                IDCompositionVisual,
+-            },
+             Dxgi::{
+                 Common::{
+                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
+@@ -151,11 +147,7 @@
+     }
+ }
+ 
+-struct DirectComposition {
+-    comp_device: IDCompositionDevice,
+-    comp_target: IDCompositionTarget,
+-    comp_visual: IDCompositionVisual,
+-}
++use crate::held::Held as DirectComposition;
+ 
+ impl DirectXRendererDevices {
+     pub(crate) fn new(
+@@ -1079,29 +1071,6 @@
+     }
+ }
+ 
+-impl DirectComposition {
+-    pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
+-        let comp_device = get_comp_device(dxgi_device)?;
+-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
+-        let comp_visual = unsafe { comp_device.CreateVisual() }?;
+-
+-        Ok(Self {
+-            comp_device,
+-            comp_target,
+-            comp_visual,
+-        })
+-    }
+-
+-    pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
+-        unsafe {
+-            self.comp_visual.SetContent(swap_chain)?;
+-            self.comp_target.SetRoot(&self.comp_visual)?;
+-            self.comp_device.Commit()?;
+-        }
+-        Ok(())
+-    }
+-}
+-
+ impl DirectXGlobalElements {
+     pub fn new(device: &ID3D11Device) -> Result<Self> {
+         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
+@@ -1380,11 +1349,6 @@
+             report_live_objects(&devices.device).ok();
+         }
+     }
+-}
+-
+-#[inline]
+-fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
+-    Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
+ }
+ 
+ fn create_swap_chain_for_composition(
+diff -ruN a/src/gpui_renderer_d3d11.rs b/src/gpui_renderer_d3d11.rs
+--- a/src/gpui_renderer_d3d11.rs	2026-12-25 17:33:46
++++ b/src/gpui_renderer_d3d11.rs	2026-12-25 17:34:04
+@@ -3,6 +3,7 @@
+ mod directx_atlas;
+ mod directx_devices;
+ mod directx_renderer;
++mod held;
+ 
+ use std::sync::{
+     Arc,
+diff -ruN a/src/held.rs b/src/held.rs
+--- a/src/held.rs	1969-12-31 16:00:00
++++ b/src/held.rs	2026-12-25 17:34:04
+@@ -0,0 +1,66 @@
++//! The swap chain on the window through `Windows.UI.Composition`, held to the window's bottom edge: a window that grows
++//! or shrinks at its top never shows its picture out of place, whichever of the two Windows puts on the screen first.
++use std::cell::RefCell;
++
++use anyhow::Result;
++use windows::System::DispatcherQueueController;
++use windows::UI::Composition::Desktop::DesktopWindowTarget;
++use windows::UI::Composition::{CompositionStretch, Compositor, SpriteVisual};
++use windows::Win32::Foundation::HWND;
++use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGISwapChain1};
++use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
++use windows::Win32::System::WinRT::{
++    CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
++};
++use windows::core::Interface;
++use windows_numerics::Vector2;
++
++thread_local! {
++    /// The thread's compositor, and the queue it commits from (the thread's message loop runs it).
++    static COMPOSITOR: RefCell<Option<(DispatcherQueueController, Compositor)>> = const { RefCell::new(None) };
++}
++
++fn compositor() -> Result<Compositor> {
++    COMPOSITOR.with_borrow_mut(|c| {
++        if c.is_none() {
++            let options = DispatcherQueueOptions {
++                dwSize: size_of::<DispatcherQueueOptions>() as u32,
++                threadType: DQTYPE_THREAD_CURRENT,
++                apartmentType: DQTAT_COM_NONE,
++            };
++            let queue = unsafe { CreateDispatcherQueueController(options)? };
++            *c = Some((queue, Compositor::new()?));
++        }
++        Ok(c.as_ref().unwrap().1.clone())
++    })
++}
++
++pub(crate) struct Held {
++    compositor: Compositor,
++    target: DesktopWindowTarget,
++    visual: SpriteVisual,
++}
++
++impl Held {
++    pub fn new(_: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
++        let compositor = compositor()?;
++        let interop: ICompositorDesktopInterop = compositor.cast()?;
++        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false)? };
++        let visual = compositor.CreateSpriteVisual()?;
++        visual.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
++        println!("held: the compositor holds the picture's bottom edge");
++        Ok(Self { compositor, target, visual })
++    }
++
++    pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
++        let interop: ICompositorInterop = self.compositor.cast()?;
++        let surface = unsafe { interop.CreateCompositionSurfaceForSwapChain(swap_chain)? };
++        let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
++        brush.SetStretch(CompositionStretch::None)?;
++        brush.SetHorizontalAlignmentRatio(0.0)?;
++        brush.SetVerticalAlignmentRatio(1.0)?;
++        self.visual.SetBrush(&brush)?;
++        self.target.SetRoot(&self.visual)?;
++        Ok(())
++    }
++}

@@ -61,16 +61,17 @@ jobs:
       - run: rustc -V
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libfontconfig1-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libx11-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libfreetype-dev libvulkan-dev libasound2-dev libssl-dev libzstd-dev pkg-config cmake clang
-      # An experiment: a window's picture held to its bottom edge by Windows' compositor (reads the runner's screen).
-      - if: runner.os == 'Windows'
-        run: cargo test -p notrino-bench --test win_anchor
-        env:
-          NOTRINO_SCREEN_TESTS: "1"
-        timeout-minutes: 15
-        continue-on-error: true
       # What the screen shows while the panel's window resizes (reads the runner's screen). A finding for now, not a red run.
+      # An experiment: with GPUI's renderer patched so that Windows' compositor holds the picture to the window's bottom.
       - if: runner.os == 'Windows'
-        run: cargo test -p notrino-gpui --test win_resize
+        shell: bash
+        run: |
+          cargo fetch
+          cp -R ~/.cargo/registry/src/*/gpui_renderer_d3d11-0.3.0 "$RUNNER_TEMP/held"
+          tr -d '\r' < tools/bench/tests/gpui-held-edge.patch > "$RUNNER_TEMP/held.patch"
+          patch -d "$RUNNER_TEMP/held" -p1 < "$RUNNER_TEMP/held.patch"
+          held=$(cygpath -m "$RUNNER_TEMP/held")
+          cargo test -p notrino-gpui --test win_resize --config "patch.crates-io.gpui_renderer_d3d11.path='$held'"
         env:
           NOTRINO_SCREEN_TESTS: "1"
         timeout-minutes: 25
