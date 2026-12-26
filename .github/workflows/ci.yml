@@ -61,6 +61,13 @@ jobs:
       - run: rustc -V
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libfontconfig1-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libx11-dev libxkbcommon-x11-dev libx11-xcb-dev libxcb1-dev libfreetype-dev libvulkan-dev libasound2-dev libssl-dev libzstd-dev pkg-config cmake clang
+      # An experiment: a window's picture held to its bottom edge by Windows' compositor (reads the runner's screen).
+      - if: runner.os == 'Windows'
+        run: cargo test -p notrino-bench --test win_anchor
+        env:
+          NOTRINO_SCREEN_TESTS: "1"
+        timeout-minutes: 15
+        continue-on-error: true
       # What the screen shows while the panel's window resizes (reads the runner's screen). A finding for now, not a red run.
       - if: runner.os == 'Windows'
         run: cargo test -p notrino-gpui --test win_resize

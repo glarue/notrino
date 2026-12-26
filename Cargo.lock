@@ -5764,6 +5764,8 @@ dependencies = [
  "notrino-core",
  "serde_json",
  "tempfile",
+ "windows 0.62.2",
+ "windows-numerics 0.3.1",
  "windows-sys 0.59.0",
 ]
 
