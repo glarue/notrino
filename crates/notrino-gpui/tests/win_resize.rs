@@ -39,7 +39,7 @@ mod win {
     use notrino_gpui::panel::host::windows::PanelHost;
     use notrino_gpui::panel::ops::PanelOps;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
     use windows_sys::Win32::Graphics::Dwm::DwmFlush;
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, GdiFlush, GetDC, SelectObject, BITMAPINFO,
@@ -47,7 +47,7 @@ mod win {
     };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, RegisterClassW, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER,
+        CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowRect, RegisterClassW, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER,
         SWP_SHOWWINDOW, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
@@ -254,9 +254,28 @@ mod win {
     /// can't take, and at once the old one again. GPUI's frame thread sees the failure and starts over. (The old device
     /// still works here, so GPUI's first try succeeds: its retries aren't covered.)
     async fn lose_the_device(hwnd: HWND, host: &PanelHost, cx: &mut AsyncApp) {
-        // SAFETY: GPUI's live window, on its thread, outside any GPUI update.
-        unsafe { SetWindowPos(hwnd, null_mut(), AT.0, AT.1, W, TOO_TALL, SWP_NOACTIVATE | SWP_NOZORDER) };
-        host.resize(rect(true, false));
+        // DIAGNOSIS: which size gets through to the renderer.
+        for (w, h) in [(W, TOO_TALL), (TOO_TALL, BASE), (W, 32_000), (W, 60_000)] {
+            let (mut frame, mut client) = (RECT { left: 0, top: 0, right: 0, bottom: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
+            // SAFETY: GPUI's live window, on its thread, outside any GPUI update.
+            let ok = unsafe {
+                let ok = SetWindowPos(hwnd, null_mut(), AT.0, AT.1, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
+                GetWindowRect(hwnd, &mut frame);
+                GetClientRect(hwnd, &mut client);
+                ok
+            };
+            println!(
+                "win_resize asked {w}x{h}: ok {ok}, window {}x{}, client {}x{}, last error {}",
+                frame.right - frame.left,
+                frame.bottom - frame.top,
+                client.right,
+                client.bottom,
+                std::io::Error::last_os_error(),
+            );
+            host.resize(rect(true, false));
+            sleep(2000, cx).await;
+            println!("win_resize devices rebuilt so far: {}", logger::rebuilt());
+        }
         let t0 = Instant::now();
         while logger::rebuilt() == 0 && t0.elapsed() < Duration::from_secs(20) {
             sleep(100, cx).await;
@@ -312,16 +331,18 @@ mod win {
                 wrong += measure(run("panel", true, Picture::Next, 480), &host, &view, cx).await;
                 wrong += measure(run("panel", true, Picture::Late, 120), &host, &view, cx).await;
 
-                assert_eq!(logger::rebuilt(), 0, "the device is GPUI's first");
-                lose_the_device(hwnd, &host, cx).await;
-                wrong += measure(run("panel, new device", true, Picture::Late, 120), &host, &view, cx).await;
-
                 // GPUI's own edge, every other window's. It is the wrong one for the panel, and the reader must see that...
                 hold_edge(hwnd as isize, Edge::Top).expect("a window with a picture");
                 let shown = measure(run("held to the wrong edge", true, Picture::Late, 20), &host, &view, cx).await;
                 assert!(shown > 10, "the bug is there, and only {shown} of 20 resizes showed it: the reader is blind");
                 // ... and the right one for a window that grows at its bottom.
                 wrong += measure(run("held to its top", false, Picture::Late, 120), &host, &view, cx).await;
+
+                // The panel's edge again, and a new graphics device under it.
+                hold_edge(hwnd as isize, Edge::Bottom).expect("a window with a picture");
+                assert_eq!(logger::rebuilt(), 0, "the device is GPUI's first");
+                lose_the_device(hwnd, &host, cx).await;
+                wrong += measure(run("panel, new device", true, Picture::Late, 120), &host, &view, cx).await;
 
                 assert_eq!(wrong, 0, "resizes with a wrong frame");
                 assert!(hold_edge(0, Edge::Top).is_err(), "no such window");
@@ -352,7 +373,7 @@ mod win {
                 if text == "DirectX devices successfully recreated." {
                     REBUILT.fetch_add(1, Ordering::SeqCst);
                 }
-                if record.level() <= Level::Warn {
+                if record.level() <= Level::Info {
                     println!("{}: {text}", record.level());
                 }
             }
