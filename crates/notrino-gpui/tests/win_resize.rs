@@ -8,7 +8,8 @@
 //!
 //! A real GPUI window with the panel's native host, over a magenta window: a green card, and a blue band beside it while
 //! grown. A thread reads one column of the screen over and over and counts the resizes that showed anything but the card
-//! in its place, with or without the band: none may. Its own `main`: GPUI's loop wants the process's main thread.
+//! in its place, with or without the band: none may. One run holds the picture to the wrong edge and must show plenty:
+//! the reader sees the bug when it is there. Its own `main`: GPUI's loop wants the process's main thread.
 //!
 //! It covers part of the screen for two minutes, so it runs only when asked: `NOTRINO_SCREEN_TESTS=1` (CI sets it).
 #[cfg(not(windows))]
@@ -24,7 +25,7 @@ fn main() {
 #[cfg(windows)]
 mod win {
     use std::cell::RefCell;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::ptr::{null, null_mut};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -105,7 +106,8 @@ mod win {
         }
     }
 
-    /// What one look at the screen saw at three heights: in the band, in the card near the band and at its far end.
+    /// What one look at the screen saw at three heights: the band's middle, and the card's rows nearest the band and
+    /// farthest from it (so a picture one pixel off shows).
     type Look = [char; 3];
 
     fn name(bgra: u32) -> char {
@@ -128,13 +130,15 @@ mod win {
         looks: usize,
         /// The wrong looks: during which resize, what.
         wrong: Vec<(usize, Look)>,
+        /// The resizes during which the band was there.
+        band: BTreeSet<usize>,
         last: Option<Look>,
     }
 
     /// Reads a column of the screen until `stop`, telling each look apart by the resize under way (`step`).
     fn read(up: bool, step: Arc<AtomicUsize>, stop: Arc<AtomicBool>) -> Seen {
         let mut seen = Seen::default();
-        let heights = [GROW / 2, GROW + 20, TALL - 30].map(|y| if up { y } else { TALL - y });
+        let heights = [GROW / 2, GROW, TALL - 1].map(|y| if up { y } else { TALL - 1 - y });
         // SAFETY: GDI calls on DCs and a bitmap this thread made; `bits` points at TALL 32-bit pixels.
         unsafe {
             let screen = GetDC(null_mut());
@@ -160,6 +164,9 @@ mod win {
                 let look = heights.map(|y| name(bits.add(y as usize).read_volatile()));
                 seen.looks += 1;
                 seen.last = Some(look);
+                if look[0] == 'B' {
+                    seen.band.insert(at);
+                }
                 if !right(look) {
                     seen.wrong.push((at, look));
                 }
@@ -229,23 +236,34 @@ mod win {
             let way = if at % 2 == 1 { "grow" } else { "shrink" };
             *kinds.entry(format!("{way} {}", look.iter().collect::<String>())).or_default() += 1;
         }
+        let grown = seen.band.iter().filter(|i| *i % 2 == 1).count();
         println!(
-            "win_resize {what}, picture {picture:?}: {} of {resizes} resizes showed a wrong frame; {} looks, one every {:.1} ms; wrong looks {kinds:?}",
+            "win_resize {what}, picture {picture:?}: {} of {resizes} resizes showed a wrong frame; the band seen in {grown} of {} grows; {} looks, one every {:.1} ms; wrong looks {kinds:?}",
             wrong.len(),
+            resizes / 2,
             seen.looks,
             took.as_secs_f64() * 1000.0 / seen.looks as f64,
         );
         assert_eq!(seen.last, Some(['-', 'G', 'G']), "{what}: at rest the card is alone in its place");
+        // A look may miss a grow or two when the runner stalls; a window or a picture that didn't follow misses them all.
+        assert!(grown * 10 >= resizes / 2 * 9, "{what}: the band was seen in only {grown} grows");
         wrong.len()
     }
 
-    /// Makes GPUI rebuild its graphics device, as when Windows takes one away: a size its renderer can't take, and at
-    /// once the old one again. GPUI's frame thread sees the failure and gives every window a new device.
+    /// Makes GPUI give the window a new graphics device by the way it takes when Windows removes one: a size its renderer
+    /// can't take, and at once the old one again. GPUI's frame thread sees the failure and starts over. (The old device
+    /// still works here, so GPUI's first try succeeds: its retries aren't covered.)
     async fn lose_the_device(hwnd: HWND, host: &PanelHost, cx: &mut AsyncApp) {
         // SAFETY: GPUI's live window, on its thread, outside any GPUI update.
         unsafe { SetWindowPos(hwnd, null_mut(), AT.0, AT.1, W, TOO_TALL, SWP_NOACTIVATE | SWP_NOZORDER) };
         host.resize(rect(true, false));
-        sleep(3000, cx).await;
+        let t0 = Instant::now();
+        while logger::rebuilt() == 0 && t0.elapsed() < Duration::from_secs(20) {
+            sleep(100, cx).await;
+        }
+        assert_eq!(logger::rebuilt(), 1, "GPUI rebuilt its graphics device once");
+        // The windows get it after that, and a new frame 200 ms later.
+        sleep(1500, cx).await;
     }
 
     pub fn main() {
@@ -296,11 +314,13 @@ mod win {
 
                 assert_eq!(logger::rebuilt(), 0, "the device is GPUI's first");
                 lose_the_device(hwnd, &host, cx).await;
-                assert_eq!(logger::rebuilt(), 1, "GPUI rebuilt its graphics device once");
                 wrong += measure(run("panel, new device", true, Picture::Late, 120), &host, &view, cx).await;
 
-                // The other edge, every other window's: one that grows at its bottom.
+                // GPUI's own edge, every other window's. It is the wrong one for the panel, and the reader must see that...
                 hold_edge(hwnd as isize, Edge::Top).expect("a window with a picture");
+                let shown = measure(run("held to the wrong edge", true, Picture::Late, 20), &host, &view, cx).await;
+                assert!(shown > 10, "the bug is there, and only {shown} of 20 resizes showed it: the reader is blind");
+                // ... and the right one for a window that grows at its bottom.
                 wrong += measure(run("held to its top", false, Picture::Late, 120), &host, &view, cx).await;
 
                 assert_eq!(wrong, 0, "resizes with a wrong frame");

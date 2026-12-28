@@ -46,7 +46,8 @@ jobs:
         continue-on-error: true
       - run: cargo test -p notrino-bench
   cross:
-    # Windows and Linux: build and unit tests only. Never for a release: release.yml calls this workflow for a tag.
+    # Windows and Linux: build and tests, one of them on Windows' screen. Never for a release: release.yml calls this
+    # workflow for a tag.
     if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     strategy:
       fail-fast: false
@@ -65,12 +66,6 @@ jobs:
       - run: cargo test -p notrino-app
       - run: cargo test -p notrino
       - run: cargo test -p notrino-gpui
-      # What the screen shows while the panel's window resizes: it reads the runner's screen, so it runs alone.
-      - if: runner.os == 'Windows'
-        run: cargo test -p notrino-gpui --test win_resize
-        env:
-          NOTRINO_SCREEN_TESTS: "1"
-        timeout-minutes: 15
       # The harness has no Linux backend: only Windows builds it here.
       - if: runner.os == 'Windows'
         run: cargo check -p notrino --features bench
@@ -100,3 +95,10 @@ jobs:
           name: notrino-gpui-win
           path: dist/
           retention-days: 14
+      # What the screen shows while the panel's window resizes. It reads the runner's screen, so it runs alone; last, so
+      # that a failure leaves the build above to look at.
+      - if: runner.os == 'Windows'
+        run: cargo test -p notrino-gpui --test win_resize
+        env:
+          NOTRINO_SCREEN_TESTS: "1"
+        timeout-minutes: 15

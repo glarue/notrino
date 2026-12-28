@@ -1,3 +1,4 @@
+// Modified by Nōtrino, at each NOTRINO PATCH mark: see NOTRINO-PATCH.md.
 use std::{
     ops::Range,
     slice,
@@ -316,15 +317,20 @@ impl D3D11Renderer {
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+        // NOTRINO PATCH: asked once, before the first try takes the visual away. Asked in each try, a second one went on
+        // without a visual: no transparency, and no edge to hold.
+        let disable_direct_composition = self.direct_composition.is_none();
         try_to_recover_from_device_lost(|| {
-            self.handle_device_lost_impl(directx_devices)
+            self.handle_device_lost_impl(directx_devices, disable_direct_composition)
                 .context("D3D11Renderer handling device lost")
         })
     }
 
-    fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        let disable_direct_composition = self.direct_composition.is_none();
-
+    fn handle_device_lost_impl(
+        &mut self,
+        directx_devices: &DirectXDevices,
+        disable_direct_composition: bool,
+    ) -> Result<()> {
         unsafe {
             #[cfg(debug_assertions)]
             if let Some(devices) = &self.devices {

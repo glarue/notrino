@@ -6,7 +6,7 @@
 //! old picture out of place in between. A picture held to the edge that doesn't move is in place under either rect.
 //!
 //! All of it on the thread that owns the windows, as the renderers.
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::rc::{Rc, Weak};
@@ -46,8 +46,8 @@ impl Edge {
 }
 
 thread_local! {
-    /// The thread's one compositor. Never released: a thread's locals are dropped after GPUI has closed COM.
-    static COMPOSITOR: OnceCell<ManuallyDrop<Compositor>> = const { OnceCell::new() };
+    /// The thread's compositor. Never released: a thread's locals are dropped after GPUI has closed COM.
+    static COMPOSITOR: RefCell<Option<ManuallyDrop<Compositor>>> = const { RefCell::new(None) };
     /// Each window's edge, and the brush that applies it. The edge outlives the brush when the graphics device is lost.
     static WINDOWS: RefCell<HashMap<isize, (Edge, Weak<CompositionSurfaceBrush>)>> = RefCell::default();
 }
@@ -58,17 +58,19 @@ thread_local! {
 /// Call it while the window is at rest: with the picture as large as the window, the change can't be seen. Windows
 /// applies it a moment later, so a resize in the same breath may still go by the old edge.
 ///
-/// An error when no window of this thread has that handle, or when it has no visual (`GPUI_DISABLE_DIRECT_COMPOSITION`).
+/// An error when no open window of this thread has that handle, or when it has no visual
+/// (`GPUI_DISABLE_DIRECT_COMPOSITION`).
 pub fn hold_edge(hwnd: isize, edge: Edge) -> Result<()> {
     WINDOWS.with_borrow_mut(|windows| {
         let (held, brush) = windows
             .get_mut(&hwnd)
             .context("no composed picture on this window")?;
+        let brush = brush
+            .upgrade()
+            .context("the window or its picture is gone")?;
+        brush.SetVerticalAlignmentRatio(edge.ratio())?;
         *held = edge;
-        match brush.upgrade() {
-            Some(brush) => Ok(brush.SetVerticalAlignmentRatio(edge.ratio())?),
-            None => Ok(()),
-        }
+        Ok(())
     })
 }
 
@@ -82,8 +84,8 @@ pub(crate) fn new_window(hwnd: HWND) {
 
 /// The compositor commits from a dispatcher queue, which the thread's message loop runs. A thread has at most one.
 fn compositor() -> Result<Compositor> {
-    COMPOSITOR.with(|cell| {
-        if let Some(compositor) = cell.get() {
+    COMPOSITOR.with_borrow_mut(|made| {
+        if let Some(compositor) = made {
             return Ok(Compositor::clone(compositor));
         }
         if DispatcherQueue::GetForCurrentThread().is_err() {
@@ -94,13 +96,13 @@ fn compositor() -> Result<Compositor> {
             };
             let queue = unsafe { CreateDispatcherQueueController(options) }
                 .context("Creating the dispatcher queue")?;
-            // As the compositor: for as long as the thread runs.
+            // As the compositor: for as long as the thread runs. Microsoft asks for `ShutdownQueueAsync` before a thread
+            // exits; this is the main thread, and the process ends with it.
             std::mem::forget(queue);
         }
         let compositor = Compositor::new().context("Creating the compositor")?;
-        Ok(Compositor::clone(
-            cell.get_or_init(|| ManuallyDrop::new(compositor)),
-        ))
+        *made = Some(ManuallyDrop::new(compositor.clone()));
+        Ok(compositor)
     })
 }
 
@@ -112,7 +114,12 @@ pub(crate) struct Held {
 }
 
 impl Held {
+    /// After a failure the next try (GPUI recovers from a lost graphics device in up to five) gets a new compositor.
     pub fn new(_: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
+        Self::on(hwnd).inspect_err(|_| COMPOSITOR.set(None))
+    }
+
+    fn on(hwnd: HWND) -> Result<Self> {
         let compositor = compositor()?;
         let interop: ICompositorDesktopInterop = compositor.cast()?;
         let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, false) }

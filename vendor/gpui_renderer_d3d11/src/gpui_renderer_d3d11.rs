@@ -1,3 +1,4 @@
+// Modified by Nōtrino, at each NOTRINO PATCH mark: see NOTRINO-PATCH.md.
 #![cfg(target_os = "windows")]
 
 mod directx_atlas;
