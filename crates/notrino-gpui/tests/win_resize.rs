@@ -9,7 +9,8 @@
 //! A real GPUI window with the panel's native host, over a magenta window: a green card, and a blue band beside it while
 //! grown. A thread reads one column of the screen over and over and counts the resizes that showed anything but the card
 //! in its place, with or without the band: none may. One run holds the picture to the wrong edge and must show plenty:
-//! the reader sees the bug when it is there. Its own `main`: GPUI's loop wants the process's main thread.
+//! the reader sees the bug when it is there. At the end, GPUI's renderer alone on a window that gets a new graphics device.
+//! Its own `main`: GPUI's loop wants the process's main thread.
 //!
 //! It covers part of the screen for two minutes, so it runs only when asked: `NOTRINO_SCREEN_TESTS=1` (CI sets it).
 #[cfg(not(windows))]
@@ -32,23 +33,24 @@ mod win {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use gpui::{div, prelude::*, px, rgb, size, AsyncApp, Bounds, Context, Entity, Window};
+    use gpui::{div, prelude::*, px, rgb, size, AsyncApp, Bounds, Context, DevicePixels, Entity, Scene, Window};
     use gpui::{WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions};
-    use gpui_renderer_d3d11::{hold_edge, Edge};
+    use gpui_renderer_d3d11::{hold_edge, D3D11Session, Edge, FontRenderingParams};
     use notrino_app::placement::Rect;
     use notrino_gpui::panel::host::windows::PanelHost;
     use notrino_gpui::panel::ops::PanelOps;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Dwm::DwmFlush;
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, GdiFlush, GetDC, SelectObject, BITMAPINFO,
-        BITMAPINFOHEADER, DIB_RGB_COLORS, SRCCOPY,
+        BITMAPINFOHEADER, DIB_RGB_COLORS, HBRUSH, HDC, SRCCOPY,
     };
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, GetClientRect, GetWindowRect, RegisterClassW, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, WINDOW_EX_STYLE, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
 
     const W: i32 = 640;
@@ -57,8 +59,6 @@ mod win {
     const TALL: i32 = BASE + GROW;
     /// The grown window's top-left corner.
     const AT: (i32, i32) = (100, 100);
-    /// Taller than any D3D11 texture: GPUI's renderer can't take it, and GPUI rebuilds its graphics device.
-    const TOO_TALL: i32 = 17_000;
 
     /// When the new picture follows the new rect.
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -89,21 +89,34 @@ mod win {
         }
     }
 
-    /// A magenta window behind the panel, so what shows through is known.
-    fn backdrop() {
-        let class: Vec<u16> = "notrino-win-resize\0".encode_utf16().collect();
+    /// A plain window in front of the others, not active.
+    fn window(class: &str, ex: WINDOW_EX_STYLE, brush: HBRUSH, r: Rect) -> HWND {
+        let class: Vec<u16> = class.encode_utf16().collect();
         // SAFETY: plain Win32 calls; the class name outlives them, the brush lives as long as the class.
         unsafe {
             let mut wc: WNDCLASSW = std::mem::zeroed();
             wc.lpfnWndProc = Some(DefWindowProcW);
-            wc.hbrBackground = CreateSolidBrush(0x00ff_00ff);
+            wc.hbrBackground = brush;
             wc.lpszClassName = class.as_ptr();
             assert!(RegisterClassW(&wc) != 0, "RegisterClassW: {}", std::io::Error::last_os_error());
-            let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+            let ex = ex | WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
             let hwnd = CreateWindowExW(ex, class.as_ptr(), null(), WS_POPUP, 0, 0, 1, 1, null_mut(), null_mut(), null_mut(), null());
             assert!(!hwnd.is_null(), "CreateWindowExW: {}", std::io::Error::last_os_error());
-            SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 1000, 700, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            SetWindowPos(hwnd, HWND_TOPMOST, r.x, r.y, r.w, r.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            hwnd
         }
+    }
+
+    fn set_rect(hwnd: HWND, r: Rect) {
+        // SAFETY: this thread's live window.
+        unsafe { SetWindowPos(hwnd, null_mut(), r.x, r.y, r.w, r.h, SWP_NOACTIVATE | SWP_NOZORDER) };
+    }
+
+    /// A magenta window behind the panel, so what shows through is known.
+    fn backdrop() {
+        // SAFETY: a brush for the class to keep.
+        let magenta = unsafe { CreateSolidBrush(0x00ff_00ff) };
+        window("notrino-win-resize\0", 0, magenta, Rect { x: 0, y: 0, w: 1000, h: 700 });
     }
 
     /// What one look at the screen saw at three heights: the band's middle, and the card's rows nearest the band and
@@ -115,6 +128,7 @@ mod win {
             0x00ff_00ff => '-', // the backdrop: nothing of the panel there
             0x0000_00ff => 'B',
             0x0000_ff00 => 'G',
+            0x00ff_ffff => 'W', // `new_device`'s picture
             _ => '?',
         }
     }
@@ -135,41 +149,63 @@ mod win {
         last: Option<Look>,
     }
 
-    /// Reads a column of the screen until `stop`, telling each look apart by the resize under way (`step`).
+    /// Looks at one column of the screen, `TALL` px of it, through the middle of the windows here.
+    struct Eye {
+        screen: HDC,
+        mem: HDC,
+        /// `TALL` 32-bit pixels, the bitmap in `mem`.
+        bits: *const u32,
+    }
+
+    impl Eye {
+        fn open() -> Eye {
+            // SAFETY: GDI calls on DCs and a bitmap this thread makes and keeps.
+            unsafe {
+                let screen = GetDC(null_mut());
+                let mem = CreateCompatibleDC(screen);
+                let mut info: BITMAPINFO = std::mem::zeroed();
+                info.bmiHeader = BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: 1,
+                    biHeight: -TALL,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..std::mem::zeroed()
+                };
+                let mut bits = null_mut();
+                let dib = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+                assert!(!dib.is_null() && !bits.is_null(), "CreateDIBSection");
+                SelectObject(mem, dib);
+                Eye { screen, mem, bits: bits.cast() }
+            }
+        }
+
+        fn look(&self, up: bool) -> Look {
+            // SAFETY: as `open`; every row is under `TALL`.
+            unsafe {
+                BitBlt(self.mem, 0, 0, 1, TALL, self.screen, AT.0 + W / 2, AT.1, SRCCOPY);
+                GdiFlush();
+                [GROW / 2, GROW, TALL - 1]
+                    .map(|y| if up { y } else { TALL - 1 - y })
+                    .map(|y| name(self.bits.add(y as usize).read_volatile()))
+            }
+        }
+    }
+
+    /// Looks over and over until `stop`, telling each look apart by the resize under way (`step`).
     fn read(up: bool, step: Arc<AtomicUsize>, stop: Arc<AtomicBool>) -> Seen {
         let mut seen = Seen::default();
-        let heights = [GROW / 2, GROW, TALL - 1].map(|y| if up { y } else { TALL - 1 - y });
-        // SAFETY: GDI calls on DCs and a bitmap this thread made; `bits` points at TALL 32-bit pixels.
-        unsafe {
-            let screen = GetDC(null_mut());
-            let mem = CreateCompatibleDC(screen);
-            let mut info: BITMAPINFO = std::mem::zeroed();
-            info.bmiHeader = BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: 1,
-                biHeight: -TALL,
-                biPlanes: 1,
-                biBitCount: 32,
-                ..std::mem::zeroed()
-            };
-            let mut bits = null_mut();
-            let dib = CreateDIBSection(mem, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-            assert!(!dib.is_null() && !bits.is_null(), "CreateDIBSection");
-            SelectObject(mem, dib);
-            let bits = bits.cast::<u32>();
-            while !stop.load(Ordering::SeqCst) {
-                let at = step.load(Ordering::SeqCst);
-                BitBlt(mem, 0, 0, 1, TALL, screen, AT.0 + W / 2, AT.1, SRCCOPY);
-                GdiFlush();
-                let look = heights.map(|y| name(bits.add(y as usize).read_volatile()));
-                seen.looks += 1;
-                seen.last = Some(look);
-                if look[0] == 'B' {
-                    seen.band.insert(at);
-                }
-                if !right(look) {
-                    seen.wrong.push((at, look));
-                }
+        let eye = Eye::open();
+        while !stop.load(Ordering::SeqCst) {
+            let at = step.load(Ordering::SeqCst);
+            let look = eye.look(up);
+            seen.looks += 1;
+            seen.last = Some(look);
+            if look[0] == 'B' {
+                seen.band.insert(at);
+            }
+            if !right(look) {
+                seen.wrong.push((at, look));
             }
         }
         seen
@@ -250,39 +286,42 @@ mod win {
         wrong.len()
     }
 
-    /// Makes GPUI give the window a new graphics device by the way it takes when Windows removes one: a size its renderer
-    /// can't take, and at once the old one again. GPUI's frame thread sees the failure and starts over. (The old device
-    /// still works here, so GPUI's first try succeeds: its retries aren't covered.)
-    async fn lose_the_device(hwnd: HWND, host: &PanelHost, cx: &mut AsyncApp) {
-        // DIAGNOSIS: which size gets through to the renderer.
-        for (w, h) in [(W, TOO_TALL), (TOO_TALL, BASE), (W, 32_000), (W, 60_000)] {
-            let (mut frame, mut client) = (RECT { left: 0, top: 0, right: 0, bottom: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
-            // SAFETY: GPUI's live window, on its thread, outside any GPUI update.
-            let ok = unsafe {
-                let ok = SetWindowPos(hwnd, null_mut(), AT.0, AT.1, w, h, SWP_NOACTIVATE | SWP_NOZORDER);
-                GetWindowRect(hwnd, &mut frame);
-                GetClientRect(hwnd, &mut client);
-                ok
-            };
-            println!(
-                "win_resize asked {w}x{h}: ok {ok}, window {}x{}, client {}x{}, last error {}",
-                frame.right - frame.left,
-                frame.bottom - frame.top,
-                client.right,
-                client.bottom,
-                std::io::Error::last_os_error(),
-            );
-            host.resize(rect(true, false));
-            sleep(2000, cx).await;
-            println!("win_resize devices rebuilt so far: {}", logger::rebuilt());
+    /// A window on a new graphics device, given to it as GPUI does when Windows takes the old one away: by the renderer's
+    /// `recover_renderer`. The picture comes back, held to the edge it was held to. On a bare window with GPUI's renderer:
+    /// a running GPUI can't be told to lose its device. (GPUI's own retries, when this fails, aren't covered.)
+    async fn new_device(cx: &mut AsyncApp) {
+        let hwnd = window("notrino-new-device\0", WS_EX_NOREDIRECTIONBITMAP, null_mut(), rect(true, false));
+        let fonts = FontRenderingParams {
+            gamma_ratios: [0.0; 4],
+            grayscale_enhanced_contrast: 0.0,
+            subpixel_enhanced_contrast: 0.0,
+            is_bgr: false,
+        };
+        let session = D3D11Session::new(false).expect("a graphics device");
+        let mut renderer = session.create_renderer(windows::Win32::Foundation::HWND(hwnd), fonts).expect("a renderer");
+        renderer.resize(size(DevicePixels(W), DevicePixels(BASE)));
+        hold_edge(hwnd as isize, Edge::Bottom).expect("a window with a picture");
+        let eye = Eye::open();
+        for device in ["the first device", "a new device"] {
+            if device == "a new device" {
+                D3D11Session::new(false).expect("another device").recover_renderer(&mut renderer).expect("recovered");
+                renderer.mark_drawable();
+            }
+            // Nothing but a white background, as large as the card.
+            renderer.draw(&Scene::default(), WindowBackgroundAppearance::Opaque).expect("drawn");
+            // The window grows and the picture doesn't: where it is now shows which edge holds it.
+            for grown in [false, true] {
+                set_rect(hwnd, rect(true, grown));
+                sleep(300, cx).await;
+                let look = eye.look(true);
+                println!("win_resize {device}, window grown {grown}: {}", look.iter().collect::<String>());
+                assert_eq!(look, ['-', 'W', 'W'], "{device}, window grown {grown}");
+            }
         }
-        let t0 = Instant::now();
-        while logger::rebuilt() == 0 && t0.elapsed() < Duration::from_secs(20) {
-            sleep(100, cx).await;
-        }
-        assert_eq!(logger::rebuilt(), 1, "GPUI rebuilt its graphics device once");
-        // The windows get it after that, and a new frame 200 ms later.
-        sleep(1500, cx).await;
+        drop(renderer);
+        // SAFETY: this thread's window, not used again.
+        unsafe { DestroyWindow(hwnd) };
+        assert!(hold_edge(hwnd as isize, Edge::Top).is_err(), "a closed window has no picture to hold");
     }
 
     pub fn main() {
@@ -290,7 +329,6 @@ mod win {
             println!("win_resize: skipped (NOTRINO_SCREEN_TESTS=1 runs it)");
             return;
         }
-        logger::install();
         gpui_platform::application().run(move |cx| {
             backdrop();
             let options = WindowOptions {
@@ -338,56 +376,13 @@ mod win {
                 // ... and the right one for a window that grows at its bottom.
                 wrong += measure(run("held to its top", false, Picture::Late, 120), &host, &view, cx).await;
 
-                // The panel's edge again, and a new graphics device under it.
-                hold_edge(hwnd as isize, Edge::Bottom).expect("a window with a picture");
-                assert_eq!(logger::rebuilt(), 0, "the device is GPUI's first");
-                lose_the_device(hwnd, &host, cx).await;
-                wrong += measure(run("panel, new device", true, Picture::Late, 120), &host, &view, cx).await;
-
                 assert_eq!(wrong, 0, "resizes with a wrong frame");
-                assert!(hold_edge(0, Edge::Top).is_err(), "no such window");
+                host.hide();
+                new_device(cx).await;
                 println!("win_resize: ok");
                 cx.update(|cx| cx.quit());
             })
             .detach();
         });
-    }
-
-    /// Prints warnings and errors, and counts the graphics devices GPUI rebuilt (only its log says so).
-    mod logger {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use log::{Level, LevelFilter, Log, Metadata, Record};
-
-        static REBUILT: AtomicUsize = AtomicUsize::new(0);
-
-        struct Logger;
-
-        impl Log for Logger {
-            fn enabled(&self, _: &Metadata) -> bool {
-                true
-            }
-
-            fn log(&self, record: &Record) {
-                let text = record.args().to_string();
-                if text == "DirectX devices successfully recreated." {
-                    REBUILT.fetch_add(1, Ordering::SeqCst);
-                }
-                if record.level() <= Level::Info {
-                    println!("{}: {text}", record.level());
-                }
-            }
-
-            fn flush(&self) {}
-        }
-
-        pub fn install() {
-            log::set_logger(&Logger).expect("the first logger");
-            log::set_max_level(LevelFilter::Info);
-        }
-
-        pub fn rebuilt() -> usize {
-            REBUILT.load(Ordering::SeqCst)
-        }
     }
 }

@@ -53,12 +53,15 @@ over while a window grew and shrank by 200 px. Counted: the resizes that showed 
 | A bare window, rect and picture racing | 106 and 97 of 120 | 0 and 0 of 480 |
 | A bare window, one of the two three frames late | every one | 0 and 0 of 120 |
 
+The panel's own window and host, as built (2026-12-28, two runs): 0 of 480 with the picture at GPUI's next frame, 0 of 120
+three frames late. The same window held to its top, three frames late: 20 of 20 (one run).
+
 Setting up the compositor took 3.2 ms, once; DirectComposition took 0.7 ms.
 
 `crates/notrino-gpui/tests/win_resize.rs` is the test. CI runs it on Windows: the panel's window with the picture at
-GPUI's next frame and three frames late, again after GPUI has rebuilt its graphics device, and a window held to its top
-that grows at its bottom. No resize may show a wrong frame. The panel held to its top must show them, or the test is
-blind.
+GPUI's next frame and three frames late, and a window held to its top that grows at its bottom. No resize may show a
+wrong frame. The panel held to its top must show them, or the test is blind. Then this renderer on a bare window, given a
+new graphics device: the picture must come back, held to the same edge.
 
 ## Updating GPUI
 

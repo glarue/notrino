@@ -5814,6 +5814,7 @@ dependencies = [
  "tempfile",
  "tray-icon",
  "velopack",
+ "windows 0.62.2",
  "windows-sys 0.59.0",
 ]
 

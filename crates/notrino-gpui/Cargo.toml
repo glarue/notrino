@@ -58,6 +58,10 @@ gpui = { version = "=0.3.0", features = ["test-support"] }
 gpui-component = { version = "=1.0.0", features = ["test-support"] }
 tempfile = "3"
 
+# `win_resize` hands GPUI's renderer a window, in the renderer's own `HWND` type (at its version).
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation"] }
+
 # The real text system for the font test (the test platform's is a stub); already in the tree through gpui_platform.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 gpui_platform_apple = { version = "=0.3.0", features = ["font-kit"] }
