@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/notrino-core", "crates/notrino-app", "crates/notrino", "crates/notrino-gpui", "tools/bench"]
 # A bare `cargo build`/`cargo test` here leaves out tools/bench, which builds only on macOS and Windows.
 default-members = ["crates/notrino-core", "crates/notrino-app", "crates/notrino", "crates/notrino-gpui"]
-exclude = ["vendor/i-slint-backend-winit", "vendor/i-slint-core"]
+exclude = ["vendor/gpui_renderer_d3d11", "vendor/i-slint-backend-winit", "vendor/i-slint-core"]
 
 # Proc-macro dylibs: with a MACOSX_DEPLOYMENT_TARGET of 14.0 or so,
 # the default release strip of build deps produces dylibs dyld rejects ("mis-aligned LINKEDIT string pool")
@@ -23,3 +23,8 @@ i-slint-backend-winit = { path = "vendor/i-slint-backend-winit" }
 # click or a move over a link to what is under the text, and opens a link on a single click only.
 # Drop this once upstream has it. See vendor/i-slint-core/NOTRINO-PATCH.md.
 i-slint-core = { path = "vendor/i-slint-core" }
+# GPUI 0.3.0 pins its picture to a window's top-left corner on Windows. The panel grows upward, and Windows shows a
+# window's new place and its new picture separately, so some resizes showed the old picture out of place for a frame. The
+# vendored copy can hold the picture to the bottom edge, which the panel's growth leaves in place.
+# Drop this once upstream has it. See vendor/gpui_renderer_d3d11/NOTRINO-PATCH.md.
+gpui_renderer_d3d11 = { path = "vendor/gpui_renderer_d3d11" }
