@@ -14,7 +14,8 @@ pub trait PanelOps {
     fn raise(&self);
     fn hide(&self);
     fn frame(&self) -> Rect;
-    /// One frame change while shown; the content is drawn at the new size in the same presented frame.
+    /// One frame change while shown. The content is drawn at the new size in the same presented frame; on Windows it may
+    /// come a frame later, and until then the old content stays in its place above the window's bottom edge.
     fn resize(&self, frame: Rect);
     fn is_key(&self) -> bool;
     fn set_behavior(&self, b: notrino_core::WindowBehavior);

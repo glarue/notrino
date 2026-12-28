@@ -10,6 +10,9 @@
 //! rect is the client rect. Created hidden, the window keeps Windows' default size until GPUI's `activate()` places
 //! it, which is never called here (it also injects a fake Alt press): `show_at` places and sizes it.
 //!
+//! The panel grows and shrinks at its top. Windows shows the new rect and GPUI's new picture separately, so the picture
+//! is held to the window's bottom edge (`hold_bottom`): between the two it is where it was, not out of place.
+//!
 //! Units: every rect in and out is in placement units (`win_units`: each edge × 96 / the monitor's dpi, GPUI's
 //! logical pixels); Win32 takes physical pixels, converted on one monitor (`px_on`, `units_on`).
 //!
@@ -91,6 +94,7 @@ mod native {
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
+    use gpui_renderer_d3d11::{hold_edge, Edge};
     use notrino_app::dlog;
     use notrino_app::placement::{Display, Rect};
     use notrino_app::platform::win_units::Monitor;
@@ -198,6 +202,15 @@ mod native {
         }
     }
 
+    /// The picture stays at the window's bottom edge, the one a resize of the panel leaves in place, while the window and
+    /// the picture differ in size (GPUI holds it to the top otherwise). Logged when it can't: a resize then may show the
+    /// old picture out of place for a frame.
+    fn hold_bottom(hwnd: HWND) {
+        if let Err(e) = hold_edge(hwnd as isize, Edge::Bottom) {
+            log::warn!("panel: its picture isn't held to the bottom edge: {e:#}");
+        }
+    }
+
     /// The window behavior's band: topmost only when floating (GPUI's pop-up starts topmost), without moving or
     /// activating the window. A window whose ex-style then isn't `ex_style`'s is logged.
     fn apply_level(hwnd: HWND, b: WindowBehavior) {
@@ -232,9 +245,9 @@ mod native {
 
     impl PanelHost {
         /// Restyles GPUI's hidden pop-up into the panel: a tool window with square corners and no DWM border
-        /// (`restyle`), a pop-up with no frame (`make_popup`), in the behavior's band (`set_behavior`). It stays hidden;
-        /// nothing calls GPUI's `activate()`. Once, outside any GPUI update, with the window's raw handle
-        /// (`RawWindowHandle::Win32`).
+        /// (`restyle`), a pop-up with no frame (`make_popup`), its picture held to the bottom edge (`hold_bottom`), in
+        /// the behavior's band (`set_behavior`). It stays hidden; nothing calls GPUI's `activate()`. Once, outside any
+        /// GPUI update, with the window's raw handle (`RawWindowHandle::Win32`).
         /// None, logged, when the handle isn't a Win32 window (the launch then runs without a panel).
         pub fn attach(handle: RawWindowHandle, b: WindowBehavior) -> Option<PanelHost> {
             let RawWindowHandle::Win32(h) = handle else {
@@ -244,6 +257,7 @@ mod native {
             let hwnd = h.hwnd.get() as HWND;
             restyle(hwnd);
             make_popup(hwnd);
+            hold_bottom(hwnd);
             let host = PanelHost { hwnd, prev: Cell::new(null_mut()), handed_back: Cell::new(false) };
             host.set_behavior(b);
             dlog!("panel attached: style {:#x}, ex-style {:#x}, rect {:?}", style_of(hwnd), ex_style_of(hwnd), window_rect(hwnd));
@@ -361,7 +375,8 @@ mod native {
         }
 
         /// One `SetWindowPos` with the new position and size together, on the monitor the window is on. GPUI's window
-        /// procedure takes the size inside it (`WM_SIZE`: its renderer and viewport).
+        /// procedure takes the size inside it (`WM_SIZE`: its renderer and viewport) and draws at its next frame; until
+        /// then the old picture stays at the bottom edge (`hold_bottom`).
         fn resize(&self, frame: Rect) {
             let [x, y, w, h] = px_on(frame, &self.monitor());
             // SAFETY: GPUI's live window, on its thread, outside any GPUI update.

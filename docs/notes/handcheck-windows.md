@@ -22,8 +22,11 @@ can't reach your notes, your settings or your Recycle Bin, and the script remove
 - **Typing:** use the panel as you would. Note anything that looks wrong or feels slow. The GPUI build is so far a
   plain text field (no tags, Browse or Settings yet).
 - **Resize probe:** the **Resize probe** button at the panel's bottom right (or Ctrl+Shift+G, unless another app has taken
-  it). Each press grows the panel and the next shrinks it back, and each records whether the window followed cleanly:
-  press it a few times. When the app has quit the script prints `resize probe: <n> runs, <m> not clean`.
+  it). Each press grows the panel at its top and the next shrinks it back: press it 20 times or so, and watch. The text
+  field and the button must stay where they are, with nothing of the "room" band over them and no moment
+  where the panel is see-through. Your eyes decide: the line the script prints when the app has quit
+  (`resize probe: <n> runs, <m> not clean`) says only whether the app drew every frame at the right size, not what the
+  screen showed.
   While the probe has grown the panel, any blur doesn't follow the new size yet (a known gap): judge the blur with the
   panel at its normal size.
 - **Window behavior:** `-Behavior hide_on_click_away` (the default, as on a fresh install), `normal` or `always_on_top`:
