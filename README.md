@@ -67,6 +67,6 @@ bundle (`--release`, `--no-open` and `--print-path` are its flags).
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The code under `vendor/` is Slint, under Slint's own licenses; see
+MIT, see [LICENSE](LICENSE). The code under `vendor/` is Slint's and GPUI's, under their own licenses; see
 [vendor/NOTICE.md](vendor/NOTICE.md). The Nōtrino mark is traced from a public-domain photograph of a neutrino
 interaction, taken at Argonne National Laboratory on 13 November 1970.

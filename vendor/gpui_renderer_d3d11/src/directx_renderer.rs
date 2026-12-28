@@ -44,10 +44,6 @@ use windows::{
                 ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
                 ID3D11Texture2D, ID3D11VertexShader, ID3DUserDefinedAnnotation,
             },
-            DirectComposition::{
-                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
-                IDCompositionVisual,
-            },
             Dxgi::{
                 Common::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
@@ -151,11 +147,8 @@ impl Drop for Annotation<'_> {
     }
 }
 
-struct DirectComposition {
-    comp_device: IDCompositionDevice,
-    comp_target: IDCompositionTarget,
-    comp_visual: IDCompositionVisual,
-}
+// NOTRINO PATCH: in place of the struct and its methods here, which put the swap chain at the window's top-left corner.
+use crate::held::Held as DirectComposition;
 
 impl DirectXRendererDevices {
     pub(crate) fn new(
@@ -214,6 +207,8 @@ impl D3D11Renderer {
         let direct_composition = if disable_direct_composition {
             None
         } else {
+            // NOTRINO PATCH
+            crate::held::new_window(hwnd);
             let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
                 .context("Creating DirectComposition")?;
             composition
@@ -1079,29 +1074,6 @@ impl DirectXRenderPipelines {
     }
 }
 
-impl DirectComposition {
-    pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
-        let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, false) }?;
-        let comp_visual = unsafe { comp_device.CreateVisual() }?;
-
-        Ok(Self {
-            comp_device,
-            comp_target,
-            comp_visual,
-        })
-    }
-
-    pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
-        unsafe {
-            self.comp_visual.SetContent(swap_chain)?;
-            self.comp_target.SetRoot(&self.comp_visual)?;
-            self.comp_device.Commit()?;
-        }
-        Ok(())
-    }
-}
-
 impl DirectXGlobalElements {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
         let global_params_buffer = create_constant_buffer::<GlobalParams>(device)?;
@@ -1380,11 +1352,6 @@ impl Drop for D3D11Renderer {
             report_live_objects(&devices.device).ok();
         }
     }
-}
-
-#[inline]
-fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
-    Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
 }
 
 fn create_swap_chain_for_composition(

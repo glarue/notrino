@@ -3,6 +3,8 @@
 mod directx_atlas;
 mod directx_devices;
 mod directx_renderer;
+// NOTRINO PATCH
+mod held;
 
 use std::sync::{
     Arc,
@@ -15,6 +17,8 @@ use windows::Win32::Foundation::HWND;
 
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 pub use directx_renderer::D3D11Renderer;
+// NOTRINO PATCH
+pub use held::{Edge, hold_edge};
 
 /// Text rendering preferences used by the D3D11 glyph shaders.
 #[derive(Clone, Copy)]
