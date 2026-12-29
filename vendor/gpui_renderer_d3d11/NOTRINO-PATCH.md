@@ -84,4 +84,5 @@ Not sent. The issue or PR link goes here once there is one.
 Once GPUI can hold a window's picture to an edge itself, or shows a window's new rect and picture in one frame, drop the
 `[patch.crates-io]` entry, the `exclude` entry, this directory, its part of `vendor/NOTICE.md` and the README's mention,
 the `gpui_renderer_d3d11` dependency in `crates/notrino-gpui/Cargo.toml` and the host's `hold_bottom`. `win_resize` says
-whether GPUI does: take its two `hold_edge` runs out and keep the rest.
+whether GPUI does: keep its two runs of the panel, and take out the two after `hold_edge`, `new_device`, and the `windows`
+dev-dependency that only `new_device` needs.
