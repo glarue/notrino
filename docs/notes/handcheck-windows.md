@@ -48,7 +48,7 @@ other copy of the app first. The screen is kept awake meanwhile. Plug in the PC 
 
 ## What to send back
 - For the hand check: `results-<run id>.txt`, written beside `handcheck.ps1` (it holds the app's own output, such as a
-  refusal or a warning, the `resize probe:` line and the exit code), plus what you saw that looked wrong or felt slow,
-  and whether the tray icon, the shortcut and Quit worked.
+  refusal, the warnings and errors from its log, the `resize probe:` line and the exit code), plus what you saw that
+  looked wrong or felt slow, and whether the tray icon, the shortcut and Quit worked.
 - For `-Bench`: `results-<run id>.txt` and `results.jsonl`, both written beside `handcheck.ps1`.
-- Anything the script or the app printed in red.
+- Any warning or error the script itself showed in the PowerShell window: not all of those reach the files.

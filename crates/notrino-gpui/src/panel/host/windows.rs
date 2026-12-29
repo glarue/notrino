@@ -19,8 +19,9 @@
 //! Main thread, and outside any GPUI update: Win32 sends the window's messages (activation, size, DPI) to GPUI's
 //! window procedure synchronously, and GPUI updates the app there.
 //!
-//! The styles and the units are pure and tested on every system; the Win32 calls (`native`) build only on Windows.
-use notrino_app::placement::{Display, Rect};
+//! The styles, the units, the focus record (`FocusBook`) and the rule for a late activation (`stale`) are pure and
+//! tested on every system; the Win32 calls (`native`) build only on Windows.
+use notrino_app::placement::{display_for_rect, Display, Rect};
 use notrino_app::platform::win_units::{cursor_first, display_of, point_units, to_px, Monitor};
 
 #[cfg(windows)]
@@ -88,9 +89,71 @@ pub fn screens_at(monitors: Vec<Monitor>, cursor_px: Option<(i32, i32)>) -> (Vec
     (monitors.iter().map(display_of).collect(), cursor)
 }
 
+/// The monitor to show `frame` (placement units) on: the one that holds its center, else the one it overlaps most, else
+/// the first. Two monitors of different scales can both hold the center in placement units: then the first listed, so
+/// `monitors()`' order (the cursor's monitor first) settles only that.
+pub fn monitor_for(frame: Rect, mut monitors: Vec<Monitor>) -> Option<Monitor> {
+    let displays: Vec<Display> = monitors.iter().map(display_of).collect();
+    let i = display_for_rect(&displays, &frame).unwrap_or(0);
+    (i < monitors.len()).then(|| monitors.swap_remove(i))
+}
+
+/// What the panel's window told of its activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activation {
+    Resigned,
+    BecameKey,
+}
+
+/// The activation is out of date by the time it is delivered: a resign with the panel in front again, or a became-key
+/// with it not in front. The Shell acts on either without asking again, so it is dropped: a hide's own resign,
+/// delivered after the next show, would hide the fresh panel (Hide on click-away).
+pub fn stale(a: Activation, panel_in_front: bool) -> bool {
+    match a {
+        Activation::Resigned => panel_in_front,
+        Activation::BecameKey => !panel_in_front,
+    }
+}
+
+/// Which window gets the foreground back after a hide. Window handles as `usize`, 0 for none.
+#[derive(Default)]
+pub struct FocusBook {
+    /// The foreground window before the latest show or `record_front`, when it wasn't the panel.
+    prev: usize,
+    /// The latest hide handed the foreground back to `prev`: `restore` has nothing to do.
+    handed_back: bool,
+}
+
+impl FocusBook {
+    /// Before a show: keeps `foreground` unless it is 0 or the panel. Clears the last hide's hand-back.
+    pub fn remember(&mut self, foreground: usize, panel: usize) {
+        if foreground != 0 && foreground != panel {
+            self.prev = foreground;
+        }
+        self.handed_back = false;
+    }
+
+    /// At a hide: the window to hand the foreground to, only when the panel has it and that window is alive. After a
+    /// click-away the panel hasn't the foreground: nothing is handed back.
+    pub fn at_hide(&self, foreground: usize, panel: usize, prev_alive: bool) -> Option<usize> {
+        (foreground == panel && self.prev != 0 && prev_alive).then_some(self.prev)
+    }
+
+    /// Whether Windows took the hand-back `at_hide` asked for.
+    pub fn handed(&mut self, ok: bool) {
+        self.handed_back = ok;
+    }
+
+    /// `restore_front`: the window to bring forward. None after a hand-back or when it is gone. Used once.
+    pub fn restore(&mut self, prev_alive: bool) -> Option<usize> {
+        let FocusBook { prev, handed_back } = std::mem::take(self);
+        (prev != 0 && !handed_back && prev_alive).then_some(prev)
+    }
+}
+
 #[cfg(windows)]
 mod native {
-    use std::cell::Cell;
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
@@ -116,16 +179,14 @@ mod native {
         HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
     };
 
-    use super::{ex_style, popup_style, px_on, screens_at, units_on, BASE_DPI, WS_EX_TOPMOST};
+    use super::{ex_style, monitor_for, popup_style, px_on, screens_at, units_on, FocusBook, BASE_DPI, WS_EX_TOPMOST};
     use crate::panel::ops::PanelOps;
 
-    /// The panel's window, the window that had the foreground before a show, and whether a hide handed it back.
+    /// The panel's window, and which window gets the foreground back. The book is never borrowed across a Win32 call
+    /// that sends messages.
     pub struct PanelHost {
         hwnd: HWND,
-        /// The foreground window before the latest show or `record_front`, when it wasn't the panel.
-        prev: Cell<HWND>,
-        /// The latest hide handed the foreground back to `prev`: `restore_front` has nothing to do.
-        handed_back: Cell<bool>,
+        focus: RefCell<FocusBook>,
     }
 
     /// The displays and the cursor for a show, from one cursor reading (`screens_at`). `monitors()` reads the cursor
@@ -140,6 +201,12 @@ mod native {
         // SAFETY: a POINT for the call to fill.
         let ok = unsafe { GetCursorPos(&mut p) } != 0;
         ok.then_some((p.x, p.y))
+    }
+
+    /// Whether `window` (a handle as `FocusBook` keeps it) is still a window; 0 isn't.
+    fn alive(window: usize) -> bool {
+        // SAFETY: a plain query, on any value.
+        unsafe { IsWindow(window as HWND) != 0 }
     }
 
     fn style_of(hwnd: HWND) -> u32 {
@@ -258,20 +325,17 @@ mod native {
             restyle(hwnd);
             make_popup(hwnd);
             hold_bottom(hwnd);
-            let host = PanelHost { hwnd, prev: Cell::new(null_mut()), handed_back: Cell::new(false) };
+            let host = PanelHost { hwnd, focus: RefCell::default() };
             host.set_behavior(b);
             dlog!("panel attached: style {:#x}, ex-style {:#x}, rect {:?}", style_of(hwnd), ex_style_of(hwnd), window_rect(hwnd));
             Some(host)
         }
 
-        /// Remembers the foreground window unless it is the panel; a new record undoes the last hide's hand-back.
+        /// Remembers the foreground window (`FocusBook::remember`).
         fn remember_front(&self) {
             // SAFETY: a plain query.
             let fg = unsafe { GetForegroundWindow() };
-            if !fg.is_null() && fg != self.hwnd {
-                self.prev.set(fg);
-            }
-            self.handed_back.set(false);
+            self.focus.borrow_mut().remember(fg as usize, self.hwnd as usize);
         }
 
         /// The keyboard to the panel: the foreground (`bring_forward`) and the focus. Logged when Windows refused the
@@ -324,14 +388,14 @@ mod native {
     }
 
     impl PanelOps for PanelHost {
-        /// On the monitor under the cursor (`monitors()`'s first): one `SetWindowPos` that moves, sizes and shows the
-        /// window at the front of its band without activating it. A move onto a monitor of another DPI changes the
+        /// On the monitor that holds the frame's center (`monitor_for`): one `SetWindowPos` that moves, sizes and shows
+        /// the window at the front of its band without activating it. A move onto a monitor of another DPI changes the
         /// window's DPI, and GPUI then takes Windows' suggested rect (`WM_DPICHANGED`, scaled from the old size): the
         /// rect is applied again, now at the new DPI; a window DPI that still isn't the monitor's is logged. Then the
         /// keyboard (the window that had the foreground is remembered first).
         fn show_at(&self, frame: Rect) {
             self.remember_front();
-            let m = notrino_app::platform::windows::monitors().into_iter().next().unwrap_or_else(|| self.no_monitor());
+            let m = monitor_for(frame, notrino_app::platform::windows::monitors()).unwrap_or_else(|| self.no_monitor());
             let [x, y, w, h] = px_on(frame, &m);
             // SAFETY: GPUI's live window, on its thread, outside any GPUI update.
             unsafe { SetWindowPos(self.hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW) };
@@ -356,17 +420,20 @@ mod native {
             self.take_keyboard("raise");
         }
 
-        /// When the panel has the foreground, it goes back to the window that had it before the show (if that is still
-        /// a window), then the panel hides. After a click-away the panel hasn't the foreground: nothing is handed back.
+        /// When the panel has the foreground, it goes back to the window that had it before the show
+        /// (`FocusBook::at_hide`), then the panel hides.
         fn hide(&self) {
-            let prev = self.prev.get();
-            // SAFETY: plain Win32 calls on window handles; a gone `prev` fails `IsWindow`.
-            unsafe {
-                if GetForegroundWindow() == self.hwnd && !prev.is_null() && IsWindow(prev) != 0 {
-                    self.handed_back.set(SetForegroundWindow(prev) != 0);
-                }
-                ShowWindow(self.hwnd, SW_HIDE);
+            let prev = self.focus.borrow().prev;
+            // SAFETY: a plain query.
+            let fg = unsafe { GetForegroundWindow() };
+            let to = self.focus.borrow().at_hide(fg as usize, self.hwnd as usize, alive(prev));
+            if let Some(to) = to {
+                // SAFETY: a plain Win32 call on a window handle; a window gone meanwhile makes it fail, nothing more.
+                let ok = unsafe { SetForegroundWindow(to as HWND) } != 0;
+                self.focus.borrow_mut().handed(ok);
             }
+            // SAFETY: GPUI's live window, on its thread, outside any GPUI update.
+            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         }
 
         /// The window rect in the placement units of the monitor it is on.
@@ -403,15 +470,10 @@ mod native {
         /// False when the last hide handed the foreground back already; otherwise it goes back to the remembered window
         /// (if that is still a window), and true. The record is used once.
         fn restore_front(&self) -> bool {
-            let prev = self.prev.replace(null_mut());
-            if self.handed_back.replace(false) {
-                return false;
-            }
-            // SAFETY: a plain query; a gone window fails it.
-            if prev.is_null() || unsafe { IsWindow(prev) } == 0 {
-                return false;
-            }
-            bring_forward(prev);
+            let prev = self.focus.borrow().prev;
+            let to = self.focus.borrow_mut().restore(alive(prev));
+            let Some(to) = to else { return false };
+            bring_forward(to as HWND);
             true
         }
 
@@ -485,6 +547,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The mouse moved to another monitor between the placement and the show: the panel still goes where it was placed.
+    /// Two monitors of different scales can both hold the center in placement units; then the first listed is taken.
+    #[test]
+    fn a_frame_is_shown_on_the_monitor_that_holds_its_center() {
+        let a = Monitor { id: "a".into(), full: [0, 0, 1920, 1080], work: [0, 0, 1920, 1040], dpi: 96 };
+        let b = Monitor { id: "b".into(), full: [1920, 0, 5760, 2160], work: [1920, 0, 5760, 2120], dpi: 144 };
+        let on = |frame: Rect, monitors: [&Monitor; 2]| monitor_for(frame, monitors.map(Clone::clone).to_vec()).map(|m| m.id);
+        // b is 1280 to 3840 in placement units: the center, 2560, is on b alone; 640 is on a alone.
+        let (b_only, a_only) = (Rect { x: 2240, y: 400, w: 640, h: 220 }, Rect { x: 320, y: 400, w: 640, h: 220 });
+        assert_eq!(on(b_only, [&a, &b]).as_deref(), Some("b"));
+        assert_eq!(on(a_only, [&b, &a]).as_deref(), Some("a"));
+        // 1600 is on both.
+        let both = Rect { x: 1280, y: 400, w: 640, h: 220 };
+        assert_eq!(on(both, [&a, &b]).as_deref(), Some("a"));
+        assert_eq!(on(both, [&b, &a]).as_deref(), Some("b"));
+        // On no monitor: the first; and none without any.
+        assert_eq!(on(Rect { x: 9000, y: 9000, w: 640, h: 220 }, [&b, &a]).as_deref(), Some("b"));
+        assert_eq!(monitor_for(both, Vec::new()), None);
+    }
+
+    #[test]
+    fn a_resign_is_dropped_with_the_panel_in_front_and_a_became_key_with_it_behind() {
+        assert!(stale(Activation::Resigned, true));
+        assert!(stale(Activation::BecameKey, false));
+        assert!(!stale(Activation::Resigned, false));
+        assert!(!stale(Activation::BecameKey, true));
+    }
+
+    #[test]
+    fn a_hide_hands_back_only_from_the_panel_in_front_to_a_live_window() {
+        let mut book = FocusBook::default();
+        assert_eq!(book.at_hide(3, 3, true), None, "nothing remembered");
+        book.remember(7, 3);
+        assert_eq!(book.at_hide(3, 3, true), Some(7));
+        assert_eq!(book.at_hide(9, 3, true), None);
+        assert_eq!(book.at_hide(3, 3, false), None);
+        // The panel itself, or no window at all, isn't worth remembering.
+        book.remember(3, 3);
+        assert_eq!(book.at_hide(3, 3, true), Some(7));
+        book.remember(0, 3);
+        assert_eq!(book.at_hide(3, 3, true), Some(7));
+    }
+
+    #[test]
+    fn restore_gives_the_window_back_once_and_never_after_a_hand_back() {
+        let mut book = FocusBook::default();
+        book.remember(7, 3);
+        assert_eq!(book.restore(true), Some(7));
+        assert_eq!(book.restore(true), None);
+        book.remember(7, 3);
+        book.handed(true);
+        assert_eq!(book.restore(true), None);
+        book.remember(7, 3);
+        assert_eq!(book.restore(false), None);
+        // A hand-back Windows refused is none, and a new show clears the last hide's.
+        book.remember(7, 3);
+        book.handed(false);
+        assert_eq!(book.restore(true), Some(7));
+        book.remember(7, 3);
+        book.handed(true);
+        book.remember(3, 3);
+        assert_eq!(book.restore(true), Some(7));
     }
 
     /// `monitors()` ordered the list by its own cursor reading (on a); the cursor has moved to b since. One reading

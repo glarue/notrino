@@ -16,8 +16,9 @@
 # show, type and hide cycles, then the idle windows), stops that pid and removes the sandbox; then notrino-bench.exe
 # --summary. Results go to results.jsonl beside this script, and the run's output to results-<run id>.txt. Don't touch
 # the keyboard or mouse meanwhile.
-# Both modes write results-<run id>.txt beside this script, and the app's stdout and stderr (a guard refusal, a host
-# warning) are copied into it when the app has quit or been stopped: send that file back.
+# Both modes write results-<run id>.txt beside this script. When the app has quit or been stopped, its stdout and stderr
+# (a guard refusal, a panic) are copied into it, and the WARN and ERROR lines of its log (a host warning goes only
+# there): send that file back.
 # Ctrl+C stops the app and removes the sandbox. Exit 0 when the app quit cleanly (-Bench: every round measured), 1
 # otherwise. Only the owner runs it (docs/notes/bench.md). ASCII only: Windows PowerShell 5.1 reads a script without a
 # BOM as ANSI.
@@ -151,15 +152,26 @@ function Start-App($sb, [bool]$HandCheck) {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $proc = [System.Diagnostics.Process]::Start($psi)
-    $outPath = Join-Path $sb.S 'app-stdout.txt'
-    $errPath = Join-Path $sb.S 'app-stderr.txt'
-    $outFile = New-Object IO.FileStream -ArgumentList $outPath, ([IO.FileMode]::Create), ([IO.FileAccess]::Write), ([IO.FileShare]::Read)
-    $errFile = New-Object IO.FileStream -ArgumentList $errPath, ([IO.FileMode]::Create), ([IO.FileAccess]::Write), ([IO.FileShare]::Read)
-    $script:Capture = @{
-        OutPath = $outPath
-        ErrPath = $errPath
-        Files   = @($outFile, $errFile)
-        Tasks   = @($proc.StandardOutput.BaseStream.CopyToAsync($outFile), $proc.StandardError.BaseStream.CopyToAsync($errFile))
+    $outFile = $null
+    $errFile = $null
+    try {
+        $outPath = Join-Path $sb.S 'app-stdout.txt'
+        $errPath = Join-Path $sb.S 'app-stderr.txt'
+        $outFile = New-Object IO.FileStream -ArgumentList $outPath, ([IO.FileMode]::Create), ([IO.FileAccess]::Write), ([IO.FileShare]::Read)
+        $errFile = New-Object IO.FileStream -ArgumentList $errPath, ([IO.FileMode]::Create), ([IO.FileAccess]::Write), ([IO.FileShare]::Read)
+        $script:Capture = @{
+            OutPath = $outPath
+            ErrPath = $errPath
+            Files   = @($outFile, $errFile)
+            Tasks   = @($proc.StandardOutput.BaseStream.CopyToAsync($outFile), $proc.StandardError.BaseStream.CopyToAsync($errFile))
+        }
+    } finally {
+        # The capture threw: the caller never gets $proc, so the app is stopped here, and the files are closed for
+        # Close-Sandbox.
+        if ($null -eq $script:Capture) {
+            Stop-App $proc
+            foreach ($f in @($outFile, $errFile)) { if ($null -ne $f) { $f.Dispose() } }
+        }
     }
     return $proc
 }
@@ -192,6 +204,24 @@ function Add-AppOutput([string]$Txt, [string]$Label) {
         Write-Both $text $Txt
     }
     $script:Capture = $null
+}
+
+# Appends the WARN and ERROR lines of the app's log, or "(none)", to the results file, under $Label, and on screen. The
+# log is in the sandbox: before Close-Sandbox.
+function Add-AppWarnings($sb, [string]$Txt, [string]$Label) {
+    $log = Join-Path $sb.Home 'AppData\Local\Notrino\logs\notrino.log'
+    $found = @()
+    try {
+        if (Test-Path -LiteralPath $log -PathType Leaf) {
+            # A line is "<time> <LEVEL> <target>: <message>".
+            foreach ($l in [IO.File]::ReadAllLines($log)) {
+                if ($l -cmatch '^\S+ (WARN|ERROR) ') { $found += $l }
+            }
+        }
+    } catch { $found = @("(unreadable: $($_.Exception.Message))") }
+    if ($found.Count -eq 0) { $found = @('(none)') }
+    Write-Both "-- ${Label} warnings and errors, from its log:" $Txt
+    foreach ($l in $found) { Write-Both $l $Txt }
 }
 
 # The resize probe's runs in the trace: "resize probe: <n> runs, <m> not clean".
@@ -257,7 +287,11 @@ if (-not $Bench) {
         }
     } finally {
         Stop-App $p
-        Add-AppOutput $txt 'app'
+        # Guarded: whatever fails here, the sandbox still goes.
+        try {
+            Add-AppOutput $txt 'app'
+            if ($null -ne $p) { Add-AppWarnings $sb $txt 'app' }
+        } catch { Write-Warning "the app's output isn't all in ${txt}: $($_.Exception.Message)" }
         Write-Host "handcheck: this output is also in $txt (send it back)"
         if ($null -ne $sb) { Close-Sandbox $sb }
     }
@@ -296,7 +330,11 @@ for ($round = 1; $round -le $Rounds; $round++) {
         $failed = $true
     } finally {
         Stop-App $p
-        Add-AppOutput $txt "round ${round} app"
+        # Guarded: whatever fails here, the sandbox still goes.
+        try {
+            Add-AppOutput $txt "round ${round} app"
+            if ($null -ne $p) { Add-AppWarnings $sb $txt "round ${round} app" }
+        } catch { Write-Warning "the app's output isn't all in ${txt}: $($_.Exception.Message)" }
         if ($null -ne $sb) { Close-Sandbox $sb }
     }
     if ($failed) { break }

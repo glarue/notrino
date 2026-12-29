@@ -18,6 +18,8 @@ use notrino_app::{platform, trace};
 
 use crate::dispatch::{self, dispatch_later, Job, Queue};
 use crate::host::ShellHost;
+#[cfg(any(windows, test))]
+use crate::panel::host::windows::{stale, Activation};
 use crate::panel::host::PanelHost;
 use crate::panel::ops::{NullPanel, PanelOps, PanelUi};
 use crate::panel::{self, Panel, PanelUiHandle};
@@ -172,8 +174,9 @@ fn attach(p: &Panel, behavior: notrino_core::WindowBehavior, push: &Push, cx: &m
 fn attach(p: &Panel, behavior: notrino_core::WindowBehavior, push: &Push, cx: &mut AsyncApp) -> Option<Rc<PanelHost>> {
     let handle = raw_handle(p, cx)?;
     let host = Rc::new(PanelHost::attach(handle, behavior)?);
-    let (view, push) = (p.view.clone(), push.clone());
-    if let Err(e) = p.window.update(cx, |_, window, cx| view.update(cx, |_, cx| observe_activation(window, cx, push))) {
+    let (view, push, front) = (p.view.clone(), push.clone(), host.clone());
+    let in_front: Rc<dyn Fn() -> bool> = Rc::new(move || front.is_key());
+    if let Err(e) = p.window.update(cx, |_, window, cx| view.update(cx, |_, cx| observe_activation(window, cx, push, in_front))) {
         log::error!("the panel's window can't be observed: {e:#}; no click-away reaches the shell");
     }
     Some(host)
@@ -189,13 +192,25 @@ fn attach(_: &Panel, _: notrino_core::WindowBehavior, _: &Push, _: &mut AsyncApp
 /// click-away, Alt+Tab, a hide that hands the foreground back) tells the queue `ResignActive`, turning active (a
 /// show, a raise, a click on it) `BecameKey`; the shared `Shell` does what the Window behavior setting says. GPUI calls
 /// the observer inside its update, so each goes on the job task's next turn (`defer_native`): the queue's handling
-/// makes native calls. Kept for the window's life (the view's).
+/// makes native calls. By then the panel may have been hidden or shown again (GPUI tells of an activation a turn late
+/// already): one that `in_front`, the host's `is_key`, no longer bears out is dropped (`stale`). Kept for the window's
+/// life (the view's).
+///
+/// The Mac needs none of this: AppKit's notifications come as the key window changes (`PanelHost::observe_focus`).
 #[cfg(any(windows, test))]
-fn observe_activation<V: 'static>(window: &mut gpui::Window, cx: &mut gpui::Context<V>, push: Push) {
+fn observe_activation<V: 'static>(window: &mut gpui::Window, cx: &mut gpui::Context<V>, push: Push, in_front: Rc<dyn Fn() -> bool>) {
     cx.observe_window_activation(window, move |_, window, _| {
-        let i = if window.is_window_active() { Input::BecameKey } else { Input::ResignActive };
-        let push = push.clone();
-        dispatch::defer_native(move || send(&push, i));
+        let a = if window.is_window_active() { Activation::BecameKey } else { Activation::Resigned };
+        let (push, in_front) = (push.clone(), in_front.clone());
+        dispatch::defer_native(move || {
+            if stale(a, in_front()) {
+                return;
+            }
+            send(&push, match a {
+                Activation::BecameKey => Input::BecameKey,
+                Activation::Resigned => Input::ResignActive,
+            });
+        });
     })
     .detach();
 }
@@ -342,7 +357,7 @@ mod tests {
     use super::*;
     use crate::testrig;
     use gpui::{div, Context, IntoElement, Render, TestAppContext, Window};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     /// As the Slint app: a blur under the card below full opacity, in the palette's polarity; none at 100.
     #[test]
@@ -369,7 +384,9 @@ mod tests {
         let push = Push::default();
         let g = got.clone();
         let _ = push.set(Box::new(move |i| g.borrow_mut().push(i)));
-        cx.update(|window, cx| view.update(cx, |_, cx| observe_activation(window, cx, push.clone())));
+        let front = Rc::new(Cell::new(true));
+        let f = front.clone();
+        cx.update(|window, cx| view.update(cx, |_, cx| observe_activation(window, cx, push.clone(), Rc::new(move || f.get()))));
         cx.run_until_parked();
         dispatch::run_deferred();
         assert!(got.borrow().is_empty(), "{:?}", got.borrow());
@@ -382,9 +399,47 @@ mod tests {
         assert_eq!(*got.borrow(), [Input::BecameKey]);
 
         cx.deactivate_window();
+        front.set(false);
         assert!(!cx.update(|window, _| window.is_window_active()));
         assert_eq!(*got.borrow(), [Input::BecameKey], "nothing inside the update");
         dispatch::run_deferred();
         assert_eq!(*got.borrow(), [Input::BecameKey, Input::ResignActive]);
+    }
+
+    /// M3: GPUI tells of an activation a loop turn or two late. One the panel's window no longer bears out when it is
+    /// delivered never reaches the queue: a hide's own resign must not hide the panel shown since.
+    #[gpui::test]
+    fn an_activation_that_went_stale_never_reaches_the_queue(cx: &mut TestAppContext) {
+        let (view, cx) = testrig::open(cx, |_, _| Blank);
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let push = Push::default();
+        let g = got.clone();
+        let _ = push.set(Box::new(move |i| g.borrow_mut().push(i)));
+        let front = Rc::new(Cell::new(true));
+        let f = front.clone();
+        cx.update(|window, cx| view.update(cx, |_, cx| observe_activation(window, cx, push, Rc::new(move || f.get()))));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        dispatch::run_deferred();
+        assert_eq!(got.take(), [Input::BecameKey]);
+
+        // Hidden, and shown again before the resign is delivered.
+        front.set(false);
+        cx.deactivate_window();
+        front.set(true);
+        dispatch::run_deferred();
+        assert!(got.borrow().is_empty(), "{:?}", got.borrow());
+
+        // Activated, and behind another window again before that is delivered.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.is_window_active()));
+        front.set(false);
+        dispatch::run_deferred();
+        assert!(got.borrow().is_empty(), "{:?}", got.borrow());
+
+        cx.deactivate_window();
+        dispatch::run_deferred();
+        assert_eq!(*got.borrow(), [Input::ResignActive]);
     }
 }

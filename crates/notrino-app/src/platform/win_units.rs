@@ -51,11 +51,19 @@ pub fn to_px(r: Rect, dpi: u32) -> [i32; 4] {
     [px(r.x), px(r.y), px(r.w), px(r.h)]
 }
 
-/// A point in physical pixels on `m`, in that monitor's placement units.
+/// A point in physical pixels on `m`, in that monitor's placement units. One that `m` holds is inside its display's
+/// full rect: that rect is rounded down (`display_of`), so the last pixels can come out on its far edge or past it, and
+/// are then put just inside.
 pub fn point_units(m: &Monitor, px: (i32, i32)) -> (f64, f64) {
     let dpi = f64::from(known(m.dpi));
     let unit = |v: i32| f64::from(v) * f64::from(BASE_DPI) / dpi;
-    (unit(px.0), unit(px.1))
+    let (x, y) = (unit(px.0), unit(px.1));
+    if !holds(m, px) {
+        return (x, y);
+    }
+    let full = display_of(m).full;
+    let before = |edge: i32| f64::from(edge).next_down();
+    (x.min(before(full.x + full.w)), y.min(before(full.y + full.h)))
 }
 
 /// Whether `m`'s full rect holds the physical point `px` (its right and bottom edges are the next monitor's).
@@ -106,5 +114,24 @@ mod tests {
         let at = crate::placement::under_cursor(&displays, point_units(&b, (2100, 500))).unwrap();
         assert_eq!(at.id, "b");
         assert_eq!(ids(&cursor_first(vec![a, b], (-50, -50))), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_cursor_on_a_displays_last_pixel_is_inside_it() {
+        let monitor = |full: [i32; 4], dpi| Monitor { id: "m".into(), full, work: full, dpi };
+        let inside = |m: &Monitor, px| {
+            let (x, y) = point_units(m, px);
+            assert_eq!(crate::placement::display_at(&[display_of(m)], x, y), Some(0), "{px:?} on {m:?} is ({x}, {y})");
+        };
+        inside(&monitor([0, 0, 3840, 2160], 144), (3839, 2159));
+        // A width of no whole number of units (2560 px at 150 % are 1706.67, reported as 1706), and an origin on none
+        // (1921 px are 1280.67, reported as 1280).
+        inside(&monitor([0, 0, 2560, 1440], 144), (2559, 1439));
+        inside(&monitor([1921, 0, 5761, 2160], 144), (5760, 2159));
+        inside(&monitor([-2881, -7, 1, 1613], 144), (0, 1612));
+        // Every other point keeps its fraction.
+        assert_eq!(point_units(&monitor([0, 0, 2560, 1440], 144), (2558, 1)), (2558.0 * 96.0 / 144.0, 96.0 / 144.0));
+        // A point on another monitor isn't pulled into this one.
+        assert_eq!(point_units(&monitor([0, 0, 1920, 1080], 96), (2100, 500)), (2100.0, 500.0));
     }
 }
