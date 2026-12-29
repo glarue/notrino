@@ -13,12 +13,21 @@ pub mod ui_loop;
 pub(crate) mod testrig;
 
 /// Names an element: its accessible label, and the same text as its debug selector, where the test rig reads its
-/// bounds (GPUI's accessibility tree has none). Every element the app names goes through `named`. A gpui-component
-/// control, which takes its own `aria_label`, gets its bounds from a parent with the same text as its debug selector.
-/// The selector costs nothing in the app: GPUI keeps it only in debug builds with its `test-support` feature.
+/// bounds (GPUI's accessibility tree has none). Every element the app names goes through here: `named`, or `named_at`
+/// for one that shares its label with others. A gpui-component control, which takes its own `aria_label`, gets its
+/// bounds from a parent with the same text as its debug selector. The selector costs nothing in the app: GPUI keeps it
+/// only in debug builds with its `test-support` feature.
 pub trait Named: gpui::StatefulInteractiveElement {
-    fn named(self, label: &'static str) -> Self {
-        self.aria_label(label).debug_selector(|| label.to_string())
+    fn named(self, label: impl Into<gpui::SharedString>) -> Self {
+        let label = label.into();
+        self.debug_selector(|| label.to_string()).aria_label(label)
+    }
+
+    /// For elements that repeat a label (chips, rows): `key` tells this one from the others, in the selector alone
+    /// (`"{label}#{key}"`).
+    fn named_at(self, label: impl Into<gpui::SharedString>, key: impl std::fmt::Display) -> Self {
+        let label = label.into();
+        self.debug_selector(|| format!("{label}#{key}")).aria_label(label)
     }
 }
 

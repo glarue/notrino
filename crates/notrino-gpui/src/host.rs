@@ -176,6 +176,8 @@ mod tests {
     use notrino_core::{PanelPosition, Settings, WindowBehavior};
     use std::cell::{Cell, RefCell};
     use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
+    use std::time::Duration;
 
     struct Rig {
         host: ShellHost<FakePanel, Rc<FakePanel>>,
@@ -258,12 +260,37 @@ mod tests {
         assert!(r.fake.calls().contains(&"check"), "{:?}", r.fake.calls());
     }
 
+    /// A write is still out on the notes folder as Quit comes (the worker held for 50 ms more): it lands while the index
+    /// is open, then the index is marked closed, then the app quits.
     #[test]
-    fn quit_closes_the_index_and_quits_once() {
+    fn quit_drains_the_io_worker_then_closes_the_index_then_quits_once() {
         let mut r = rig(one_display(), None);
+        let st = r.host.st.clone();
+        // Each step as it ran, with whether the index was marked closed by then.
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let step = |name: &'static str| {
+            let (st, steps) = (st.clone(), steps.clone());
+            move || {
+                let closed = st.with_index(|ix| Ok(ix.is_marked_closed())).unwrap();
+                steps.lock().unwrap().push((name, closed));
+            }
+        };
+        let hold = st.io.hold();
+        st.io.send(Duration::from_secs(60), step("job")).expect("the worker takes it");
+        let (quits, quit) = (r.quits.clone(), step("quit"));
+        r.host.quit = Box::new(move || {
+            quits.set(quits.get() + 1);
+            quit();
+        });
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(hold);
+        });
         r.host.finish_quit();
+        assert_eq!(*steps.lock().unwrap(), [("job", false), ("quit", true)]);
         r.host.finish_quit();
         assert_eq!(r.quits.get(), 1);
+        answer.join().unwrap();
     }
 
     #[test]

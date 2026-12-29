@@ -29,16 +29,11 @@ pub struct Panel {
     pub view: Entity<PanelView>,
 }
 
-/// Opens the panel's window, hidden. `raise` is where the view sends its inputs (`Queue::push` through
-/// `defer_native`). GPUI opens a window on the loop's next turn, so the panel comes back as a task.
-///
-/// A pop-up with no title bar that takes no focus and isn't shown, can't be moved, resized or minimized, and is
-/// see-through, 640 × `PANEL_BASE_H`, centered; the native host restyles and places it. Its title is the app's name
-/// (the smoke checks find the panel by it). The window follows the system's light and dark for its life.
-pub fn open(cx: &mut App, raise: Rc<dyn Fn(Input)>) -> Task<gpui::Result<Panel>> {
-    view::bind_keys(cx);
+/// The panel's window: a pop-up with no title bar that takes no focus and isn't shown, can't be moved, resized or
+/// minimized, and is see-through, 640 × `PANEL_BASE_H`, centered; the native host restyles and places it.
+pub fn window_options(cx: &App) -> WindowOptions {
     let bounds = Bounds::centered(None, size(px(PANEL_W), px(PANEL_BASE_H as f32)), cx);
-    let options = WindowOptions {
+    WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: None,
         focus: false,
@@ -48,8 +43,21 @@ pub fn open(cx: &mut App, raise: Rc<dyn Fn(Input)>) -> Task<gpui::Result<Panel>>
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
+        // GPUI draws an inactive window at most 30 times a second by default, and the panel stays up beside the app
+        // you click into.
+        inactive_frame_interval: None,
         ..Default::default()
-    };
+    }
+}
+
+/// Opens the panel's window (`window_options`), hidden. `raise` is where the view sends its inputs (`Queue::push`
+/// through `defer_native`). GPUI opens a window on the loop's next turn, so the panel comes back as a task.
+///
+/// Its title is the app's name (the smoke checks find the panel by it). The window follows the system's light and dark
+/// for its life.
+pub fn open(cx: &mut App, raise: Rc<dyn Fn(Input)>) -> Task<gpui::Result<Panel>> {
+    view::bind_keys(cx);
+    let options = window_options(cx);
     let made = Rc::new(RefCell::new(None));
     let m = made.clone();
     let opening = cx.open_window(options, move |window, cx| {
@@ -100,4 +108,18 @@ impl PanelUi for PanelUiHandle {
 
     /// The probe field has nothing to bring back.
     fn returned(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn the_panel_window_is_never_slowed_while_inactive(cx: &mut TestAppContext) {
+        let o = cx.update(|cx| window_options(cx));
+        assert_eq!(o.inactive_frame_interval, None);
+        assert_eq!(o.kind, WindowKind::PopUp);
+        assert_eq!((o.focus, o.show, o.is_movable), (false, false, false));
+    }
 }

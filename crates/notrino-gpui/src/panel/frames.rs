@@ -14,7 +14,22 @@ use notrino_app::trace;
 /// Whether the trace is on. Always in a build with the shared crate's `test-support` (its test seam,
 /// `trace::take_logged`, captures every event); in the app, only under `NOTRINO_TRACE=1`.
 pub fn on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCED.get() {
+        return on;
+    }
     notrino_app::TEST_SUPPORT || trace::enabled()
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// `on` answers this on this thread, whatever the build and the environment say; `None`: as before.
+#[cfg(test)]
+pub fn force(on: Option<bool>) {
+    FORCED.set(on);
 }
 
 /// The viewport sizes of the frames painted while a probe listens, in whole pixels.
@@ -86,5 +101,23 @@ impl Frames {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_the_trace_off_nothing_is_logged_or_armed() {
+        let me = std::thread::current().id();
+        trace::take_logged_by(me);
+        force(Some(false));
+        let frames = Frames::default();
+        assert_eq!((frames.focused(), frames.focused()), (false, false));
+        assert!(!frames.await_frame.get(), "`frame` isn't armed");
+        assert!(trace::take_logged_by(me).is_empty());
+        force(None);
+        assert!(frames.focused(), "on again: this show's `focused` was still to come");
     }
 }

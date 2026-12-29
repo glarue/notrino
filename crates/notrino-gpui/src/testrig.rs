@@ -3,15 +3,18 @@
 //!
 //! Roles, labels and values come from GPUI's accessibility tree (`Window::debug_a11y_tree_json`). Bounds can't: GPUI
 //! 0.3.0's tree JSON has none, and its test platform keeps the tree's own to itself. `Named::named` gives an element
-//! its label as its debug selector too, where `VisualTestContext::debug_bounds` finds where it was drawn. An element
-//! named another way has no bounds, and `click` can't reach it.
+//! its label as its debug selector too, where `VisualTestContext::debug_bounds` finds where it was drawn. Elements that
+//! repeat a label are told apart by their key (`Named::named_at`; `bounds_at`, `click_at`). An element named another
+//! way has no bounds, and `click` can't reach it.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::fmt::Display;
 use std::rc::Rc;
 
-use gpui::{AppContext as _, Bounds, Context, Entity, Modifiers, Pixels, Render, TestAppContext};
+use gpui::{AppContext as _, Bounds, Context, Entity, EntityInputHandler as _, Modifiers, Pixels, Render, TestAppContext};
 use gpui::{VisualTestContext, Window};
+use gpui_component::input::TextareaState;
 use gpui_component::Root;
 use serde_json::Value;
 
@@ -22,7 +25,8 @@ pub struct Found {
     /// Empty when it has none.
     pub label: String,
     pub value: Option<String>,
-    /// Where it was drawn, when it carries its label as its debug selector (`Named::named`).
+    /// Where it was drawn, when it carries its label as its debug selector (`Named::named`). `None` for one named by
+    /// `Named::named_at`: ask `bounds_at`.
     pub bounds: Option<Bounds<Pixels>>,
 }
 
@@ -64,11 +68,27 @@ pub fn type_text(cx: &mut VisualTestContext, text: &str) {
     cx.simulate_input(text);
 }
 
-/// The window's accessibility tree, in document order.
-pub fn tree(cx: &mut VisualTestContext) -> Vec<Found> {
-    // Read after a draw: the JSON is the last frame's.
+/// An input method shows `text` as the text being composed, in place of what it was composing before.
+pub fn mark_text(cx: &mut VisualTestContext, field: &Entity<TextareaState>, text: &str) {
+    cx.update(|window, cx| field.update(cx, |f, cx| f.replace_and_mark_text_in_range(None, text, None, window, cx)));
+    cx.run_until_parked();
+}
+
+/// An input method commits `text` in place of what it was composing.
+pub fn commit_text(cx: &mut VisualTestContext, field: &Entity<TextareaState>, text: &str) {
+    cx.update(|window, cx| field.update(cx, |f, cx| f.replace_text_in_range(None, text, window, cx)));
+    cx.run_until_parked();
+}
+
+/// Draws the window: its tree and its bounds are the last frame's.
+fn draw(cx: &mut VisualTestContext) {
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
+}
+
+/// The window's accessibility tree, in document order.
+pub fn tree(cx: &mut VisualTestContext) -> Vec<Found> {
+    draw(cx);
     let json = cx
         .update(|window, _| window.debug_a11y_tree_json())
         .expect("the window has an accessibility tree (`open` turns accessibility on)");
@@ -124,10 +144,30 @@ pub fn find(cx: &mut VisualTestContext, name: &str) -> Option<Found> {
     tree(cx).into_iter().find(|f| f.label == name)
 }
 
+/// Every element whose accessible label is exactly `name`, in document order.
+pub fn find_all(cx: &mut VisualTestContext, name: &str) -> Vec<Found> {
+    tree(cx).into_iter().filter(|f| f.label == name).collect()
+}
+
+/// Where the element that `Named::named_at` gave `name` and `key` was drawn.
+pub fn bounds_at(cx: &mut VisualTestContext, name: &str, key: impl Display) -> Option<Bounds<Pixels>> {
+    draw(cx);
+    cx.debug_bounds(selector(&format!("{name}#{key}")))
+}
+
 /// Clicks the middle of the element named `name`. Panics, printing `tree`, when there is none.
 pub fn click(cx: &mut VisualTestContext, name: &str) {
     let Some(bounds) = find(cx, name).and_then(|f| f.bounds) else {
         panic!("no element named {name:?} with bounds (`Named::named` gives them); the tree: {:#?}", tree(cx));
+    };
+    cx.simulate_click(bounds.center(), Modifiers::none());
+}
+
+/// Clicks the middle of the element that `Named::named_at` gave `name` and `key`. Panics, printing `tree`, when there
+/// is none.
+pub fn click_at(cx: &mut VisualTestContext, name: &str, key: impl Display) {
+    let Some(bounds) = bounds_at(cx, name, &key) else {
+        panic!("no element named {name:?} with the key {key} (`Named::named_at` gives it); the tree: {:#?}", tree(cx));
     };
     cx.simulate_click(bounds.center(), Modifiers::none());
 }
@@ -147,7 +187,8 @@ mod tests {
     use super::*;
     use crate::Named;
     use gpui::{div, prelude::*, px, Role};
-    use gpui_component::input::{Textarea, TextareaState};
+    use gpui_component::input::{InputEvent, Textarea, TextareaState};
+    use std::cell::Cell;
 
     /// A button that counts its clicks, and a field.
     struct Fixture {
@@ -207,5 +248,70 @@ mod tests {
         let (_, cx) = open(cx, Fixture::new);
         assert_eq!(find(cx, "Save"), None);
         assert!(!tree(cx).is_empty());
+    }
+
+    /// Two buttons with one label, counting their clicks, and an element whose label is made at run time.
+    #[derive(Default)]
+    struct Repeated {
+        clicks: [usize; 2],
+    }
+
+    impl Render for Repeated {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .children((0..2).map(|i| {
+                    div()
+                        .id(("remove", i))
+                        .role(Role::Button)
+                        .named_at("Remove picture", i)
+                        .w(px(40.))
+                        .h(px(20.))
+                        .on_click(cx.listener(move |this, _, _, _| this.clicks[i] += 1))
+                        .child("x")
+                }))
+                .child(div().id("picture").role(Role::ListItem).named(format!("Picture {}", "a.png")).w(px(40.)).h(px(20.)))
+        }
+    }
+
+    #[gpui::test]
+    fn two_elements_with_one_label_are_found_and_clicked_apart(cx: &mut TestAppContext) {
+        let (view, cx) = open(cx, |_, _| Repeated::default());
+        assert_eq!(find_all(cx, "Remove picture").len(), 2);
+        click_at(cx, "Remove picture", 1);
+        assert_eq!(view.read_with(cx, |v, _| v.clicks), [0, 1]);
+    }
+
+    #[gpui::test]
+    fn a_label_made_at_run_time_names_its_element(cx: &mut TestAppContext) {
+        let (_, cx) = open(cx, |_, _| Repeated::default());
+        let picture = find(cx, "Picture a.png").expect("the picture is in the tree");
+        let bounds = picture.bounds.expect("it has bounds");
+        assert!(!bounds.is_empty(), "{bounds:?}");
+    }
+
+    /// The trap: the field holds half-composed text and says nothing. Whatever reads its value must leave out the
+    /// marked text, and whatever waits for a change hears of it only once it is committed.
+    #[gpui::test]
+    fn marked_text_is_in_the_field_and_raises_no_change(cx: &mut TestAppContext) {
+        let (fixture, cx) = open(cx, Fixture::new);
+        let field = fixture.read_with(cx, |f, _| f.field.clone());
+        let changes = Rc::new(Cell::new(0));
+        let c = changes.clone();
+        let _watch = cx.update(|_, cx| {
+            cx.subscribe(&field, move |_, ev: &InputEvent, _| {
+                if matches!(ev, InputEvent::Change) {
+                    c.set(c.get() + 1);
+                }
+            })
+        });
+        cx.update(|window, cx| field.update(cx, |f, cx| f.focus(window, cx)));
+        let now = |cx: &mut VisualTestContext| field.read_with(cx, |f, _| (f.value().to_string(), f.is_composing()));
+        mark_text(cx, &field, "にほ");
+        assert_eq!(now(cx), ("にほ".to_string(), true));
+        assert_eq!(changes.get(), 0);
+        commit_text(cx, &field, "日本");
+        assert_eq!(now(cx), ("日本".to_string(), false));
+        assert_eq!(changes.get(), 1);
     }
 }

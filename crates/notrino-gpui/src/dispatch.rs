@@ -341,6 +341,26 @@ mod tests {
         assert_eq!(ran.get(), 1);
     }
 
+    /// Quit's step raises inputs on its own queue (a window it closes may): the host sees the step end before any of
+    /// them. The hotkey comes first because Esc shows in the host's calls only while the panel does.
+    #[test]
+    fn an_input_raised_inside_after_quit_is_handled_after_it() {
+        let slot: Rc<OnceCell<Weak<Queue<FakeHost>>>> = Rc::default();
+        let s = slot.clone();
+        let queue = Queue::new(Shell::new(WindowBehavior::Normal), FakeHost::default(), move |h: &mut FakeHost| {
+            let queue = s.get().and_then(Weak::upgrade).expect("the queue");
+            queue.push(Input::Hotkey);
+            queue.push(Input::Esc); // no panic (no second borrow)
+            h.calls.push("quit's step ends");
+        });
+        slot.set(Rc::downgrade(&queue)).unwrap();
+        queue.push(Input::Quit);
+        let (visible, calls) = queue.with(|s, h| (s.visible, h.calls.clone())).unwrap();
+        let at = |call: &str| calls.iter().position(|c| *c == call).unwrap_or_else(|| panic!("no {call}: {calls:?}"));
+        assert!(at("quit's step ends") < at("show") && at("show") < at("hide"), "{calls:?}");
+        assert!(!visible, "Esc hid it");
+    }
+
     /// On an uninstalled `Dispatcher`, the type `install` fills, so another test's `install` can't race it.
     #[test]
     fn a_job_sent_before_the_loop_exists_is_dropped() {
