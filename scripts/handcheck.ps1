@@ -20,8 +20,8 @@
 # (a guard refusal, a panic) are copied into it, and the WARN and ERROR lines of its log (a host warning goes only
 # there): send that file back.
 # Ctrl+C stops the app and removes the sandbox. Exit 0 when the app quit cleanly (-Bench: every round measured), 1
-# otherwise. Only the owner runs it (docs/notes/bench.md). ASCII only: Windows PowerShell 5.1 reads a script without a
-# BOM as ANSI.
+# otherwise. Only the owner runs it with the app (docs/notes/bench.md); CI runs it with stand-ins
+# (scripts/tests/handcheck-test.ps1). ASCII only: Windows PowerShell 5.1 reads a script without a BOM as ANSI.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$Exe,
@@ -176,11 +176,15 @@ function Start-App($sb, [bool]$HandCheck) {
     return $proc
 }
 
+# Never throws, so that what follows it in a finally still runs (Kill throws when the app exits just before it).
 function Stop-App($proc) {
-    if ($null -ne $proc -and -not $proc.HasExited) {
-        $proc.Kill()
-        $null = $proc.WaitForExit(10000)
-    }
+    if ($null -eq $proc) { return }
+    try {
+        if (-not $proc.HasExited) {
+            $proc.Kill()
+            $null = $proc.WaitForExit(10000)
+        }
+    } catch { Write-Warning "while stopping the app: $($_.Exception.Message)" }
 }
 
 # Ends the capture: waits briefly for the copies to drain (the app has exited or been killed), then closes the files.
@@ -206,8 +210,8 @@ function Add-AppOutput([string]$Txt, [string]$Label) {
     $script:Capture = $null
 }
 
-# Appends the WARN and ERROR lines of the app's log, or "(none)", to the results file, under $Label, and on screen. The
-# log is in the sandbox: before Close-Sandbox.
+# Appends the WARN and ERROR lines of the app's log to the results file, under $Label, and on screen: "(none)" when it has
+# none, "(no log at <path>)" when the app wrote no log. The log is in the sandbox: before Close-Sandbox.
 function Add-AppWarnings($sb, [string]$Txt, [string]$Label) {
     $log = Join-Path $sb.Home 'AppData\Local\Notrino\logs\notrino.log'
     $found = @()
@@ -217,9 +221,11 @@ function Add-AppWarnings($sb, [string]$Txt, [string]$Label) {
             foreach ($l in [IO.File]::ReadAllLines($log)) {
                 if ($l -cmatch '^\S+ (WARN|ERROR) ') { $found += $l }
             }
+            if ($found.Count -eq 0) { $found = @('(none)') }
+        } else {
+            $found = @("(no log at $log)")
         }
     } catch { $found = @("(unreadable: $($_.Exception.Message))") }
-    if ($found.Count -eq 0) { $found = @('(none)') }
     Write-Both "-- ${Label} warnings and errors, from its log:" $Txt
     foreach ($l in $found) { Write-Both $l $Txt }
 }
@@ -287,11 +293,11 @@ if (-not $Bench) {
         }
     } finally {
         Stop-App $p
-        # Guarded: whatever fails here, the sandbox still goes.
-        try {
-            Add-AppOutput $txt 'app'
-            if ($null -ne $p) { Add-AppWarnings $sb $txt 'app' }
-        } catch { Write-Warning "the app's output isn't all in ${txt}: $($_.Exception.Message)" }
+        # Each guarded: when one fails, the other is still kept and the sandbox still goes.
+        try { Add-AppOutput $txt 'app' } catch { Write-Warning "the app's output isn't all in ${txt}: $($_.Exception.Message)" }
+        if ($null -ne $p) {
+            try { Add-AppWarnings $sb $txt 'app' } catch { Write-Warning "the app's warnings aren't all in ${txt}: $($_.Exception.Message)" }
+        }
         Write-Host "handcheck: this output is also in $txt (send it back)"
         if ($null -ne $sb) { Close-Sandbox $sb }
     }
@@ -330,11 +336,11 @@ for ($round = 1; $round -le $Rounds; $round++) {
         $failed = $true
     } finally {
         Stop-App $p
-        # Guarded: whatever fails here, the sandbox still goes.
-        try {
-            Add-AppOutput $txt "round ${round} app"
-            if ($null -ne $p) { Add-AppWarnings $sb $txt "round ${round} app" }
-        } catch { Write-Warning "the app's output isn't all in ${txt}: $($_.Exception.Message)" }
+        # Each guarded: when one fails, the other is still kept and the sandbox still goes.
+        try { Add-AppOutput $txt "round ${round} app" } catch { Write-Warning "the app's output isn't all in ${txt}: $($_.Exception.Message)" }
+        if ($null -ne $p) {
+            try { Add-AppWarnings $sb $txt "round ${round} app" } catch { Write-Warning "the app's warnings aren't all in ${txt}: $($_.Exception.Message)" }
+        }
         if ($null -ne $sb) { Close-Sandbox $sb }
     }
     if ($failed) { break }

@@ -15,7 +15,7 @@ A release build without the feature refuses both variables, as it always has.
 
 **Only the owner runs these.** The hand-check launchers put the app on screen for a person to use, and the bench run
 posts keys for several minutes; the bench run starts on the owner's go. Everyone else (agents, CI) tests the scripts
-with a fake app only: `scripts/tests/sandbox-lib-test.sh`.
+with a fake app only: `scripts/tests/sandbox-lib-test.sh`, and `scripts/tests/handcheck-test.ps1` on Windows (CI).
 
 ## The sandbox
 `scripts/lib/sandbox.sh` makes a new folder `notrino-bench.XXXXXX` in `$TMPDIR` for each launch, holding:

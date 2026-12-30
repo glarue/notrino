@@ -71,7 +71,8 @@ jobs:
         run: cargo check -p notrino --features bench
       - if: runner.os == 'Windows'
         run: cargo test -p notrino-bench
-      # The Windows hand-check launcher: parsed, never run here, by PowerShell 7 and by Windows PowerShell 5.1.
+      # The Windows hand-check launcher, parsed by PowerShell 7 and by Windows PowerShell 5.1. (It runs below, once its
+      # folder is built.)
       - if: runner.os == 'Windows'
         shell: pwsh
         run: $null = [scriptblock]::Create((Get-Content -Raw scripts/handcheck.ps1))
@@ -95,6 +96,12 @@ jobs:
           name: notrino-gpui-win
           path: dist/
           retention-days: 14
+      # The hand-check launcher for real, with stand-in apps (never ours), under Windows PowerShell 5.1. After the upload:
+      # a failure keeps the build, and the results files stay out of it.
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/tests/handcheck-test.ps1 -Dist dist
+        timeout-minutes: 5
       # What the screen shows while the panel's window resizes. It reads the runner's screen, so it runs alone; last, so
       # that a failure leaves the build above to look at.
       - if: runner.os == 'Windows'

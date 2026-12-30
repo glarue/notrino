@@ -196,7 +196,8 @@ fn attach(_: &Panel, _: notrino_core::WindowBehavior, _: &Push, _: &mut AsyncApp
 /// already): one that `in_front`, the host's `is_key`, no longer bears out is dropped (`stale`). Kept for the window's
 /// life (the view's).
 ///
-/// The Mac needs none of this: AppKit's notifications come as the key window changes (`PanelHost::observe_focus`).
+/// Not for the Mac's observers (`PanelHost::observe_focus`): the panel can still be the key window when ⌘Tab makes the
+/// app resign active, and the rule would drop that resign.
 #[cfg(any(windows, test))]
 fn observe_activation<V: 'static>(window: &mut gpui::Window, cx: &mut gpui::Context<V>, push: Push, in_front: Rc<dyn Fn() -> bool>) {
     cx.observe_window_activation(window, move |_, window, _| {
