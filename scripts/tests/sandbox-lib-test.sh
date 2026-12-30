@@ -568,8 +568,8 @@ ps1_settings_match() {
   # Windows PowerShell 5.1 reads a script without a BOM as ANSI: ASCII only.
   [ "$(LC_ALL=C tr -d '\000-\177' <"$ps1" | wc -c | tr -d ' ')" -eq 0 ] || { echo "handcheck.ps1 isn't ASCII"; return 1; }
   grep -qF 'Press Ctrl+Alt+Shift+J to open the panel.' "$ps1" || { echo "no Press line"; return 1; }
-  grep -qF "[string]\$Behavior = 'hide_on_click_away'" "$ps1" && grep -qF '"resize probe: $n runs, $bad not clean"' "$ps1" &&
-    grep -qF "'--stack', 'gpui'" "$ps1" || { echo "handcheck.ps1 lost -Behavior, the probe line or the -Bench call"; return 1; }
+  grep -qF "[string]\$Behavior = 'hide_on_click_away'" "$ps1" && grep -qF "'--stack', 'gpui'" "$ps1" ||
+    { echo "handcheck.ps1 lost -Behavior or the -Bench call"; return 1; }
   # A $name: inside double quotes reads as a drive-qualified variable (a parse error); -Bench never opts in.
   ! grep -nE '"[^"]*\$[A-Za-z_][A-Za-z0-9_]*:[^"]*"' "$ps1" && grep -qF 'Start-App $sb $false' "$ps1" ||
     { echo "handcheck.ps1 has a \$name: in a string, or -Bench doesn't start the app without the opt-in"; return 1; }

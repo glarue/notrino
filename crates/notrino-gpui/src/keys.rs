@@ -3,11 +3,25 @@ use gpui::{actions, App, KeyBinding, Keystroke, OperatingSystem};
 
 actions!(
     panel,
-    [RowStart, RowEnd, SelectRowStart, SelectRowEnd, DeleteToRowStart, ItemIndent, ItemOutdent, Bold, Italic, NoKey]
+    [
+        Dismiss, QuitApp, RowStart, RowEnd, SelectRowStart, SelectRowEnd, DeleteToRowStart, ItemIndent, ItemOutdent,
+        Bold, Italic, NoKey
+    ]
 );
+
+/// The key context of the panel's card.
+pub const PANEL: &str = "NotrinoPanel";
 
 /// The key context of gpui-component's fields.
 const FIELD: &str = "Input";
+
+/// The panel's keys and its editor's, bound once, after `gpui_component::init`. The field's own Escape (context "Input",
+/// deeper) goes first, and lets the key go on when it has nothing to do; then this one dismisses the panel.
+pub fn bind_panel(cx: &mut App) {
+    let quit = if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" };
+    cx.bind_keys([KeyBinding::new("escape", Dismiss, Some(PANEL)), KeyBinding::new(quit, QuitApp, Some(PANEL))]);
+    bind_editor(cx);
+}
 
 /// The editor's keys, bound once, after `gpui_component::init`: a later binding wins, so in a field these take the
 /// library's own. `NoKey` holds the keys that would add a cursor there.

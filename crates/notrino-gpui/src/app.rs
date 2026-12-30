@@ -10,6 +10,8 @@ use gpui::{App, AsyncApp, Global, QuitMode, Subscription, Task};
 use notrino_app::appstate::AppState;
 use notrino_app::error::Notice;
 use notrino_app::hotkey::ctl::{self as hotkey, HotkeyCtl, Slot};
+use notrino_app::motion::config::{user_path, MotionConfig};
+use notrino_app::placement::Rect;
 use notrino_app::platform::Backdrop;
 use notrino_app::shell::{Input, Shell};
 use notrino_app::toast::Toaster;
@@ -23,6 +25,7 @@ use crate::panel::host::windows::{stale, Activation};
 use crate::panel::host::PanelHost;
 use crate::panel::ops::{NullPanel, PanelOps, PanelUi};
 use crate::panel::{self, Panel, PanelUiHandle};
+use crate::settings::MotionGlobal;
 use crate::theme::ThemeGlobal;
 use crate::{ui_loop, VERSION};
 
@@ -68,9 +71,13 @@ impl Global for Kept {}
 struct NoPanelUi;
 
 impl PanelUi for NoPanelUi {
-    fn fresh_show(&self) {}
+    fn fresh_show(&self, _: Rect, _: Rect) {}
     fn focus_field(&self) {}
     fn returned(&self) {}
+    fn hidden(&self) {}
+    fn release(&self) -> bool {
+        true
+    }
 }
 
 /// The queue's `push`, once the queue exists: where the panel's view and its native window send their inputs.
@@ -85,17 +92,23 @@ fn send(push: &Push, i: Input) {
     }
 }
 
+/// What the panel reads as it is made: the settings, the motion rules, the fonts, then the palette (which reads the
+/// fonts).
+fn install_globals(cx: &mut App, settings: &notrino_core::Settings, motion: MotionConfig) {
+    crate::settings::install(cx, settings.clone());
+    cx.set_global(MotionGlobal(motion));
+    crate::fonts::install(cx);
+    let dark = crate::theme::system_dark(cx);
+    crate::theme::install(cx, &settings.appearance, dark);
+}
+
 /// The launch, once GPUI's loop runs, in the Slint app's order: the globals the panel reads, the job channel, the
 /// panel's window (the Slint app makes its panel first), then the rest once that window exists (`rest`).
 fn launch(st: Arc<AppState>, cx: &mut App) {
     gpui_component::init(cx);
     ui_loop::install(cx);
     let settings = st.settings.get();
-    // The settings, the fonts, then the palette (which reads the fonts), before the panel and the queue.
-    crate::settings::install(cx, settings.clone());
-    crate::fonts::install(cx);
-    let dark = crate::theme::system_dark(cx);
-    crate::theme::install(cx, &settings.appearance, dark);
+    install_globals(cx, &settings, MotionConfig::load(&user_path()));
     // The job channel before the panel: whatever is sent before the queue exists (a signal, a second launch's hand-off,
     // a native call deferred) waits in it, and the job task, spawned right after the queue, takes it in order.
     let rx = dispatch::install();
@@ -124,8 +137,11 @@ fn launch(st: Arc<AppState>, cx: &mut App) {
         };
         cx.update(|cx| match (opened, native) {
             (Ok(p), Some(native)) => {
-                // The probe resizes the window the shell host drives.
-                p.view.update(cx, |v, _| v.set_ops(native.clone()));
+                // The view's room resizes the window the shell host drives.
+                let ops = native.clone();
+                if let Err(e) = p.window.update(cx, |_, window, cx| p.view.update(cx, |v, cx| v.set_ops(ops, window, cx))) {
+                    log::error!("the panel won't grow with its text: {e:#}");
+                }
                 let ui = PanelUiHandle::new(&p, cx);
                 rest(st, settings, native, ui, rx, push, cx);
             }
@@ -366,6 +382,22 @@ mod tests {
         assert_eq!(backdrop_for(0.8, true), Backdrop::Blur { dark: true });
         assert_eq!(backdrop_for(0.5, false), Backdrop::Blur { dark: false });
         assert_eq!(backdrop_for(1.0, true), Backdrop::None);
+    }
+
+    /// The launch gives the panel the settings' palette, and the motion rules it read.
+    #[gpui::test]
+    fn the_launch_applies_the_settings_appearance_and_the_motion_rules(cx: &mut TestAppContext) {
+        let appearance = notrino_core::Appearance { palette: "slate".into(), mode: notrino_core::ThemeMode::Dark, ..Default::default() };
+        let settings = notrino_core::Settings { appearance, ..Default::default() };
+        let motion = MotionConfig { scrub_multiplier: 3.0, ..MotionConfig::default() };
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            install_globals(cx, &settings, motion.clone());
+            let fg = notrino_app::theme::color::Rgba::hex("#dadfe1").expect("a color");
+            assert_eq!(crate::theme::color(cx.global::<ThemeGlobal>().tokens.fg), crate::theme::color(fg), "Slate dark text");
+            assert_eq!(gpui_component::Theme::global(cx).foreground, crate::theme::color(fg), "the library's too");
+            assert_eq!(cx.global::<MotionGlobal>().0, motion);
+        });
     }
 
     struct Blank;

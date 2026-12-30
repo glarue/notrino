@@ -18,8 +18,14 @@ use crate::keys::{Bold, DeleteToRowStart, ItemIndent, ItemOutdent, Italic, NoKey
 use crate::keys::{RowEnd, RowStart, SelectRowEnd, SelectRowStart};
 use crate::theme::FONT_PX;
 
-/// A row's height, in font sizes (the Slint editor's).
-const LINE_HEIGHT: f32 = 1.17;
+/// A row's height, in font sizes: the Slint editor's, 1.17 times the 1.178 that the system font asks for (20.67 px). GPUI
+/// draws rows in whole px: 21.
+const LINE_HEIGHT: f32 = 1.378;
+
+/// Where the text stands in the editor, as in the Slint app's: from the left, and from above and below. The field's own
+/// insets are larger, so the field is drawn past the editor's edges by the difference, which is cut off.
+const INSET_X: f32 = 6.0;
+const INSET_Y: f32 = 4.0;
 
 /// What happened in the editor. Its handler finds the editor up to date: `Editor::text` is what was committed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +55,9 @@ pub struct Editor {
     /// The committed text at the last `Edited`, or as `clear`, `load` or `drop_composition` left it.
     told: Rope,
     height: Pixels,
+    /// What `content_h` answers, whatever the text.
+    #[cfg(test)]
+    pub(super) pinned_h: Option<f32>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -74,7 +83,9 @@ impl Editor {
             field,
             seen: Seen::default(),
             told: Rope::default(),
-            height: px(FONT_PX * LINE_HEIGHT) + insets(),
+            height: px((FONT_PX * LINE_HEIGHT).round() + 2. * INSET_Y),
+            #[cfg(test)]
+            pinned_h: None,
             _subscriptions,
         }
     }
@@ -241,9 +252,13 @@ impl Editor {
     /// The height that shows every row (`set_height`). Not the library's `content_height_f64`, which is never less
     /// than the field's height and so never says to shrink.
     pub fn content_h(&self, cx: &App) -> f32 {
+        #[cfg(test)]
+        if let Some(h) = self.pinned_h {
+            return h;
+        }
         let f = self.field.read(cx);
-        let line = f.line_height().unwrap_or(px(FONT_PX * LINE_HEIGHT));
-        f32::from(line * f.display_map().display_row_count().max(1) as f32 + insets())
+        let line = f.line_height().map_or((FONT_PX * LINE_HEIGHT).round(), f32::from);
+        line * f.display_map().display_row_count().max(1) as f32 + 2. * INSET_Y
     }
 
     /// Whether the caret is on the first row; a wrapped line has several.
@@ -420,15 +435,15 @@ fn end_undo_step(f: &mut TextareaState, cx: &mut Context<TextareaState>) {
     f.set_selected_range_with_direction(f.selected_range(), f.is_selection_reversed(), cx);
 }
 
-/// The field's own space above and below its rows, together.
-fn insets() -> Pixels {
-    Size::default().input_py() * 2.
-}
-
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let field = Size::default();
+        let (past_x, past_y) = (field.input_px() - px(INSET_X), field.input_py() - px(INSET_Y));
         div()
+            .relative()
             .w_full()
+            .h(self.height)
+            .overflow_hidden()
             .capture_any_mouse_down(cx.listener(Self::alt_click))
             .capture_action(cx.listener(|e, _: &Indent, _, cx| e.hold_while_composing(cx)))
             .capture_action(cx.listener(|e, _: &Outdent, _, cx| e.hold_while_composing(cx)))
@@ -450,15 +465,17 @@ impl Render for Editor {
             }))
             .on_action(|_: &NoKey, _, _| {})
             .child(
-                Textarea::new(&self.field)
-                    .appearance(false)
-                    .h(self.height)
-                    // The Slint app's editor has no name, and the smoke driver finds it by that; the library would
-                    // name it by its placeholder.
-                    .aria_label("")
-                    .font_family(cx.global::<Fonts>().ui.clone())
-                    .text_size(px(FONT_PX))
-                    .line_height(relative(LINE_HEIGHT)),
+                div().absolute().left(-past_x).right_0().top(-past_y).bottom(-past_y).child(
+                    Textarea::new(&self.field)
+                        .appearance(false)
+                        .h(relative(1.))
+                        // The Slint app's editor has no name, and the smoke driver finds it by that; the library would
+                        // name it by its placeholder.
+                        .aria_label("")
+                        .font_family(cx.global::<Fonts>().ui.clone())
+                        .text_size(px(FONT_PX))
+                        .line_height(relative(LINE_HEIGHT)),
+                ),
             )
     }
 }

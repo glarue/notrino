@@ -21,14 +21,9 @@ can't reach your notes, your settings or your Recycle Bin, and the script remove
   A left click opens the panel; a right click opens the menu, which has Quit. Quitting is how you finish. The script then removes the sandbox.
 - **Typing:** use the panel as you would. Note anything that looks wrong or feels slow. The GPUI build is so far a
   plain text field (no tags, Browse or Settings yet).
-- **Resize probe:** the **Resize probe** button at the panel's bottom right (or Ctrl+Shift+G, unless another app has taken
-  it). Each press grows the panel at its top and the next shrinks it back: press it 20 times or so, and watch. The text
-  field and the button must stay where they are, with nothing of the "room" band over them and no moment
-  where the panel is see-through. Your eyes decide: the line the script prints when the app has quit
-  (`resize probe: <n> runs, <m> not clean`) says only whether the app drew every frame at the right size, not what the
-  screen showed.
-  While the probe has grown the panel, any blur doesn't follow the new size yet (a known gap): judge the blur with the
-  panel at its normal size.
+- **Growth:** press Enter until the panel grows (at the eighth line) and stops growing (at the fifteenth), then delete the
+  lines again. Do it a few times, and watch. The panel grows and shrinks at its top: its bottom edge and the × must stay
+  where they are, with no flash and no moment where the panel is see-through.
 - **Window behavior:** `-Behavior hide_on_click_away` (the default, as on a fresh install), `normal` or `always_on_top`:
   ```powershell
   powershell -ExecutionPolicy Bypass -File handcheck.ps1 -Exe .\notrino-gpui.exe -Behavior always_on_top
@@ -48,7 +43,7 @@ other copy of the app first. The screen is kept awake meanwhile. Plug in the PC 
 
 ## What to send back
 - For the hand check: `results-<run id>.txt`, written beside `handcheck.ps1` (it holds the app's own output, such as a
-  refusal, the warnings and errors from its log, the `resize probe:` line and the exit code), plus what you saw that
-  looked wrong or felt slow, and whether the tray icon, the shortcut and Quit worked.
+  refusal, the warnings and errors from its log, and the exit code), plus what you saw that looked wrong or felt slow,
+  and whether the tray icon, the shortcut and Quit worked.
 - For `-Bench`: `results-<run id>.txt` and `results.jsonl`, both written beside `handcheck.ps1`.
 - Any warning or error the script itself showed in the PowerShell window: not all of those reach the files.

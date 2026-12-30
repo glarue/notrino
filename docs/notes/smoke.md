@@ -48,9 +48,8 @@ binary.
   (`home/Library/Logs/Notrino/notrino.log`) holds `tray: built`, and no `tray failed` or `hotkey manager failed`. The
   quit and the freed instance lock are the harness's own teardown.
 - **shell** (the GPUI app's): the first read of a GPUI window from outside. Show (shown, focused, the panel's Close),
-  type `hello gpui`: the panel's AX tree has an unlabeled text area holding exactly that. The resize probe (⌘⇧G) six
-  times, each followed by a `resize_probe` event with `"clean":true`. Esc: hidden; shown again, the field is empty.
-  Close: hidden. The log holds a `fonts: ui ` line and no `font fell back`.
+  type `hello gpui`: the panel's AX tree has an unlabeled text area holding exactly that. Esc: hidden; shown again, the
+  field is empty. Close: hidden. The log holds a `fonts: ui ` line and no `font fell back`.
 
 ## What it doesn't
 - How anything looks: layout, color, motion, and the wording of toasts and prompts (the delete's footer line is the one
@@ -61,8 +60,7 @@ binary.
   clicks and drags (presses go through Accessibility), and dropped or pasted pictures.
 - Search, the browse pages beyond Today, tags, sync and conflicts, Settings.
 - The installed bundle: it runs the debug binary, `target/debug/notrino` (or `target/debug/notrino-gpui`).
-- Whether the GPUI panel's resize looks clean: shell reads the probe's own verdict (every frame painted after the ask
-  at the new size), not the screen. The hand check looks.
+- Whether the GPUI panel grows and shrinks cleanly with its text. The hand check looks.
 
 The daily loop's lines that a check fully covers end in `(smoke)` (see `docs/notes/daily-loop.md`).
 

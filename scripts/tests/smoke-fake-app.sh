@@ -7,8 +7,8 @@
 # labels and value is `ui.<pid>` (its elements, a line each) and `buffer.<pid>` (the editor's text) there: a blank
 # editor, with Restore draft (↺) while there are drafts; Recent (⌥↑, the newest note's row); a note open for editing
 # (Return on that row); the delete prompt (its trash button, Delete, or ⇧⌘⌫); a delete (Return in the prompt: a blank
-# new note, the footer line and Undo); and Undo. ⌘⇧G is the GPUI panel's resize probe (a clean resize_probe), and
-# Close hides. Started while another fake holds the instance lock, it is a second launch: it hands off and exits.
+# new note, the footer line and Undo); and Undo. Close hides. Started while another fake holds the instance lock, it is a
+# second launch: it hands off and exits.
 CTL="$(cd "$(dirname "$0")" && pwd -P)"
 [ -f "$CTL/app.ctl" ] && . "$CTL/app.ctl"
 ME=$$
@@ -159,17 +159,6 @@ save() {
   ev hidden
   set_buf ""
 }
-# ⌘⇧G, the GPUI panel's resize probe: a clean resize_probe; FAKE_PROBE_DIRTY=n makes the n-th not clean, and
-# FAKE_PROBE_NONE logs none.
-PROBES=0
-probe() {
-  local clean=true
-  PROBES=$((PROBES + 1))
-  [ -n "${FAKE_PROBE_NONE:-}" ] && return
-  [ "$PROBES" = "${FAKE_PROBE_DIRTY:-}" ] && clean=false
-  ev resize_probe \
-    ",\"asked\":[640,420],\"window\":[640,420],\"first_paint\":[640,420],\"stale_paints\":0,\"clean\":$clean"
-}
 quit() {
   [ -n "${FAKE_IGNORE_QUIT:-}" ] && return
   # Flushing on the way out: a file held open while it quits.
@@ -191,7 +180,6 @@ handle() {
     "key opt+cmd+z" | "press Restore draft") restore ;;
     "key cmd+shift+delete" | "press Delete") ask_trash ;;
     "press Undo") undo ;;
-    "key cmd+shift+g") probe ;;
     # Close hides the panel (not with FAKE_CLOSE_STAYS).
     "press Close") [ -n "${FAKE_CLOSE_STAYS:-}" ] || ev hidden ;;
   esac

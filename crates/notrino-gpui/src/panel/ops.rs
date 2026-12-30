@@ -60,13 +60,18 @@ impl PanelOps for NullPanel {
     fn set_card_rect(&self, _: f64, _: f64, _: f64) {}
 }
 
-/// What the shell host asks of the panel's GPUI side.
+/// What the shell host asks of the panel's GPUI side. Every call is made outside a GPUI update.
 pub trait PanelUi {
-    /// A new show: the field is emptied.
-    fn fresh_show(&self);
+    /// A new show, before the window comes up: blank, at rest. `card` is where it will be, `work` its display's work
+    /// area.
+    fn fresh_show(&self, card: Rect, work: Rect);
     fn focus_field(&self);
     /// The user came back to a shown panel.
     fn returned(&self);
+    /// The window is gone.
+    fn hidden(&self);
+    /// Keeps what the panel holds before a hide (`Host::release`). False: it couldn't, and the panel stays up.
+    fn release(&self) -> bool;
 }
 
 /// Both seams, each call logged by name.
@@ -75,12 +80,19 @@ pub struct FakePanel {
     pub calls: std::cell::RefCell<Vec<String>>,
     pub key: Cell<bool>,
     pub at: Cell<Rect>,
+    /// What `PanelUi::release` answers.
+    pub lets_go: Cell<bool>,
 }
 
 #[cfg(test)]
 impl FakePanel {
     pub fn new() -> std::rc::Rc<FakePanel> {
-        std::rc::Rc::new(FakePanel { calls: Default::default(), key: Cell::new(false), at: Cell::new(Rect { x: 0, y: 0, w: 0, h: 0 }) })
+        std::rc::Rc::new(FakePanel {
+            calls: Default::default(),
+            key: Cell::new(false),
+            at: Cell::new(Rect { x: 0, y: 0, w: 0, h: 0 }),
+            lets_go: Cell::new(true),
+        })
     }
     fn log(&self, s: String) {
         self.calls.borrow_mut().push(s);
@@ -92,7 +104,7 @@ impl FakePanel {
 
 #[cfg(test)]
 fn rect(r: Rect) -> String {
-    format!("{},{} {}x{}", r.x, r.y, r.w, r.h)
+    format!("{},{},{},{}", r.x, r.y, r.w, r.h)
 }
 
 #[cfg(test)]
@@ -140,13 +152,20 @@ impl PanelOps for FakePanel {
 
 #[cfg(test)]
 impl PanelUi for std::rc::Rc<FakePanel> {
-    fn fresh_show(&self) {
-        self.log("fresh_show".into());
+    fn fresh_show(&self, card: Rect, work: Rect) {
+        self.log(format!("fresh_show {} in {}", rect(card), rect(work)));
     }
     fn focus_field(&self) {
         self.log("focus_field".into());
     }
     fn returned(&self) {
         self.log("returned".into());
+    }
+    fn hidden(&self) {
+        self.log("hidden".into());
+    }
+    fn release(&self) -> bool {
+        self.log("release".into());
+        self.lets_go.get()
     }
 }

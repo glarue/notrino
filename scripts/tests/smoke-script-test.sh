@@ -297,8 +297,8 @@ a_check_the_app_lacks_is_refused() {
 }
 # SMOKE_APP=gpui with no check named runs its own, in order: launch, shell and second-launch. shell, on the fake's
 # panel: the show (shown, focused, Close), "hello gpui" typed and then in the panel's AX tree as the field's value,
-# cmd+shift+g six times with a clean resize_probe after each, Esc and hidden, shown again to an empty field, Close and
-# hidden; and the log names the fonts, none of them fallen back. Each of those missing fails it, with its reason.
+# Esc and hidden, shown again to an empty field, Close and hidden; and the log names the fonts, none of them fallen back.
+# Each of those missing fails it, with its reason.
 gpui_checks_are_launch_shell_and_second_launch() {
   local ok=0 p want log
   new_case gpui-checks
@@ -310,13 +310,8 @@ gpui_checks_are_launch_shell_and_second_launch() {
     [ "$(n_launched)" -eq 5 ] && all_gone && lock_gone; } || { show; ok=1; }
   # shell's own launch (the second) got exactly this, in this order (then the teardown's quit).
   p="$(launched | sed -n 2p)"
-  want="$(printf 'type hello gpui\n'; for _ in 1 2 3 4 5 6; do echo 'key cmd+shift+g'; done; printf 'key esc\npress Close\nquit')"
+  want="$(printf 'type hello gpui\nkey esc\npress Close\nquit')"
   [ "$(cat "$CTL/inbox.$p" 2>/dev/null)" = "$want" ] || { echo "shell's input:"; cat "$CTL/inbox.$p"; ok=1; }
-  # A probe that wasn't clean stops the check there.
-  shell_fails probe-dirty app.ctl 'FAKE_PROBE_DIRTY=3' 'resize probe 3 of 6 wasn.t clean: .*"clean":false' || ok=1
-  [ "$(cat "$CTL"/inbox.* | grep -c '^key cmd+shift+g$')" -eq 6 ] && ! grep -qx 'key esc' "$CTL"/inbox.* ||
-    { echo "a dirty probe 3 went on"; ok=1; }
-  shell_fails probe-none app.ctl 'FAKE_PROBE_NONE=1' 'no resize_probe after probe 1' || ok=1
   # The typed text missing from the panel's tree (GPUI's window read from outside) prints the labels.
   shell_fails no-text driver.ctl 'FAKE_NO_FIELD_TEXT=1' 'the panel.s AX tree has no AXTextArea holding "hello gpui"' || ok=1
   grep -qF 'labels:' "$C/err" || { echo "no labels printed"; ok=1; }

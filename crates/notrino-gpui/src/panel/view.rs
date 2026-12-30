@@ -1,64 +1,50 @@
-//! The panel's view: the card, the probe field, Close, and the resize probe with its button. Its inputs go to the shell through
-//! `raise`; its native window calls go through `dispatch::defer_native`, outside any GPUI update.
+//! The panel's view: the card at the window's bottom, with the editor and the footer. Its inputs go to the shell through
+//! `raise`. The card is as tall as `Room` lets it be, and the view tells the room what its text wants.
 use std::rc::Rc;
-use std::time::Duration;
 
-use gpui::{actions, canvas, div, prelude::*, px, relative, App, Context, Entity, Focusable, KeyBinding, Role, Subscription, Window};
-use gpui_component::input::{self, InputEvent, Textarea, TextareaState};
+use gpui::{canvas, div, prelude::*, px, App, Context, Div, Entity, FocusHandle, Focusable, Role, Subscription, Window};
+use notrino_app::placement::Rect;
 use notrino_app::shell::Input;
-use notrino_app::trace;
+use notrino_app::theme::tokens::Tokens;
 
+use super::editor::{Editor, EditorEvent};
 use super::frames::{self, Frames};
-use super::ops::PanelOps;
-use super::{probe, CARD_RADIUS, PROBE_GROW};
+use super::ops::{NullPanel, PanelOps};
+use super::room::{Room, CHROME_H, EDITOR_MAX, EDITOR_MIN, FOOTER_H, PAD, PAD_TOP};
+use super::{CARD_RADIUS, PANEL_W};
 use crate::fonts::Fonts;
+use crate::keys::{self, Dismiss, QuitApp};
+use crate::settings::MotionGlobal;
 use crate::theme::{color, ThemeGlobal, FONT_PX, RADIUS_PX};
-use crate::{dispatch, ui_loop, Named};
+use crate::Named;
 
-actions!(panel, [Dismiss, QuitApp, ResizeProbe]);
-
-/// The view's key context.
-const CONTEXT: &str = "NotrinoPanel";
-const CARD_PADDING: f32 = 16.0;
-const CLOSE_PX: f32 = 20.0;
-const PROBE_LABEL_PX: f32 = 11.0;
-/// How long after its ask the probe judges the resize.
-const PROBE_SETTLE: Duration = Duration::from_millis(250);
-
-/// The panel's keys, bound once, after `gpui_component::init`. Escape in the view's context: the field's own Escape
-/// (context "Input", deeper) goes first and lets the key go on when it has nothing to do; then this one raises
-/// `Input::Esc`.
-pub fn bind_keys(cx: &mut App) {
-    #[cfg(target_os = "macos")]
-    let (quit, probe) = ("cmd-q", "cmd-shift-g");
-    #[cfg(not(target_os = "macos"))]
-    let (quit, probe) = ("ctrl-q", "ctrl-shift-g");
-    cx.bind_keys([
-        KeyBinding::new("escape", Dismiss, Some(CONTEXT)),
-        KeyBinding::new(quit, QuitApp, Some(CONTEXT)),
-        KeyBinding::new(probe, ResizeProbe, Some(CONTEXT)),
-    ]);
-}
+/// The card's outline. It takes its room from the padding, as the Slint app draws it over the card.
+const BORDER: f32 = 1.0;
+/// Above the footer's buttons.
+const FOOTER_GAP: f32 = 6.0;
 
 pub struct PanelView {
     /// Where the view's inputs go: the shell's queue.
     raise: Rc<dyn Fn(Input)>,
-    field: Entity<TextareaState>,
-    /// The panel's window, for the probe (`set_ops`): the shell host's own.
-    ops: Option<Rc<dyn PanelOps>>,
+    editor: Entity<Editor>,
+    /// The card's own focus: with the keyboard in nothing the card holds, its keys (Esc, Quit) still work.
+    focus: FocusHandle,
+    room: Rc<Room>,
     frames: Rc<Frames>,
-    /// The probe's band is drawn above the field.
-    grown: bool,
-    /// The last probe press asked for the tall window; the next asks for the other.
-    asked_tall: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl PanelView {
     pub fn new(raise: Rc<dyn Fn(Input)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let field = cx.new(|cx| TextareaState::new(window, cx));
+        let pause = cx.global::<MotionGlobal>().0.editor.undo_pause();
+        let placeholder = format!("Type a thought · {} saves · {} recent", keys::label("cmd-enter"), keys::label("alt-up"));
+        let editor = cx.new(|cx| Editor::new(pause, placeholder.into(), window, cx));
+        let field = editor.read(cx).field().clone();
         let _subscriptions = vec![
-            cx.subscribe_in(&field, window, Self::on_field),
+            cx.subscribe_in(&editor, window, Self::on_editor),
+            // Before the next frame, so that the window may have grown by then. Not on `Edited`, which leaves out what is
+            // being composed: that takes rows too.
+            cx.observe(&field, |this, _, cx| this.fit(cx)),
             // The caret blinks only while the window is active: hidden, the panel keeps no timer.
             cx.observe_window_activation(window, |this, window, cx| {
                 crate::theme::set_carets_blink(cx, window.is_window_active());
@@ -66,12 +52,20 @@ impl PanelView {
             }),
             cx.observe_global::<ThemeGlobal>(|_, cx| cx.notify()),
         ];
-        PanelView { raise, field, ops: None, frames: Rc::default(), grown: false, asked_tall: false, _subscriptions }
+        let room = Self::room_over(Rc::new(NullPanel::default()), window, cx);
+        PanelView { raise, editor, focus: cx.focus_handle(), room, frames: Rc::default(), _subscriptions }
     }
 
-    /// The window the probe resizes.
-    pub fn set_ops(&mut self, ops: Rc<dyn PanelOps>) {
-        self.ops = Some(ops);
+    /// The panel's native window, which grows and shrinks with the card.
+    pub fn set_ops(&mut self, ops: Rc<dyn PanelOps>, window: &Window, cx: &mut Context<Self>) {
+        self.room = Self::room_over(ops, window, cx);
+    }
+
+    fn room_over(ops: Rc<dyn PanelOps>, window: &Window, cx: &Context<Self>) -> Rc<Room> {
+        let me = cx.entity_id();
+        let room = Room::new(ops, Rc::new(move |cx: &mut App| cx.notify(me)));
+        room.draw_in(window.window_handle());
+        room
     }
 
     /// Kept for the view's life (the window's): `panel::open` keeps the system light/dark observer here.
@@ -79,37 +73,46 @@ impl PanelView {
         self._subscriptions.push(s);
     }
 
-    /// A new show: the field is emptied, at the panel's base height.
-    pub fn fresh_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.field.update(cx, |f, cx| f.set_value("", window, cx));
-        self.grown = false;
-        self.asked_tall = false;
+    /// A new show, on `card`: blank, at rest.
+    pub fn fresh_show(&mut self, card: Rect, work: Rect, window: &mut Window, cx: &mut Context<Self>) {
+        self.room.shown(card, work);
+        self.editor.update(cx, |e, cx| e.clear(window, cx));
         self.frames.new_show();
         cx.notify();
     }
 
-    /// Gives the field GPUI's focus (and starts its caret, which blinks once the window is active).
+    /// Gives the editor GPUI's focus (and starts its caret, which blinks once the window is active).
     pub fn focus_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.field.update(cx, |f, cx| f.focus(window, cx));
+        self.editor.update(cx, |e, cx| e.focus(window, cx));
         self.note_focus(window, cx);
+    }
+
+    /// The window is gone.
+    pub fn hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.room.hidden();
+        self.editor.update(cx, |e, cx| e.clear(window, cx));
     }
 
     /// `focused`, once per show, when the window is active and the field has GPUI's focus; then a frame for `frame`.
     fn note_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if frames::on() && window.is_window_active() && self.field.focus_handle(cx).is_focused(window) && self.frames.focused() {
+        let field = self.editor.read(cx).field().focus_handle(cx);
+        if frames::on() && window.is_window_active() && field.is_focused(window) && self.frames.focused() {
             cx.notify();
         }
     }
 
-    fn on_field(&mut self, _: &Entity<TextareaState>, ev: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_editor(&mut self, editor: &Entity<Editor>, ev: &EditorEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
-            InputEvent::Change if frames::on() => {
-                let text = self.field.read(cx).value();
-                self.frames.edited(&text);
-            }
-            InputEvent::Focus => self.note_focus(window, cx),
+            EditorEvent::Edited if frames::on() => self.frames.edited(&editor.read(cx).text(cx)),
+            EditorEvent::Focused => self.note_focus(window, cx),
             _ => {}
         }
+    }
+
+    /// Asks for the card its text wants. The same again costs nothing.
+    fn fit(&self, cx: &mut Context<Self>) {
+        let text_h = self.editor.read(cx).content_h(cx).ceil() as i32;
+        self.room.want(CHROME_H + text_h.clamp(EDITOR_MIN, EDITOR_MAX), cx);
     }
 
     fn dismiss(&mut self, _: &Dismiss, _: &mut Window, _: &mut Context<Self>) {
@@ -119,52 +122,12 @@ impl PanelView {
     fn quit(&mut self, _: &QuitApp, _: &mut Window, _: &mut Context<Self>) {
         (self.raise)(Input::Quit);
     }
-
-    /// Resize first, content second: the window is asked to grow by `PROBE_GROW` upward (or to shrink back), outside
-    /// this update; only when that call returns is the band drawn (or taken away). 250 ms after the ask, the trace
-    /// gets `resize_probe` with `probe::judge`'s verdict on the frames painted meanwhile.
-    fn probe(&mut self, _: &ResizeProbe, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(ops) = self.ops.clone() else { return };
-        self.asked_tall = !self.asked_tall;
-        let tall = self.asked_tall;
-        let (view, frames) = (cx.weak_entity(), self.frames.clone());
-        let mut app = cx.to_async();
-        dispatch::defer_native(move || {
-            let asked = probe::step(ops.frame(), tall);
-            let paints = frames::on().then(|| frames.listen());
-            ops.resize(asked);
-            let drawn = view.update(&mut app, |v, cx| {
-                v.grown = tall;
-                cx.notify();
-            });
-            let (Ok(()), Some(paints)) = (drawn, paints) else { return };
-            ui_loop::ui().once(
-                PROBE_SETTLE,
-                Box::new(move || {
-                    let at = ops.frame();
-                    let v = probe::judge((asked.w, asked.h), (at.w, at.h), &paints.borrow());
-                    trace::log_with("resize_probe", || {
-                        serde_json::json!({
-                            "asked": v.asked,
-                            "window": v.window,
-                            "first_paint": v.first_paint,
-                            "stale_paints": v.stale_paints,
-                            "clean": v.clean,
-                        })
-                    });
-                }),
-            );
-        });
-    }
 }
 
-/// The field's right-click menu: the system's own (gpui-component's native menu), with the edit items.
-fn edit_menu(menu: gpui_component::native_menu::NativeMenu) -> gpui_component::native_menu::NativeMenu {
-    menu.menu("Cut", Box::new(input::Cut))
-        .menu("Copy", Box::new(input::Copy))
-        .menu("Paste", Box::new(input::Paste))
-        .separator()
-        .menu("Select All", Box::new(input::SelectAll))
+/// The card, empty: its color, corners and outline (on Windows the panel's only edge). `k` is as see-through as the
+/// card.
+fn card(k: &Tokens) -> Div {
+    div().bg(color(k.card)).rounded(px(CARD_RADIUS)).border_1().border_color(color(k.card_border))
 }
 
 impl Render for PanelView {
@@ -172,127 +135,131 @@ impl Render for PanelView {
         let theme = cx.global::<ThemeGlobal>();
         let k = theme.tokens.see_through(theme.card_alpha);
         let ui_font = cx.global::<Fonts>().ui.clone();
-        let frames = self.frames.clone();
-        // No accessible label: the Slint app's editor has none.
-        let field = Textarea::new(&self.field)
-            .appearance(false)
-            .h(relative(1.))
-            .context_menu(|menu, _, _| edit_menu(menu))
-            .font_family(ui_font.clone())
-            .text_size(px(FONT_PX))
-            .text_color(color(k.fg));
-        // The card fills the window: corners, a 1 px edge (on Windows the panel's only one), padding.
-        div()
-            .key_context(CONTEXT)
+        // The room gives at most what the text wanted (`fit`), so the editor takes all that is left of it.
+        let card_h = self.room.card_h();
+        self.editor.update(cx, |e, cx| e.set_height(px((card_h - CHROME_H).max(0) as f32), cx));
+        let close = div()
+            .id("close")
+            .role(Role::Button)
+            .named("Close")
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(RADIUS_PX))
+            .hover(|s| s.bg(color(k.hover)))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _, _, _| (this.raise)(Input::Close)))
+            .child("×");
+        let footer = div().flex_none().h(px(FOOTER_H as f32)).pt(px(FOOTER_GAP)).flex().justify_end().child(close);
+        let (view, frames) = (cx.weak_entity(), self.frames.clone());
+        // Painted last in every frame. A text's first layout tells how it wraps to no observer, so the room is asked
+        // again once the frame is done.
+        let after = canvas(
+            |_, _, _| (),
+            move |_, _, _, cx| {
+                cx.defer(move |cx| {
+                    let _ = view.update(cx, |v, cx| v.fit(cx));
+                });
+                frames.painted(cx);
+            },
+        );
+        let card = card(&k)
+            .key_context(keys::PANEL)
+            .track_focus(&self.focus)
+            // A press on the card leaves the keyboard where it is: GPUI would give it to the card.
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::quit))
-            .on_action(cx.listener(Self::probe))
-            .size_full()
-            .relative()
+            .flex_none()
+            .w(px(PANEL_W))
+            .h(px(card_h as f32))
+            .pt(px(PAD_TOP as f32 - BORDER))
+            .px(px(PAD as f32 - BORDER))
+            .pb(px(PAD as f32 - BORDER))
             .flex()
             .flex_col()
-            .bg(color(k.card))
-            .rounded(px(CARD_RADIUS))
-            .border_1()
-            .border_color(color(k.card_border))
-            .p(px(CARD_PADDING))
             .font_family(ui_font)
             .text_size(px(FONT_PX))
             .text_color(color(k.fg))
-            // The probe's band, in the room the tall window made above the field.
-            .when(self.grown, |card| {
-                card.child(
-                    div()
-                        .flex_none()
-                        .h(px(PROBE_GROW as f32))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .border_b_1()
-                        .border_color(color(k.hairline))
-                        .text_color(color(k.dim))
-                        .child("room"),
-                )
-            })
-            .child(div().flex_1().min_h_0().child(field))
-            .child(
-                div()
-                    .id("close")
-                    .role(Role::Button)
-                    .named("Close")
-                    .absolute()
-                    .top(px(6.))
-                    .right(px(6.))
-                    .size(px(CLOSE_PX))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(RADIUS_PX))
-                    .text_color(color(k.dim))
-                    .hover(|s| s.bg(color(k.hover)))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, _| (this.raise)(Input::Close)))
-                    .child("×"),
-            )
-            // The resize probe's button, for when another app holds its key. Bottom right: the window grows upward, so
-            // it stays under the pointer.
-            .child(
-                div()
-                    .id("resize-probe")
-                    .role(Role::Button)
-                    .named("Resize probe")
-                    .absolute()
-                    .bottom(px(6.))
-                    .right(px(6.))
-                    .px(px(8.))
-                    .py(px(2.))
-                    .rounded(px(RADIUS_PX))
-                    .border_1()
-                    .border_color(color(k.hairline))
-                    .text_size(px(PROBE_LABEL_PX))
-                    .text_color(color(k.dim))
-                    .hover(|s| s.bg(color(k.hover)))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| this.probe(&ResizeProbe, window, cx)))
-                    .child("Resize probe"),
-            )
-            // The frame events: painted last in every frame.
-            .child(canvas(|_, _, _| (), move |_, _, window, cx| frames.painted(window.viewport_size(), cx)).absolute().size_0())
+            .child(self.editor.clone())
+            .child(footer)
+            .child(after.absolute().size_0());
+        // The window is larger than the card while something has room above it, and for a frame as the card shrinks.
+        div().size_full().flex().flex_col().justify_end().child(card)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testrig::{self, by_role, click, find, keys, type_text};
-    use gpui::{AsyncApp, TestAppContext, VisualTestContext, WeakEntity};
-    use notrino_app::placement::Rect;
-    use notrino_app::platform::Backdrop;
-    use notrino_app::window::DockPolicy;
+    use crate::dispatch::run_deferred;
+    use crate::panel::ops::FakePanel;
+    use crate::testrig::{self, by_role, click, commit_text, find, keys, mark_text, next_frame, type_text};
+    use gpui::{Bounds, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext};
+    use gpui_component::input::TextareaState;
+    use notrino_app::motion::config::{EditorCfg, MotionConfig};
+    use notrino_app::trace;
     use std::cell::{Cell, RefCell};
+    use std::time::Duration;
 
     type Raised = Rc<RefCell<Vec<Input>>>;
 
+    const CARD: Rect = Rect { x: 100, y: 500, w: 640, h: 240 };
+    const WORK: Rect = Rect { x: 0, y: 25, w: 1440, h: 875 };
+    const QUIT: &str = "secondary-q";
+    /// An editor's row as GPUI draws it, in whole px (the Slint app's is 20.67), and the space above and below its text.
+    const ROW: i32 = 21;
+    const TEXT_INSETS: i32 = 8;
+
     /// The panel's view on the rig, its inputs raised into a list.
     fn panel(cx: &mut TestAppContext) -> (Entity<PanelView>, &mut VisualTestContext, Raised) {
+        panel_with(cx, MotionConfig::default())
+    }
+
+    fn panel_with(cx: &mut TestAppContext, motion: MotionConfig) -> (Entity<PanelView>, &mut VisualTestContext, Raised) {
         let raised = Raised::default();
         let r = raised.clone();
         let (view, cx) = testrig::open(cx, move |window, cx| {
-            bind_keys(cx);
+            cx.set_global(MotionGlobal(motion));
+            keys::bind_panel(cx);
             PanelView::new(Rc::new(move |i| r.borrow_mut().push(i)), window, cx)
         });
         (view, cx, raised)
+    }
+
+    /// The panel over a fake window with room above it.
+    fn panel_in_a_window(cx: &mut TestAppContext) -> (Entity<PanelView>, Rc<FakePanel>, &mut VisualTestContext) {
+        let (view, cx, _) = panel(cx);
+        let ops = FakePanel::new();
+        let o = ops.clone();
+        cx.update(|window, cx| view.update(cx, |v, cx| v.set_ops(o, window, cx)));
+        show(&view, cx);
+        ops.show_at(CARD);
+        ops.calls.take();
+        (view, ops, cx)
     }
 
     /// What the shell host's show asks: `fresh_show`, then `focus_field`.
     fn show(view: &Entity<PanelView>, cx: &mut VisualTestContext) {
         cx.update(|window, cx| {
             view.update(cx, |v, cx| {
-                v.fresh_show(window, cx);
+                v.fresh_show(CARD, WORK, window, cx);
                 v.focus_field(window, cx);
             })
         });
         cx.run_until_parked();
+    }
+
+    /// Whatever the last change still has to do to the window, done.
+    fn settle(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        next_frame(cx);
+        run_deferred();
+        cx.run_until_parked();
+    }
+
+    fn field(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Entity<TextareaState> {
+        view.read_with(cx, |v, cx| v.editor.read(cx).field().clone())
     }
 
     fn field_text(cx: &mut VisualTestContext) -> String {
@@ -306,8 +273,22 @@ mod tests {
         trace::take_logged_by(std::thread::current().id()).into_iter().filter(|e| e["ev"] == ev).collect()
     }
 
-    const QUIT: &str = if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" };
-    const PROBE: &str = if cfg!(target_os = "macos") { "cmd-shift-g" } else { "ctrl-shift-g" };
+    // --- the card
+
+    /// The Slint app's `card-border`: one px, on the default palette a white at 0x1f.
+    #[gpui::test]
+    fn the_card_has_a_hairline_outline(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::install(cx, &Default::default(), true);
+            let mut card = card(&cx.global::<ThemeGlobal>().tokens);
+            let style = card.style();
+            let w = &style.border_widths;
+            assert_eq!([w.top, w.right, w.bottom, w.left], [Some(px(1.).into()); 4]);
+            let c = gpui::Rgba::from(style.border_color.expect("a color"));
+            assert_eq!([c.r, c.g, c.b, c.a].map(|v| (v * 255.).round()), [255., 255., 255., f32::from(0x1f_u8)]);
+        });
+    }
 
     #[gpui::test]
     fn the_panel_has_a_close_button_and_an_unlabeled_field(cx: &mut TestAppContext) {
@@ -318,6 +299,24 @@ mod tests {
         assert_eq!(fields.len(), 1, "{fields:?}");
         assert_eq!(fields[0].label, "");
     }
+
+    /// Where the text and Close are drawn in the card, which is at the window's bottom.
+    #[gpui::test]
+    fn the_text_and_the_footer_sit_where_the_slint_app_has_them(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        let f = field(&view, cx);
+        let bottom = f32::from(cx.update(|window, _| window.viewport_size().height));
+        let top = bottom - 240.;
+        let at = |b: Bounds<Pixels>| (f32::from(b.left()), f32::from(b.top()) - top);
+        let text = f.read_with(cx, |f, _| f.text_bounds()).expect("the field was drawn");
+        assert_eq!(at(text), (14. + 6., 26. + 4.), "the padding, then the editor's own 6 and 4");
+        let close = find(cx, "Close").and_then(|c| c.bounds).expect("Close was drawn");
+        assert_eq!(f32::from(close.right()), 640. - 14.);
+        assert_eq!((f32::from(close.top()) - top, f32::from(close.bottom()) - top), (26. + 167. + 6., 240. - 14.));
+    }
+
+    // --- a show
 
     #[gpui::test]
     fn typing_right_after_a_show_reaches_the_field(cx: &mut TestAppContext) {
@@ -332,6 +331,36 @@ mod tests {
     }
 
     #[gpui::test]
+    fn every_show_is_blank_with_the_keyboard_and_the_placeholder(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        type_text(cx, "abc");
+        show(&view, cx);
+        assert_eq!(field_text(cx), "");
+        type_text(cx, "d");
+        assert_eq!(field_text(cx), "d");
+        let f = field(&view, cx);
+        let placeholder = f.read_with(cx, |f, _| f.presentation().placeholder().to_string());
+        let (save, recent) = if cfg!(target_os = "macos") { ("⌘↩", "⌥↑") } else { ("Ctrl+Enter", "Alt+↑") };
+        assert_eq!(placeholder, format!("Type a thought · {save} saves · {recent} recent"));
+    }
+
+    /// The text goes with the window: nothing of it is left to be drawn at the next show.
+    #[gpui::test]
+    fn a_hide_leaves_the_editor_blank(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        type_text(cx, "abc");
+        let f = field(&view, cx);
+        mark_text(cx, &f, "にほ");
+        cx.update(|window, cx| view.update(cx, |v, cx| v.hidden(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(f.read_with(cx, |f, _| (f.text().to_string(), f.is_composing())), (String::new(), false));
+    }
+
+    // --- keys
+
+    #[gpui::test]
     fn escape_close_and_quit_raise_their_inputs(cx: &mut TestAppContext) {
         let (view, cx, raised) = panel(cx);
         show(&view, cx);
@@ -340,6 +369,172 @@ mod tests {
         keys(cx, QUIT);
         assert_eq!(*raised.borrow(), [Input::Esc, Input::Close, Input::Quit]);
     }
+
+    #[gpui::test]
+    fn escape_and_quit_work_wherever_the_focus_is(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        show(&view, cx);
+        cx.update(|window, cx| {
+            let card = view.read(cx).focus.clone();
+            window.focus(&card, cx);
+        });
+        cx.run_until_parked();
+        type_text(cx, "a");
+        assert_eq!(field_text(cx), "", "the field hasn't the keyboard");
+        keys(cx, "escape");
+        assert_eq!(*raised.borrow(), [Input::Esc]);
+        keys(cx, QUIT);
+        assert_eq!(raised.borrow().last(), Some(&Input::Quit));
+    }
+
+    /// A press on the card's padding or its footer's gap, with either button, and one on Close: typing goes on.
+    #[gpui::test]
+    fn a_click_on_the_card_leaves_the_keyboard_in_the_editor(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        show(&view, cx);
+        let bottom = cx.update(|window, _| window.viewport_size().height);
+        let padding = gpui::point(px(5.), bottom - px(120.));
+        let gap = gpui::point(px(300.), bottom - px(25.));
+        for (i, at) in [padding, gap].into_iter().enumerate() {
+            for (j, button) in [MouseButton::Left, MouseButton::Right].into_iter().enumerate() {
+                cx.simulate_mouse_down(at, button, Modifiers::none());
+                cx.simulate_mouse_up(at, button, Modifiers::none());
+                type_text(cx, "x");
+                assert_eq!(field_text(cx).len(), i * 2 + j + 1, "{at:?} {button:?}");
+            }
+        }
+        click(cx, "Close");
+        type_text(cx, "x");
+        assert_eq!(field_text(cx), "xxxxx");
+        assert_eq!(*raised.borrow(), [Input::Close]);
+        // The field reaches past the editor's edge (its insets are larger than the Slint app's): not for the mouse.
+        cx.simulate_click(gpui::point(px(21.), bottom - px(240. - 24.)), Modifiers::none());
+        type_text(cx, "y");
+        assert_eq!(field_text(cx), "xxxxxy", "the caret stayed");
+        cx.simulate_click(gpui::point(px(21.), bottom - px(240. - 28.)), Modifiers::none());
+        type_text(cx, "z");
+        assert_eq!(field_text(cx), "zxxxxxy", "in the editor it goes where the click was");
+    }
+
+    // --- growth
+
+    /// The editor's height follows its text from 167 to 320 px, and the window follows the card.
+    #[gpui::test]
+    fn the_card_asks_for_240_and_for_more_as_the_text_grows_up_to_393(cx: &mut TestAppContext) {
+        let (view, ops, cx) = panel_in_a_window(cx);
+        settle(cx);
+        assert_eq!((ops.at.get(), ops.calls()), (CARD, vec![]), "240 at a show, and nothing asked");
+        for (text_h, h) in [(200., 273), (900., 393), (2000., 393), (200., 273), (10., 240)] {
+            let editor = view.read_with(cx, |v, _| v.editor.clone());
+            editor.update(cx, |e, cx| {
+                e.pinned_h = Some(text_h);
+                e.field().update(cx, |_, cx| cx.notify());
+            });
+            settle(cx);
+            assert_eq!(ops.at.get(), Rect { y: 740 - h, h, ..CARD }, "text {text_h} px tall");
+        }
+    }
+
+    /// Real rows. The box holds as many as the Slint app's, whose rows are 20.67 px: seven whole ones at rest and
+    /// fifteen at its tallest; then it scrolls, with the caret in sight.
+    #[gpui::test]
+    fn the_card_grows_a_row_at_a_time_to_its_cap_then_scrolls(cx: &mut TestAppContext) {
+        let (view, ops, cx) = panel_in_a_window(cx);
+        let f = field(&view, cx);
+        for rows in 1..=20 {
+            if rows > 1 {
+                keys(cx, "enter");
+            }
+            type_text(cx, "line");
+            settle(cx);
+            let text_h = TEXT_INSETS + rows * ROW;
+            assert_eq!(ops.at.get().h, CHROME_H + text_h.clamp(167, 320), "{rows} rows");
+            assert_eq!(rows <= 7, ops.at.get().h == 240, "{rows} rows");
+            let (scrolled, line) = f.read_with(cx, |f, _| (-f.scroll_y_f64(), f.line_height().expect("drawn")));
+            assert_eq!(f32::from(line), ROW as f32);
+            // The fifteenth row takes the space below it: all fifteen are in sight.
+            assert!(if rows <= 14 { scrolled == 0. } else { scrolled <= 4. || rows > 15 }, "{rows} rows, scrolled {scrolled}");
+            let caret = view.read_with(cx, |v, cx| v.editor.read(cx).caret_bounds(cx)).expect("the caret was drawn");
+            let bottom = cx.update(|window, _| window.viewport_size().height);
+            let editor_bottom = bottom - px((PAD + FOOTER_H) as f32);
+            assert!(caret.bottom() <= editor_bottom, "{rows} rows: {caret:?} below {editor_bottom:?}");
+            assert!(caret.top() >= editor_bottom - px((ops.at.get().h - CHROME_H) as f32));
+        }
+        assert_eq!(ops.at.get(), Rect { y: 347, h: 393, ..CARD });
+        // All of it deleted, the card is at rest again.
+        keys(cx, "secondary-a backspace");
+        settle(cx);
+        assert_eq!(ops.at.get(), CARD);
+    }
+
+    /// Text an input method is composing takes its rows too.
+    #[gpui::test]
+    fn the_card_grows_with_text_being_composed(cx: &mut TestAppContext) {
+        let (view, ops, cx) = panel_in_a_window(cx);
+        let f = field(&view, cx);
+        mark_text(cx, &f, &"にほ\n".repeat(9));
+        settle(cx);
+        assert_eq!(ops.at.get().h, CHROME_H + TEXT_INSETS + 10 * ROW);
+    }
+
+    /// A text the field gets before it was ever drawn: how it wraps is known only once it has a width.
+    #[gpui::test]
+    fn a_text_that_wraps_at_its_first_layout_grows_the_card(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        let ops = FakePanel::new();
+        let o = ops.clone();
+        let long = "word ".repeat(300);
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.editor = cx.new(|cx| Editor::new(Duration::ZERO, "".into(), window, cx));
+                v.set_ops(o, window, cx);
+                v.room.shown(CARD, WORK);
+                v.editor.update(cx, |e, cx| e.load(&long, window, cx));
+                cx.notify();
+            })
+        });
+        settle(cx);
+        let rows = field(&view, cx).read_with(cx, |f, _| f.display_map().display_row_count());
+        assert!(rows > 1, "it wraps");
+        assert_eq!(ops.at.get().h, CHROME_H + (TEXT_INSETS + rows as i32 * ROW).clamp(167, 320));
+        assert!(ops.at.get().h > 240, "{rows} rows");
+    }
+
+    /// Where the screen has less room above than the text wants, the editor is as tall as the card lets it be.
+    #[gpui::test]
+    fn the_editor_scrolls_where_the_card_cant_grow(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        let ops = FakePanel::new();
+        let o = ops.clone();
+        let card = Rect { y: 65, ..CARD };
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_ops(o, window, cx);
+                v.fresh_show(card, WORK, window, cx);
+                v.focus_field(window, cx);
+            })
+        });
+        type_text(cx, &"line\n".repeat(30));
+        settle(cx);
+        assert_eq!(ops.at.get(), Rect { x: 100, y: 25, w: 640, h: 280 });
+        let shown = field(&view, cx).read_with(cx, |f, _| f.text_bounds()).expect("drawn").size.height;
+        assert_eq!(f32::from(shown), (280 - CHROME_H - TEXT_INSETS) as f32);
+    }
+
+    // --- the settings
+
+    /// The undo pause is `motion.toml`'s: at none, each key is its own step.
+    #[gpui::test]
+    fn the_view_uses_the_motion_config_it_is_given(cx: &mut TestAppContext) {
+        let motion = MotionConfig { editor: EditorCfg { undo_pause_ms: 0. }, ..MotionConfig::default() };
+        let (view, cx, _) = panel_with(cx, motion);
+        show(&view, cx);
+        type_text(cx, "abc");
+        keys(cx, "secondary-z");
+        assert_eq!(field_text(cx), "ab");
+    }
+
+    // --- the trace
 
     #[gpui::test]
     fn an_edit_is_traced_with_its_length_in_characters(cx: &mut TestAppContext) {
@@ -352,6 +547,35 @@ mod tests {
         let lens: Vec<_> = logged("text").iter().map(|e| e["len"].as_u64()).collect();
         assert_eq!(lens.last(), Some(&Some(5)), "{lens:?}");
         assert_eq!(lens, [1, 2, 3, 4, 5].map(Some));
+    }
+
+    #[gpui::test]
+    fn text_being_composed_is_not_traced(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        let f = field(&view, cx);
+        logged("text");
+        mark_text(cx, &f, "に");
+        mark_text(cx, &f, "にほ");
+        assert!(logged("text").is_empty());
+        commit_text(cx, &f, "日本");
+        let evs = logged("text");
+        assert_eq!(evs.iter().map(|e| e["len"].as_u64()).collect::<Vec<_>>(), [Some(2)]);
+    }
+
+    #[gpui::test]
+    fn with_the_trace_off_typing_lands_and_nothing_is_logged(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        let me = std::thread::current().id();
+        trace::take_logged_by(me);
+        frames::force(Some(false));
+        show(&view, cx);
+        activate(cx, true);
+        type_text(cx, "hi");
+        let (text, evs) = (field_text(cx), trace::take_logged_by(me));
+        frames::force(None);
+        assert_eq!(text, "hi");
+        assert!(evs.is_empty(), "{evs:?}");
     }
 
     fn activate(cx: &mut VisualTestContext, active: bool) {
@@ -417,7 +641,7 @@ mod tests {
     #[gpui::test]
     fn the_hidden_panel_stops_waking(cx: &mut TestAppContext) {
         let (view, cx, _) = panel(cx);
-        let field = view.read_with(cx, |v, _| v.field.clone());
+        let field = field(&view, cx);
         // The system may ask for a steady caret: then nothing blinks even while shown.
         let blinking = !(notrino_app::platform::caret_blink_cycle() / 2).is_zero();
         show(&view, cx);
@@ -444,110 +668,5 @@ mod tests {
         assert_eq!(field_text(cx), "d");
         let again = blinks(&field, cx, Duration::from_secs(3));
         assert!(if blinking { again >= 4 } else { again == 0 }, "{again} blinks in 3 s shown again");
-    }
-
-    /// The probe's window: answers `frame`, and at each `resize` records the frame asked for and whether the view had
-    /// already drawn the band.
-    struct ProbeWindow {
-        at: Cell<Rect>,
-        view: WeakEntity<PanelView>,
-        app: AsyncApp,
-        resized: RefCell<Vec<(Rect, bool)>>,
-    }
-
-    impl PanelOps for ProbeWindow {
-        fn show_at(&self, _: Rect) {}
-        fn raise(&self) {}
-        fn hide(&self) {}
-        fn frame(&self) -> Rect {
-            self.at.get()
-        }
-        fn resize(&self, frame: Rect) {
-            let band = self.view.read_with(&self.app, |v, _| v.grown).expect("the view");
-            self.resized.borrow_mut().push((frame, band));
-            self.at.set(frame);
-        }
-        fn is_key(&self) -> bool {
-            true
-        }
-        fn set_behavior(&self, _: notrino_core::WindowBehavior) {}
-        fn set_dock(&self, _: DockPolicy) {}
-        fn record_front(&self) {}
-        fn restore_front(&self) -> bool {
-            false
-        }
-        fn set_backdrop(&self, _: Backdrop) {}
-        fn set_card_rect(&self, _: f64, _: f64, _: f64) {}
-    }
-
-    /// Resize first, content second: the window is asked outside the key's update, and the band is drawn only once
-    /// that returns. 250 ms later the probe logs its verdict; the next press shrinks the window back.
-    #[gpui::test]
-    fn the_probe_resizes_the_window_first_and_draws_the_band_second(cx: &mut TestAppContext) {
-        cx.update(crate::ui_loop::install);
-        let (view, cx, _) = panel(cx);
-        let base = Rect { x: 100, y: 500, w: 640, h: 220 };
-        let ops = Rc::new(ProbeWindow {
-            at: Cell::new(base),
-            view: view.downgrade(),
-            app: cx.update(|_, cx| cx.to_async()),
-            resized: RefCell::default(),
-        });
-        let o = ops.clone();
-        cx.update(|_, cx| view.update(cx, |v, _| v.set_ops(o)));
-        show(&view, cx);
-        logged("resize_probe");
-
-        keys(cx, PROBE);
-        assert!(ops.resized.borrow().is_empty(), "not inside the key's update");
-        crate::dispatch::run_deferred();
-        cx.run_until_parked();
-        let tall = Rect { x: 100, y: 300, w: 640, h: 420 };
-        assert_eq!(*ops.resized.borrow(), [(tall, false)], "the window first");
-        assert!(view.read_with(cx, |v, _| v.grown), "the band second");
-        assert!(logged("resize_probe").is_empty(), "not before 250 ms");
-        cx.executor().advance_clock(Duration::from_millis(250));
-        let ev = logged("resize_probe");
-        assert_eq!(ev.len(), 1, "{ev:?}");
-        assert_eq!(ev[0]["asked"], serde_json::json!([640, 420]));
-        assert_eq!(ev[0]["window"], serde_json::json!([640, 420]));
-        assert!(ev[0]["clean"].is_boolean() && ev[0]["stale_paints"].is_u64(), "{ev:?}");
-
-        keys(cx, PROBE);
-        crate::dispatch::run_deferred();
-        cx.run_until_parked();
-        assert_eq!(ops.resized.borrow()[1], (base, true), "back, the band still drawn");
-        assert!(!view.read_with(cx, |v, _| v.grown));
-        cx.executor().advance_clock(Duration::from_millis(250));
-        assert_eq!(logged("resize_probe")[0]["asked"], serde_json::json!([640, 220]));
-    }
-
-    /// The probe's button does what its key does (another app may hold the key), press after press, and leaves the
-    /// keyboard in the field.
-    #[gpui::test]
-    fn the_probe_button_grows_and_shrinks_the_window_and_typing_still_lands(cx: &mut TestAppContext) {
-        cx.update(crate::ui_loop::install);
-        let (view, cx, _) = panel(cx);
-        let base = Rect { x: 100, y: 500, w: 640, h: 220 };
-        let ops = Rc::new(ProbeWindow {
-            at: Cell::new(base),
-            view: view.downgrade(),
-            app: cx.update(|_, cx| cx.to_async()),
-            resized: RefCell::default(),
-        });
-        let o = ops.clone();
-        cx.update(|_, cx| view.update(cx, |v, _| v.set_ops(o)));
-        show(&view, cx);
-        assert_eq!(find(cx, "Resize probe").expect("the button is in the tree").role, "Button");
-
-        for _ in 0..2 {
-            click(cx, "Resize probe");
-            crate::dispatch::run_deferred();
-            cx.run_until_parked();
-        }
-        let tall = Rect { x: 100, y: 300, w: 640, h: 420 };
-        assert_eq!(*ops.resized.borrow(), [(tall, false), (base, true)]);
-        type_text(cx, "abc");
-        assert_eq!(field_text(cx), "abc");
     }
 }

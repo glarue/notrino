@@ -10,8 +10,7 @@
 # -Behavior is the settings' window_behavior for the hand check (default hide_on_click_away, Windows' default; the app
 # gets NOTRINO_SANDBOX_HANDCHECK=1, which lets its sandbox guard take that value). -Bench ignores it: it is unattended,
 # runs with normal and never sets the opt-in.
-# When the app has quit, the resize probe's result (the Resize probe button, or Ctrl+Shift+G) is read from its trace and
-# printed, with the exit code; both go to the results file too.
+# When the app has quit, its exit code is printed; it goes to the results file too.
 # -Bench replaces the wait: per round, in a fresh sandbox, it starts -Exe, runs notrino-bench.exe on that pid (-Cycles
 # show, type and hide cycles, then the idle windows), stops that pid and removes the sandbox; then notrino-bench.exe
 # --summary. Results go to results.jsonl beside this script, and the run's output to results-<run id>.txt. Don't touch
@@ -230,21 +229,6 @@ function Add-AppWarnings($sb, [string]$Txt, [string]$Label) {
     foreach ($l in $found) { Write-Both $l $Txt }
 }
 
-# The resize probe's runs in the trace: "resize probe: <n> runs, <m> not clean".
-function Write-ProbeResult($sb, [string]$Txt) {
-    $n = 0
-    $bad = 0
-    if (Test-Path -LiteralPath $sb.Trace -PathType Leaf) {
-        foreach ($l in [IO.File]::ReadAllLines($sb.Trace)) {
-            if ($l -match '"ev"\s*:\s*"resize_probe"') {
-                $n++
-                if ($l -match '"clean"\s*:\s*false') { $bad++ }
-            }
-        }
-    }
-    Write-Both "resize probe: $n runs, $bad not clean" $Txt
-}
-
 # The sandbox goes, or stays with -Keep.
 function Close-Sandbox($sb) {
     if ($Keep) {
@@ -280,11 +264,10 @@ if (-not $Bench) {
         $sb = New-Sandbox $Behavior
         Initialize-Notes $sb
         $p = Start-App $sb $true
-        Write-Host "Press Ctrl+Alt+Shift+J to open the panel. Its Resize probe button (or Ctrl+Shift+G) runs the resize probe. Quit N$([char]0x014D)trino from its tray icon to finish."
+        Write-Host "Press Ctrl+Alt+Shift+J to open the panel. Quit N$([char]0x014D)trino from its tray icon to finish."
         # Half a second at a time, so a Ctrl+C is seen between waits.
         while (-not $p.WaitForExit(500)) { }
         $p.WaitForExit()
-        Write-ProbeResult $sb $txt
         Write-Both "exit code: $($p.ExitCode)" $txt
         if ($p.ExitCode -eq 0) {
             $code = 0

@@ -31,7 +31,7 @@ pub struct Found {
 }
 
 /// Opens `build`'s view in a window of GPUI's test platform (no real window), inside gpui-component's `Root`, with
-/// the library initialized and accessibility on.
+/// the library initialized, the app's globals at their defaults and accessibility on.
 pub fn open<V: Render + 'static>(
     cx: &mut TestAppContext,
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
@@ -39,6 +39,7 @@ pub fn open<V: Render + 'static>(
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::settings::install(cx, Default::default());
+        cx.set_global(crate::settings::MotionGlobal(Default::default()));
         crate::fonts::install(cx);
         let dark = crate::theme::system_dark(cx);
         crate::theme::install(cx, &Default::default(), dark);
@@ -77,6 +78,13 @@ pub fn mark_text(cx: &mut VisualTestContext, field: &Entity<TextareaState>, text
 /// An input method commits `text` in place of what it was composing.
 pub fn commit_text(cx: &mut VisualTestContext, field: &Entity<TextareaState>, text: &str) {
     cx.update(|window, cx| field.update(cx, |f, cx| f.replace_text_in_range(None, text, window, cx)));
+    cx.run_until_parked();
+}
+
+/// The window's next frame comes round: what waited for it runs. (GPUI's test platform draws a changed window at once,
+/// and asks for no frame.)
+pub fn next_frame(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| window.simulate_next_frame(cx));
     cx.run_until_parked();
 }
 

@@ -16,7 +16,8 @@ use notrino_app::{platform, trace};
 
 use crate::panel::ops::{PanelOps, PanelUi};
 
-pub const PANEL_BASE_H: i32 = 220;
+/// The card's height at every show (`panel::room` has what it is made of).
+pub const PANEL_BASE_H: i32 = 240;
 
 /// The displays and the cursor now (`platform::displays`, `platform::cursor`; a test gives its own).
 pub type Screens = Box<dyn Fn() -> (Vec<Display>, Option<(f64, f64)>)>;
@@ -62,11 +63,15 @@ impl<P: PanelOps, U: PanelUi> ShellHost<P, U> {
 
 impl<P: PanelOps, U: PanelUi> Host for ShellHost<P, U> {
     fn show(&mut self) {
-        self.ui.fresh_show();
         let (displays, cursor) = (self.screens)();
-        let card = place_card(&displays, cursor.unwrap_or((0.0, 0.0)), &self.placement.saved(), self.placement.mode, PANEL_BASE_H)
-            .map(|(card, _work)| card)
-            .unwrap_or(Rect { x: 0, y: 0, w: placement::COMPACT_W as i32, h: PANEL_BASE_H });
+        let (card, work) = place_card(&displays, cursor.unwrap_or((0.0, 0.0)), &self.placement.saved(), self.placement.mode, PANEL_BASE_H)
+            .unwrap_or_else(|| {
+                // No display is known: the card has no room to grow into.
+                let card = Rect { x: 0, y: 0, w: placement::COMPACT_W as i32, h: PANEL_BASE_H };
+                (card, card)
+            });
+        // Blank before the window comes up.
+        self.ui.fresh_show(card, work);
         self.panel.show_at(card);
         self.panel.set_card_rect(0.0, card.h as f64, card.w as f64);
         trace::log("shown");
@@ -85,12 +90,12 @@ impl<P: PanelOps, U: PanelUi> Host for ShellHost<P, U> {
 
     fn hide(&mut self) {
         self.panel.hide();
+        self.ui.hidden();
         trace::log("hidden");
     }
 
-    /// The probe field keeps nothing.
     fn release(&mut self) -> bool {
-        true
+        self.ui.release()
     }
 
     fn is_key(&self) -> bool {
@@ -206,19 +211,38 @@ mod tests {
 
     #[test]
     fn a_fresh_show_empties_the_field_places_the_card_and_focuses_it() {
-        let mut r = rig(one_display(), Some((700.0, 400.0)));
-        let want = place_card(&one_display(), (700.0, 400.0), &Default::default(), PanelPosition::Center, PANEL_BASE_H).unwrap().0;
-        assert_eq!((want.w, want.h), (640, 220));
+        let mut displays = one_display();
+        displays[0].work = Rect { x: 0, y: 25, w: 1440, h: 850 };
+        let (want, work) = place_card(&displays, (700.0, 400.0), &Default::default(), PanelPosition::Center, PANEL_BASE_H).unwrap();
+        assert_eq!((want.w, want.h), (640, 240));
+        assert_eq!(work, displays[0].work);
+        let mut r = rig(displays, Some((700.0, 400.0)));
         Shell::new(WindowBehavior::Normal).handle(Input::Hotkey, &mut r.host);
-        let at = format!("show_at {},{} 640x220", want.x, want.y);
-        assert_eq!(r.panel.calls(), ["record_front", "fresh_show", &at, "set_card_rect 0,220,640", "focus_field", "set_dock Regular"]);
+        let card = format!("{},{},640,240", want.x, want.y);
+        let (fresh, at) = (format!("fresh_show {card} in 0,25,1440,850"), format!("show_at {card}"));
+        assert_eq!(r.panel.calls(), ["record_front", &fresh, &at, "set_card_rect 0,240,640", "focus_field", "set_dock Regular"]);
+    }
+
+    #[test]
+    fn a_hide_asks_the_panel_to_let_go_and_tells_it_once_the_window_is_gone() {
+        let mut r = rig(one_display(), Some((700.0, 400.0)));
+        let mut shell = Shell::new(WindowBehavior::Normal);
+        shell.handle(Input::Hotkey, &mut r.host);
+        r.panel.calls.take();
+        r.panel.lets_go.set(false);
+        shell.handle(Input::Esc, &mut r.host);
+        assert_eq!(r.panel.calls.take(), ["release"], "it couldn't: the panel stays");
+        r.panel.lets_go.set(true);
+        shell.handle(Input::Esc, &mut r.host);
+        let calls = r.panel.calls();
+        assert_eq!(calls[..3], ["release", "hide", "hidden"], "{calls:?}");
     }
 
     #[test]
     fn without_a_display_the_panel_still_shows() {
         let mut r = rig(vec![], None);
         Shell::new(WindowBehavior::Normal).handle(Input::Hotkey, &mut r.host);
-        assert!(r.panel.calls().contains(&"show_at 0,0 640x220".to_string()), "{:?}", r.panel.calls());
+        assert!(r.panel.calls().contains(&"show_at 0,0,640,240".to_string()), "{:?}", r.panel.calls());
     }
 
     #[test]

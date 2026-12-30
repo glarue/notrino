@@ -1,10 +1,10 @@
-//! The panel: its GPUI window (`open`) and view, the trace's frame events, the resize probe, the two seams the shell
-//! host drives it through (`ops`), and the native window on this system (`host`). `editor` is its text field.
+//! The panel: its GPUI window (`open`) and view, the editor in it (`editor`), the window's growth (`room`), the trace's
+//! frame events, the two seams the shell host drives it through (`ops`), and the native window on this system (`host`).
 pub mod editor;
 pub mod frames;
 pub mod host;
 pub mod ops;
-pub mod probe;
+pub mod room;
 pub mod view;
 
 use std::cell::RefCell;
@@ -13,6 +13,7 @@ use std::rc::Rc;
 use gpui::{px, size, App, AppContext as _, AsyncApp, Bounds, Context, Entity, Task, Window, WindowBackgroundAppearance};
 use gpui::{WindowBounds, WindowHandle, WindowKind, WindowOptions};
 use gpui_component::Root;
+use notrino_app::placement::Rect;
 use notrino_app::shell::Input;
 
 use crate::host::PANEL_BASE_H;
@@ -21,8 +22,6 @@ use view::PanelView;
 
 pub const PANEL_W: f32 = 640.0; // placement::COMPACT_W
 pub const CARD_RADIUS: f32 = 12.0;
-/// How far the resize probe grows the window, upward.
-pub const PROBE_GROW: i32 = 200;
 
 /// The panel's window and its view.
 pub struct Panel {
@@ -57,7 +56,7 @@ pub fn window_options(cx: &App) -> WindowOptions {
 /// Its title is the app's name (the smoke checks find the panel by it). The window follows the system's light and dark
 /// for its life.
 pub fn open(cx: &mut App, raise: Rc<dyn Fn(Input)>) -> Task<gpui::Result<Panel>> {
-    view::bind_keys(cx);
+    crate::keys::bind_panel(cx);
     let options = window_options(cx);
     let made = Rc::new(RefCell::new(None));
     let m = made.clone();
@@ -99,16 +98,25 @@ impl PanelUiHandle {
 }
 
 impl PanelUi for PanelUiHandle {
-    fn fresh_show(&self) {
-        self.update("fresh_show", |v, window, cx| v.fresh_show(window, cx));
+    fn fresh_show(&self, card: Rect, work: Rect) {
+        self.update("fresh_show", |v, window, cx| v.fresh_show(card, work, window, cx));
     }
 
     fn focus_field(&self) {
         self.update("focus_field", |v, window, cx| v.focus_field(window, cx));
     }
 
-    /// The probe field has nothing to bring back.
+    /// The editor has nothing to bring back.
     fn returned(&self) {}
+
+    fn hidden(&self) {
+        self.update("hidden", |v, window, cx| v.hidden(window, cx));
+    }
+
+    /// Nothing is kept yet: a hide drops the text.
+    fn release(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

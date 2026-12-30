@@ -1,11 +1,17 @@
-//! The settings as a GPUI global: every window that observes it redraws when they change.
+//! The settings and the motion rules as GPUI globals. Every window that observes the settings redraws when they change.
 use gpui::{App, Global};
+use notrino_app::motion::config::MotionConfig;
 use notrino_core::Settings;
 
 /// The app's settings. `observe_global::<SettingsGlobal>` fires in each observing window when `set` replaces them.
 pub struct SettingsGlobal(pub Settings);
 
 impl Global for SettingsGlobal {}
+
+/// The motion rules and the editor's (`motion.toml`), read once at launch.
+pub struct MotionGlobal(pub MotionConfig);
+
+impl Global for MotionGlobal {}
 
 /// Holds `s` for the app's life (until `set`).
 pub fn install(cx: &mut App, s: Settings) {

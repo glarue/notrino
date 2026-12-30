@@ -427,23 +427,14 @@ check_launch() {
 
 # shell (the GPUI app's, SMOKE_APP=gpui): the first time a check reads and types into a GPUI window from outside. The
 # panel shows with the field's focus and its Close; typed text is the field's value in the panel's AX tree (an
-# unlabeled text area); the resize probe (cmd+shift+g) six times, each followed by a clean resize_probe; Esc hides, and
-# shown again (a fresh show) the field is empty; Close hides. The log names the fonts, and none fell back. A failure to
-# find the window, its Close or the text prints the panel's AX tree (the labels).
+# unlabeled text area); Esc hides, and shown again (a fresh show) the field is empty; Close hides. The log names the
+# fonts, and none fell back. A failure to find the window, its Close or the text prints the panel's AX tree (the labels).
 check_shell() {
-  local text="hello gpui" from n=0 log="$S/home/Library/Logs/Notrino/notrino.log" bad
+  local text="hello gpui" from log="$S/home/Library/Logs/Notrino/notrino.log" bad
   show_panel || return 1
   "$DRIVER" type "$PID" "$text" || { echo "typing \"$text\" failed"; return 1; }
   wait_ax "$(printf 'AXTextArea\t\t%s' "$text")" panel line ||
     { echo "the panel's AX tree has no AXTextArea holding \"$text\""; return 1; }
-  while [ $n -lt 6 ]; do
-    n=$((n + 1))
-    from="$(trace_mark)"
-    "$DRIVER" key "$PID" cmd+shift+g || { echo "cmd+shift+g failed"; return 1; }
-    "$DRIVER" wait-trace "$TRACE" resize_probe "$T_WAIT_MS" "$from" >/dev/null ||
-      { echo "no resize_probe after probe $n"; return 1; }
-    case "$EV" in *'"clean":true'*) ;; *) echo "resize probe $n of 6 wasn't clean: $EV"; return 1 ;; esac
-  done
   from="$(trace_mark)"
   "$DRIVER" key "$PID" esc || { echo "esc failed"; return 1; }
   "$DRIVER" wait-trace "$TRACE" hidden "$T_WAIT_MS" "$from" >/dev/null || { echo "no hidden after esc"; return 1; }

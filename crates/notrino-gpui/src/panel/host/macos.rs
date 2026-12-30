@@ -241,6 +241,21 @@ impl PanelHost {
         }
     }
 
+    /// Has GPUI draw what has changed now and gives the frame to the system, though the window may be hidden: nothing else
+    /// draws a hidden window, whose layer keeps the picture it left with.
+    fn draw_now(&self) {
+        let Some(transaction) = AnyClass::get(c"CATransaction") else { return };
+        // SAFETY: plain message sends on the main thread. GPUI's view is its layer's delegate: `displayIfNeeded` calls its
+        // `displayLayer:`, which draws and presents in the current transaction, and `flush` commits that.
+        unsafe {
+            let layer: Option<Retained<AnyObject>> = objc2::msg_send![&*self.view, layer];
+            let Some(layer) = layer else { return };
+            let _: () = objc2::msg_send![&*layer, setNeedsDisplay];
+            let _: () = objc2::msg_send![&*layer, displayIfNeeded];
+            let _: () = objc2::msg_send![transaction, flush];
+        }
+    }
+
     /// One `setFrame:display:` with `frame` (placement units). A frame AppKit changed is logged, not patched over;
     /// with `NOTRINO_DEBUG_WINDOW=1` every one is.
     fn set_frame(&self, what: &str, frame: Rect, display: bool) {
@@ -258,8 +273,13 @@ impl PanelOps for PanelHost {
     /// One `setFrame:` while the window is still hidden, then to the front with the keyboard. The app is never
     /// activated (a non-activating panel in an Accessory app), so a plain `makeKeyAndOrderFront:` would order the
     /// window behind the active app's windows: it is brought to the front regardless, then made key.
+    ///
+    /// The new show is drawn first (`draw_now`): the window would come up with the last one's text for a frame.
     fn show_at(&self, frame: Rect) {
         self.set_frame("show_at", frame, false);
+        // The blur too: the last show's card may have been taller.
+        self.set_card_rect(0.0, frame.h as f64, frame.w as f64);
+        self.draw_now();
         self.win.setAlphaValue(1.0);
         self.win.orderFrontRegardless();
         self.win.makeKeyWindow();
