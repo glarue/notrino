@@ -33,6 +33,12 @@ pub trait PanelOps {
     fn set_card_rect(&self, top: f64, h: f64, w: f64);
     /// The window's shadow follows what is drawn in it now.
     fn update_shadow(&self);
+    /// The system's input method drops what it composes. After the field has dropped its own composition (a hide, or
+    /// Esc or ⌘Z canceling it), so that the input method starts afresh and has nothing to commit later.
+    fn discard_composition(&self);
+    /// The system's input method commits what it composes, as a press outside the field asks. On the Mac GPUI's view
+    /// does it at every press, so this does nothing there.
+    fn complete_composition(&self);
 }
 
 /// No window: every call does nothing, `frame` is the last frame shown or resized to, `is_key` is false. Linux, tests,
@@ -72,6 +78,8 @@ impl PanelOps for NullPanel {
     fn set_backdrop(&self, _: Backdrop) {}
     fn set_card_rect(&self, _: f64, _: f64, _: f64) {}
     fn update_shadow(&self) {}
+    fn discard_composition(&self) {}
+    fn complete_composition(&self) {}
 }
 
 /// What the shell host asks of the panel's GPUI side. Every call is made outside a GPUI update.
@@ -86,6 +94,14 @@ pub trait PanelUi {
     fn hidden(&self);
     /// Keeps what the panel holds before a hide (`Host::release`). False: it couldn't, and the panel stays up.
     fn release(&self) -> bool;
+    /// Quit's, once the I/O worker is drained: the saves that came back but haven't landed land, with no event loop left
+    /// to run their hop.
+    fn land_came_back(&self);
+    /// Quit's, once the draft writer is done: a due draft autosave is written now, and the drafts waiting in memory get
+    /// another try. How many still wait.
+    fn flush_drafts(&self) -> usize;
+    /// The panel's text is only in memory: the last hide's dismissal could keep it nowhere.
+    fn text_kept_nowhere(&self) -> bool;
 }
 
 /// Both seams, each call logged by name.
@@ -196,6 +212,12 @@ impl PanelOps for FakePanel {
     fn update_shadow(&self) {
         self.shadows.borrow_mut().push(self.calls.borrow().len());
     }
+    fn discard_composition(&self) {
+        self.log("discard_composition".into());
+    }
+    fn complete_composition(&self) {
+        self.log("complete_composition".into());
+    }
 }
 
 #[cfg(test)]
@@ -215,5 +237,15 @@ impl PanelUi for std::rc::Rc<FakePanel> {
     fn release(&self) -> bool {
         self.log("release".into());
         self.lets_go.get()
+    }
+    fn land_came_back(&self) {
+        self.log("land_came_back".into());
+    }
+    fn flush_drafts(&self) -> usize {
+        self.log("flush_drafts".into());
+        0
+    }
+    fn text_kept_nowhere(&self) -> bool {
+        false
     }
 }

@@ -31,13 +31,15 @@ pub struct Found {
 }
 
 /// Opens `build`'s view in a window of GPUI's test platform (no real window), inside gpui-component's `Root`, with
-/// the library initialized, the app's globals at their defaults and accessibility on.
+/// the library initialized, the app's globals at their defaults, the shared code's loop on GPUI's (`ui_loop`, on the
+/// test's clock) and accessibility on.
 pub fn open<V: Render + 'static>(
     cx: &mut TestAppContext,
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
 ) -> (Entity<V>, &mut VisualTestContext) {
     cx.update(|cx| {
         gpui_component::init(cx);
+        crate::ui_loop::install(cx);
         crate::settings::install(cx, Default::default());
         cx.set_global(crate::settings::MotionGlobal(Default::default()));
         crate::fonts::install(cx);

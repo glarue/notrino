@@ -39,8 +39,12 @@ impl<P: PanelOps, U: PanelUi> ShellHost<P, U> {
         ShellHost { st, panel, ui, update, placement, screens, quit, quit_done: false }
     }
 
-    /// Once: waits for the I/O worker (`st.io.drain(st.timeouts.save)`, a warning when it is still out), marks the
-    /// index closed (`appstate::mark_index_closed`), then calls `quit`. The Queue's `after_quit`.
+    /// Once, the Queue's `after_quit`, in the Slint app's order (its `flush_before_exit`): waits for what the I/O worker
+    /// was sent (`st.io.drain(st.timeouts.save)`); the panel's saves that came back land (`PanelUi::land_came_back`);
+    /// waits for the draft writer (`st.draft_writer.flush(st.timeouts.draft)`); then the panel's due autosave is written
+    /// after it, so that direct write is the newest, and the drafts waiting in memory get one more try
+    /// (`PanelUi::flush_drafts`). Quit is never refused: what is still only in memory goes with the process, and the
+    /// log says so (never the text). Then the index is marked closed (`appstate::mark_index_closed`) and `quit` runs.
     pub fn finish_quit(&mut self) {
         if self.quit_done {
             return;
@@ -48,6 +52,17 @@ impl<P: PanelOps, U: PanelUi> ShellHost<P, U> {
         self.quit_done = true;
         if !self.st.io.drain(self.st.timeouts.save) {
             log::warn!("quit with a write still out on the notes folder: what it saves stays in its draft");
+        }
+        self.ui.land_came_back();
+        if !self.st.draft_writer.flush(self.st.timeouts.draft) {
+            log::warn!("quit with a draft autosave still being written: the draft written before it stays");
+        }
+        let waiting = self.ui.flush_drafts();
+        if waiting > 0 {
+            log::error!("quit with {waiting} drafts that couldn't be written anywhere: they are lost");
+        }
+        if self.ui.text_kept_nowhere() {
+            log::error!("quit with the panel's text that couldn't be written anywhere: it is lost");
         }
         mark_index_closed(&self.st);
         (self.quit)();
@@ -88,10 +103,13 @@ impl<P: PanelOps, U: PanelUi> Host for ShellHost<P, U> {
         self.ui.returned();
     }
 
+    /// The window goes, then the panel's side: the field drops what is being composed and keeps its text. Then the
+    /// input method drops the composition too, after the hide's trace event: nothing waits on it.
     fn hide(&mut self) {
         self.panel.hide();
         self.ui.hidden();
         trace::log("hidden");
+        self.panel.discard_composition();
     }
 
     fn release(&mut self) -> bool {
@@ -172,7 +190,11 @@ impl<P: PanelOps, U: PanelUi> Host for ShellHost<P, U> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panel::compose_ctl::tests::{current_draft, drafts, rig as compose_rig, rig_with as compose_rig_with, waits};
+    use crate::panel::compose_ctl::ComposeCtl;
     use crate::panel::ops::FakePanel;
+    use notrino_app::panel::compose::AUTOSAVE_DELAY;
+    use notrino_app::service;
     use notrino_app::hotkey::ctl::fakes::FakeRegistrar;
     use notrino_app::shell::{Input, Opener, Shell};
     use notrino_app::uiloop::ManualLoop;
@@ -223,6 +245,7 @@ mod tests {
         assert_eq!(r.panel.calls(), ["record_front", &fresh, &at, "set_card_rect 0,240,640", "focus_field", "set_dock Regular"]);
     }
 
+    /// Once the window is gone and the field has dropped what was being composed, the input method drops it too.
     #[test]
     fn a_hide_asks_the_panel_to_let_go_and_tells_it_once_the_window_is_gone() {
         let mut r = rig(one_display(), Some((700.0, 400.0)));
@@ -235,7 +258,7 @@ mod tests {
         r.panel.lets_go.set(true);
         shell.handle(Input::Esc, &mut r.host);
         let calls = r.panel.calls();
-        assert_eq!(calls[..3], ["release", "hide", "hidden"], "{calls:?}");
+        assert_eq!(calls[..4], ["release", "hide", "hidden", "discard_composition"], "{calls:?}");
     }
 
     #[test]
@@ -315,6 +338,229 @@ mod tests {
         r.host.finish_quit();
         assert_eq!(r.quits.get(), 1);
         answer.join().unwrap();
+    }
+
+    /// A shell host over `ui`, on `st`; its quits counted.
+    fn host_over<U: PanelUi>(st: Arc<AppState>, ui: U) -> (ShellHost<FakePanel, U>, Rc<Cell<u32>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let update = UpdateCtl::new(Some(FakeBackend::new(vec![Ok(None)])), UpdatePlacement::Writable, dir.path().join(notrino_app::update::record::FILE), false, "0.1.1", ManualLoop::new().ui());
+        let quits = Rc::new(Cell::new(0));
+        let q = quits.clone();
+        let host = ShellHost::new(st, FakePanel::new(), ui, update, Box::new(|| (one_display(), None)), Box::new(move || q.set(q.get() + 1)));
+        (host, quits)
+    }
+
+    /// The panel's GPUI side over a compose controller: what its editor holds, typed.
+    struct Typed {
+        ctl: Rc<ComposeCtl>,
+        text: RefCell<String>,
+    }
+
+    impl Typed {
+        fn new(ctl: &Rc<ComposeCtl>) -> Typed {
+            Typed { ctl: ctl.clone(), text: RefCell::default() }
+        }
+
+        fn typed(&self, t: &str) {
+            *self.text.borrow_mut() = t.into();
+            self.ctl.edited(t);
+        }
+    }
+
+    impl PanelUi for Typed {
+        fn fresh_show(&self, _: Rect, _: Rect) {
+            self.ctl.fresh_show();
+            *self.text.borrow_mut() = self.ctl.take_load().unwrap_or_default();
+        }
+        fn focus_field(&self) {}
+        fn returned(&self) {}
+        fn hidden(&self) {
+            let text = self.text.take();
+            self.ctl.hidden(&text);
+            *self.text.borrow_mut() = self.ctl.take_load().unwrap_or_default();
+        }
+        fn release(&self) -> bool {
+            self.ctl.release(&self.text.borrow())
+        }
+        fn land_came_back(&self) {}
+        fn flush_drafts(&self) -> usize {
+            self.ctl.flush_drafts(&self.text.borrow())
+        }
+        fn text_kept_nowhere(&self) -> bool {
+            self.ctl.compose().retained.is_some()
+        }
+    }
+
+    /// Each step a test logs, with whether the index was marked closed by then.
+    type Steps = Arc<Mutex<Vec<(&'static str, bool)>>>;
+
+    fn stepper(st: &Arc<AppState>, steps: &Steps) -> impl Fn(&'static str) + Clone + Send + Sync + 'static {
+        let (st, steps) = (Arc::downgrade(st), steps.clone());
+        move |name| {
+            let closed = st.upgrade().is_some_and(|st| st.with_index(|ix| Ok(ix.is_marked_closed())).unwrap());
+            steps.lock().unwrap().push((name, closed));
+        }
+    }
+
+    /// The panel's GPUI side as the quit order test hears it: the landing lets the draft writer's held write go.
+    struct Heard {
+        step: Box<dyn Fn(&'static str)>,
+        hold: RefCell<Option<notrino_core::drafts::DraftHold>>,
+    }
+
+    impl PanelUi for Heard {
+        fn fresh_show(&self, _: Rect, _: Rect) {}
+        fn focus_field(&self) {}
+        fn returned(&self) {}
+        fn hidden(&self) {}
+        fn release(&self) -> bool {
+            true
+        }
+        fn land_came_back(&self) {
+            (self.step)("land_came_back");
+            self.hold.take();
+        }
+        fn flush_drafts(&self) -> usize {
+            (self.step)("flush_drafts");
+            0
+        }
+        fn text_kept_nowhere(&self) -> bool {
+            false
+        }
+    }
+
+    /// The Slint app's `flush_before_exit`, as far as this phase has it: the I/O worker drained (a write held 50 ms
+    /// more), the saves that came back landed, the draft writer done (its write held until they land), the drafts
+    /// written, then the index marked closed and the quit.
+    #[test]
+    fn quit_flushes_in_the_slint_apps_order() {
+        let d = tempfile::tempdir().unwrap();
+        let st = Arc::new(AppState::open(Settings { root: d.path().to_path_buf(), ..Default::default() }).unwrap());
+        let steps = Steps::default();
+        let step = stepper(&st, &steps);
+        let s = step.clone();
+        st.draft_writer.set_report(move |_| s("writer_flush"));
+        st.draft_writer.start(&st);
+        let hold = st.drafts.hold_writes();
+        assert!(service::hand_draft_logic(&st, "typing", None, None, None).is_none(), "the writer has it");
+        let io = st.io.hold();
+        let s = step.clone();
+        st.io.send(Duration::from_secs(60), move || s("drain")).expect("the worker takes it");
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(io);
+        });
+        let (mut host, _) = host_over(st.clone(), Heard { step: Box::new(step.clone()), hold: RefCell::new(Some(hold)) });
+        let s = step.clone();
+        host.quit = Box::new(move || s("quit"));
+        host.finish_quit();
+        answer.join().unwrap();
+        let mut got = Vec::new();
+        for &(name, closed) in steps.lock().unwrap().iter() {
+            if closed && !got.contains(&"index_closed") {
+                got.push("index_closed");
+            }
+            got.push(name);
+        }
+        assert_eq!(got, ["drain", "land_came_back", "writer_flush", "flush_drafts", "index_closed", "quit"]);
+    }
+
+    /// Quit waits for the draft writer: an autosave handed just before, its write held a while, is on disk once it
+    /// returns.
+    #[test]
+    fn quit_flushes_the_draft_writer() {
+        let r = compose_rig();
+        r.st.draft_writer.start(&r.st);
+        let (mut host, _) = host_over(r.st.clone(), Typed::new(&r.ctl));
+        host.ui.typed("hello");
+        // The hold goes a little after Quit begins (or after 1 s, should the tick itself wait on it).
+        let hold = r.st.drafts.hold_writes();
+        let (quit, quitting) = std::sync::mpsc::channel::<()>();
+        let let_go = std::thread::spawn(move || {
+            let _ = quitting.recv_timeout(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(100));
+            drop(hold);
+        });
+        r.ml.advance(AUTOSAVE_DELAY);
+        assert_eq!(current_draft(&r.st), None, "held");
+        quit.send(()).unwrap();
+        host.finish_quit();
+        assert_eq!(current_draft(&r.st).as_deref(), Some("hello"));
+        let_go.join().unwrap();
+    }
+
+    /// A draft waits in memory as Quit begins, and the draft writer's retry writes it while Quit waits for the writer
+    /// (the drafts folder answers again a little after Quit begins, as a newer autosave is handed and the writer's held
+    /// write goes on). Quit counts what still waits only once the writer is done: nothing is logged as lost, and the
+    /// draft is in the list.
+    #[test]
+    fn quit_counts_drafts_waiting_in_memory_only_after_the_draft_writer() {
+        let r = compose_rig_with(|st| st.timeouts.draft = Duration::from_secs(10));
+        r.st.draft_writer.start(&r.st);
+        let (mut host, _) = host_over(r.st.clone(), Typed::new(&r.ctl));
+        r.st.refuse_drafts();
+        waits(&r.st, "waiting");
+        let hold = r.st.drafts.hold_writes();
+        assert!(service::hand_draft_logic(&r.st, "typing", None, None, None).is_none(), "the writer has it");
+        let (st, (quit, quitting)) = (r.st.clone(), std::sync::mpsc::channel::<()>());
+        let answer = std::thread::spawn(move || {
+            let _ = quitting.recv_timeout(Duration::from_secs(1));
+            std::thread::sleep(Duration::from_millis(300));
+            st.allow_drafts();
+            service::hand_draft_logic(&st, "typing more", None, None, None);
+            drop(hold);
+        });
+        quit.send(()).unwrap();
+        let ((), warned) = notrino_app::logfile::warnings_from(|| host.finish_quit());
+        answer.join().unwrap();
+        assert!(warned.iter().all(|w| !w.contains("lost")), "{warned:?}");
+        assert!(r.st.unsaved.lock().unwrap().is_empty());
+        assert!(drafts(&r.st).iter().any(|t| t == "waiting"), "written");
+    }
+
+    /// Quit's flush tries the drafts waiting in memory once more: the drafts folder takes them, so they are written.
+    #[test]
+    fn the_quit_flush_writes_drafts_waiting_in_memory() {
+        let r = compose_rig();
+        let (mut host, _) = host_over(r.st.clone(), Typed::new(&r.ctl));
+        waits(&r.st, "waiting");
+        host.finish_quit();
+        assert!(r.st.unsaved.lock().unwrap().is_empty());
+        assert_eq!(drafts(&r.st).len(), 1);
+    }
+
+    /// What is still only in memory at Quit goes with the process, and the log says so: the drafts waiting there, and the
+    /// text the last hide's dismissal kept nowhere. Never the text itself.
+    #[test]
+    fn quit_says_what_it_loses_and_never_the_text() {
+        let r = compose_rig();
+        let (mut host, _) = host_over(r.st.clone(), Typed::new(&r.ctl));
+        host.ui.fresh_show(Rect { x: 0, y: 0, w: 0, h: 0 }, Rect { x: 0, y: 0, w: 0, h: 0 });
+        host.ui.typed("secret");
+        r.st.refuse_drafts();
+        waits(&r.st, "hidden too");
+        host.ui.hidden();
+        let ((), warned) = notrino_app::logfile::warnings_from(|| host.finish_quit());
+        let lost: Vec<_> = warned.iter().filter(|w| w.contains("lost")).collect();
+        assert_eq!(lost, [
+            "quit with 1 drafts that couldn't be written anywhere: they are lost",
+            "quit with the panel's text that couldn't be written anywhere: it is lost"
+        ]);
+        assert!(warned.iter().all(|w| !w.contains("secret") && !w.contains("hidden too")), "{warned:?}");
+    }
+
+    /// The menu bar's or the Dock's Quit, which bypasses the loop: `app::rest` has `platform::on_terminate` push Quit to
+    /// the queue, which quits at once, and that Quit's flush stores the unsaved compose text.
+    #[test]
+    fn will_terminate_quits_at_once_and_the_quit_flushes_the_draft() {
+        let r = compose_rig();
+        let (host, quits) = host_over(r.st.clone(), Typed::new(&r.ctl));
+        host.ui.typed("keep me");
+        let queue = crate::dispatch::Queue::new(Shell::new(WindowBehavior::Normal), host, |h| h.finish_quit());
+        queue.push(Input::Quit);
+        assert_eq!(quits.get(), 1, "at once");
+        let cur = current_draft(&r.st);
+        assert!(cur.as_deref().is_some_and(|c| c.contains("keep me")), "{cur:?}");
     }
 
     #[test]

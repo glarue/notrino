@@ -1,6 +1,7 @@
 //! The panel: its GPUI window (`open`) and view, the editor in it (`editor`) with its spelling, menu and Markdown styles,
-//! the window's growth (`room`), the trace's frame events, the two seams the shell host drives it through (`ops`), and
-//! the native window on this system (`host`).
+//! what it keeps of the text (`compose_ctl`), the window's growth (`room`), the trace's frame events, the two seams the
+//! shell host drives it through (`ops`), and the native window on this system (`host`).
+pub mod compose_ctl;
 pub mod editor;
 pub mod frames;
 pub mod host;
@@ -21,6 +22,7 @@ use notrino_app::placement::Rect;
 use notrino_app::shell::Input;
 
 use crate::host::PANEL_BASE_H;
+use compose_ctl::ComposeCtl;
 use ops::PanelUi;
 use view::{PanelDeps, PanelView};
 
@@ -84,23 +86,36 @@ pub fn open(cx: &mut App, deps: PanelDeps, raise: Rc<dyn Fn(Input)>) -> Task<gpu
 }
 
 /// `PanelUi` over the window: each call updates the view through an `AsyncApp` handle. The shell host calls it outside
-/// any GPUI update (from the job task's turn); a call that finds the app busy is dropped, with a warning.
+/// any GPUI update (from the job task's turn); a call that finds the app busy, or the window gone, is dropped, with a
+/// warning. What keeps the text is the compose controller's, and it still answers then: with the last text it was
+/// handed.
 pub struct PanelUiHandle {
     cx: AsyncApp,
     window: WindowHandle<Root>,
     view: Entity<PanelView>,
+    ctl: Rc<ComposeCtl>,
 }
 
 impl PanelUiHandle {
     pub fn new(panel: &Panel, cx: &App) -> PanelUiHandle {
-        PanelUiHandle { cx: cx.to_async(), window: panel.window, view: panel.view.clone() }
+        let ctl = panel.view.read(cx).ctl().clone();
+        PanelUiHandle { cx: cx.to_async(), window: panel.window, view: panel.view.clone(), ctl }
     }
 
-    fn update(&self, what: &str, f: impl FnOnce(&mut PanelView, &mut Window, &mut Context<PanelView>)) {
+    fn update<R>(&self, what: &str, f: impl FnOnce(&mut PanelView, &mut Window, &mut Context<PanelView>) -> R) -> Option<R> {
         let (view, mut cx) = (self.view.clone(), self.cx.clone());
-        if let Err(e) = self.window.update(&mut cx, |_, window, cx| view.update(cx, |v, cx| f(v, window, cx))) {
-            log::warn!("panel: {what} didn't reach the view: {e:#}");
+        match self.window.update(&mut cx, |_, window, cx| view.update(cx, |v, cx| f(v, window, cx))) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                log::warn!("panel: {what} didn't reach the view: {e:#}");
+                None
+            }
         }
+    }
+
+    /// The editor's committed text, or the controller's last when the view can't be reached.
+    fn text(&self, what: &str) -> String {
+        self.update(what, |v, _, cx| v.text(cx)).unwrap_or_else(|| self.ctl.compose().text.clone())
     }
 }
 
@@ -120,9 +135,22 @@ impl PanelUi for PanelUiHandle {
         self.update("hidden", |v, window, cx| v.hidden(window, cx));
     }
 
-    /// Nothing is kept yet: a hide drops the text.
+    /// The editor's text is the current draft before the panel lets go of it (`ComposeCtl::release`).
     fn release(&self) -> bool {
-        true
+        let text = self.text("release");
+        self.ctl.release(&text)
+    }
+
+    /// No save of the panel's is out yet.
+    fn land_came_back(&self) {}
+
+    fn flush_drafts(&self) -> usize {
+        let text = self.text("flush_drafts");
+        self.ctl.flush_drafts(&text)
+    }
+
+    fn text_kept_nowhere(&self) -> bool {
+        self.ctl.compose().retained.is_some()
     }
 }
 

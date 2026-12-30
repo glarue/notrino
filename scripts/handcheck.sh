@@ -2,11 +2,10 @@
 # A hand check of the bench build: builds it, makes a throwaway sandbox (scripts/lib/sandbox.sh), seeds 2000 notes into
 # its new, empty notes folder, launches the app there and waits for it to quit; then removes the sandbox.
 #   scripts/handcheck.sh [slint|gpui] [--keep] [--behavior normal|hide_on_click_away|always_on_top]
-#     [--look plain|styled] [--opacity 50..100]
+#     [--opacity 50..100]
 # --behavior rewrites the sandbox settings' window_behavior line (default: the template's normal). The app gets
-# NOTRINO_SANDBOX_HANDCHECK=1, which lets its sandbox guard take hide_on_click_away. --look is how the GPUI app shows
-# Markdown at first (NOTRINO_MD_LOOK; default: styled). --opacity is the panel's, in percent (default: 100, opaque):
-# below 100 the card is see-through, over a blur. --keep leaves the sandbox (notes,
+# NOTRINO_SANDBOX_HANDCHECK=1, which lets its sandbox guard take hide_on_click_away. --opacity is the panel's, in
+# percent (default: 100, opaque): below 100 the card is see-through, over a blur. --keep leaves the sandbox (notes,
 # settings, trace and the app's output) and prints its path. Ctrl+C stops the app and removes the sandbox. Exit 0 when
 # the app quit cleanly, 1 when it didn't, 2 when it never started. Only the owner runs
 # it (docs/notes/bench.md). Test seams, honored only as named (scripts/lib/sandbox.sh): NOTRINO_BENCH_APP,
@@ -20,11 +19,11 @@ NOTES=2000
 say() { echo "handcheck: $*"; }
 usage() {
   echo "usage: scripts/handcheck.sh [slint|gpui] [--keep] [--behavior normal|hide_on_click_away|always_on_top]" >&2
-  echo "         [--look plain|styled] [--opacity 50..100]" >&2
+  echo "         [--opacity 50..100]" >&2
   exit 2
 }
 
-APP=slint KEEP=0 BEHAVIOR="" LOOK="" OPACITY=""
+APP=slint KEEP=0 BEHAVIOR="" OPACITY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --keep) KEEP=1 ;;
@@ -33,11 +32,6 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] || usage
       shift
       case "$1" in normal | hide_on_click_away | always_on_top) BEHAVIOR="$1" ;; *) usage ;; esac
-      ;;
-    --look)
-      [ $# -ge 2 ] || usage
-      shift
-      case "$1" in plain | styled) LOOK="$1" ;; *) usage ;; esac
       ;;
     --opacity)
       [ $# -ge 2 ] || usage
@@ -88,7 +82,6 @@ if [ -n "$OPACITY" ]; then
 fi
 "$HARNESS" seed --root "$S/notes" --notes "$NOTES" || { say "seeding $S/notes failed"; exit 2; }
 SANDBOX_HANDCHECK=1
-SANDBOX_LOOK="$LOOK"
 sandbox_launch "$BIN" || { say "$SANDBOX_WHY"; exit 2; }
 echo "Press Ctrl+Opt+Cmd+J to open the panel. Quit Nōtrino from its menu-bar icon to finish."
 wait "$PID"

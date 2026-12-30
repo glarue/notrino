@@ -192,6 +192,9 @@ mod native {
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+    use windows_sys::Win32::UI::Input::Ime::{
+        ImmGetContext, ImmNotifyIME, ImmReleaseContext, CPS_CANCEL, CPS_COMPLETE, NI_COMPOSITIONSTR, NOTIFY_IME_INDEX,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
@@ -425,6 +428,24 @@ mod native {
                 log::warn!("panel: {what} asked for {asked:?}, Windows applied {applied:?} ({:?} px)", window_rect(self.hwnd));
             }
         }
+
+        /// Tells the window's input context to cancel or complete (`how`) its composition. It may send GPUI's window
+        /// `WM_IME_COMPOSITION` before it returns. One with no composition refuses, at debug; a window with no input
+        /// context (no input method) is let be.
+        fn end_composition(&self, how: NOTIFY_IME_INDEX, what: &str) {
+            // SAFETY: GPUI's live window, on its thread, outside any GPUI update; the context is released before this
+            // returns.
+            unsafe {
+                let ime = ImmGetContext(self.hwnd);
+                if ime.is_null() {
+                    return;
+                }
+                if ImmNotifyIME(ime, NI_COMPOSITIONSTR, how, 0) == 0 {
+                    dlog!("the input method had no composition to {what}");
+                }
+                ImmReleaseContext(self.hwnd, ime);
+            }
+        }
     }
 
     impl PanelOps for PanelHost {
@@ -534,6 +555,17 @@ mod native {
 
         /// No shadow (pick 14).
         fn update_shadow(&self) {}
+
+        /// The input method drops what it composes (`CPS_CANCEL`).
+        fn discard_composition(&self) {
+            self.end_composition(CPS_CANCEL, "cancel");
+        }
+
+        /// GPUI's window commits nothing at a press, as the Mac's view does: the input method commits what it
+        /// composes (`CPS_COMPLETE`), and its result reaches the field as `WM_IME_COMPOSITION`.
+        fn complete_composition(&self) {
+            self.end_composition(CPS_COMPLETE, "complete");
+        }
     }
 }
 

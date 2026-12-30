@@ -406,6 +406,22 @@ impl PanelOps for PanelHost {
     fn update_shadow(&self) {
         self.win.invalidateShadow();
     }
+
+    /// The view's input context drops its marked text (`discardMarkedText`): the input method forgets the composition
+    /// the field has already dropped.
+    fn discard_composition(&self) {
+        // SAFETY: on the main thread. `inputContext` is NSView's (nil for a view that takes no text), and
+        // `discardMarkedText` NSTextInputContext's.
+        unsafe {
+            let cx: Option<Retained<AnyObject>> = objc2::msg_send![&*self.view, inputContext];
+            if let Some(cx) = cx {
+                let _: () = objc2::msg_send![&*cx, discardMarkedText];
+            }
+        }
+    }
+
+    /// GPUI's view commits the composition at every press already.
+    fn complete_composition(&self) {}
 }
 
 #[cfg(test)]

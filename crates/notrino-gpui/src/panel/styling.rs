@@ -1,5 +1,4 @@
-//! Markdown styled as it is typed: the text stays as it is, its marks dimmed. `Look::Plain` styles nothing; the hand
-//! check decides which of the two stays.
+//! Markdown styled as it is typed: the text stays as it is, its marks dimmed.
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -11,24 +10,6 @@ use notrino_app::theme::tokens::Tokens;
 use notrino_core::md::{self, Style, StyleSpan};
 
 use crate::theme::{color, ThemeGlobal};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Look {
-    Styled,
-    Plain,
-}
-
-/// `Plain` when `NOTRINO_MD_LOOK=plain`.
-pub fn look_at_launch() -> Look {
-    look_named(std::env::var("NOTRINO_MD_LOOK").ok().as_deref())
-}
-
-fn look_named(name: Option<&str>) -> Look {
-    match name {
-        Some("plain") => Look::Plain,
-        _ => Look::Styled,
-    }
-}
 
 /// Bytes of a line that are drawn one way. The stretches of a line are in order and don't overlap: the library joins
 /// styles that do, but in no order, so two that set the same thing would take turns.
@@ -171,7 +152,7 @@ mod tests {
     use notrino_core::Appearance;
 
     use super::*;
-    use crate::keys::{self, ToggleLook};
+    use crate::keys;
     use crate::panel::editor::Editor;
     use crate::panel::spelling::Speller;
     use crate::testrig::{commit_text, keys as press, mark_text, open, type_text};
@@ -207,11 +188,6 @@ mod tests {
         cx.run_until_parked();
     }
 
-    fn toggle(cx: &mut VisualTestContext) {
-        cx.dispatch_action(ToggleLook);
-        cx.run_until_parked();
-    }
-
     /// The field's decorations, each with its text.
     fn drawn(editor: &Entity<Editor>, cx: &mut VisualTestContext) -> Vec<(String, HighlightStyle)> {
         let field = editor.read_with(cx, |e, _| e.field().clone());
@@ -234,7 +210,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn styled_marks_bold_code_and_tags_and_plain_marks_nothing(cx: &mut TestAppContext) {
+    fn bold_code_and_tags_are_styled_and_their_marks_dimmed(cx: &mut TestAppContext) {
         let (editor, cx) = rig(cx);
         load(&editor, cx, "a **b** `c` #t");
         let k = cx.update(|_, cx| cx.global::<ThemeGlobal>().tokens);
@@ -252,27 +228,9 @@ mod tests {
         .map(|(t, s)| (t.to_string(), s))
         .to_vec();
         assert_eq!(drawn(&editor, cx), styled);
-        toggle(cx);
-        assert_eq!(drawn(&editor, cx), []);
+        // Typed, too: an edit styles its line.
         type_text(cx, " **d**");
-        assert_eq!(drawn(&editor, cx), [], "nor for an edit");
-        for _ in 0..6 {
-            press(cx, "backspace");
-        }
-        toggle(cx);
-        assert_eq!(drawn(&editor, cx), styled, "back without an edit");
-    }
-
-    #[cfg(any(debug_assertions, feature = "bench"))]
-    #[gpui::test]
-    fn the_look_has_a_key_in_the_builds_checked_by_hand(cx: &mut TestAppContext) {
-        let (editor, cx) = rig(cx);
-        load(&editor, cx, "**b**");
-        for styles in [0, 3] {
-            press(cx, if cfg!(target_os = "macos") { "ctrl-alt-cmd-m" } else { "ctrl-alt-shift-m" });
-            assert_eq!(drawn(&editor, cx).len(), styles);
-        }
-        assert_eq!(editor.read_with(cx, |e, cx| e.text(cx)), "**b**");
+        assert_eq!(drawn(&editor, cx)[styled.len()..], [("**".into(), dim), ("d".into(), bold()), ("**".into(), dim)]);
     }
 
     #[gpui::test]
@@ -417,16 +375,6 @@ mod tests {
         assert_eq!(found[0].1, ink(k.dim));
         assert_eq!(found[3], ("#work".into(), ink(tag_colors(&k).text[tag_hue("work")])));
         assert_eq!(editor.read_with(cx, |e, _| e.styler().made()), made);
-    }
-
-    #[test]
-    fn the_look_at_launch_is_styled_unless_told() {
-        assert_eq!([look_named(None), look_named(Some("styled")), look_named(Some("")), look_named(Some("plain"))], [
-            Look::Styled,
-            Look::Styled,
-            Look::Styled,
-            Look::Plain
-        ]);
     }
 
     #[test]

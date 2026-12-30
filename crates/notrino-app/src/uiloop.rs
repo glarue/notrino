@@ -2,7 +2,7 @@
 //! (`post`), and timers on it (`once`, `timer`). Each app gives its toolkit's; tests turn a `ManualLoop` by hand.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The UI toolkit's event loop, as the shared code uses it.
 pub trait UiLoop: Send + Sync + 'static {
@@ -14,6 +14,11 @@ pub trait UiLoop: Send + Sync + 'static {
     /// only. A loop that stalls past several periods may run the ones it missed each (`ManualLoop` does) or once,
     /// starting the next period then (a toolkit's may): a caller doesn't count firings.
     fn timer(&self, repeat: bool, every: Duration, f: Box<dyn FnMut()>) -> TimerGuard;
+    /// The time the loop's timers count by: the system's, unless the loop keeps its own (a test's, which moves only as
+    /// the test turns it). UI thread only, where the loop keeps its own.
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 /// The event loop as a module that needs it is given it, shared.
@@ -42,7 +47,7 @@ mod manual {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard};
     use std::thread::{self, ThreadId};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// A loop a test turns by hand: its clock moves only by `advance`, which runs the timers due by then and then what
     /// was posted; `run_posted` runs only what was posted. Both run on the thread that made it, as its timers do.
@@ -51,6 +56,8 @@ mod manual {
     pub struct ManualLoop {
         maker: ThreadId,
         id: u64,
+        /// Its time zero, for `now`.
+        start: Instant,
         posted: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
     }
 
@@ -102,7 +109,7 @@ mod manual {
         pub fn new() -> Arc<ManualLoop> {
             let id = IDS.fetch_add(1, Ordering::Relaxed);
             CLOCKS.with(|c| c.borrow_mut().insert(id, Clock::default()));
-            Arc::new(ManualLoop { maker: thread::current().id(), id, posted: Mutex::default() })
+            Arc::new(ManualLoop { maker: thread::current().id(), id, start: Instant::now(), posted: Mutex::default() })
         }
 
         /// This loop, as a module takes it.
@@ -178,6 +185,11 @@ mod manual {
             self.clock(|c| c.add(c.now + every, run));
             TimerGuard::new(guard)
         }
+
+        /// Its time zero, when it was made, plus the time `advance` let pass (inside a timer, the time it was due).
+        fn now(&self) -> Instant {
+            self.start + self.clock(|c| c.now)
+        }
     }
 
     impl Drop for ManualLoop {
@@ -219,6 +231,21 @@ mod tests {
         drop(guard);
         l.advance(Duration::from_secs(5));
         assert_eq!(n.get(), 3);
+    }
+
+    /// A manual loop's clock moves only by `advance`; inside a timer it reads the time the timer was due.
+    #[test]
+    fn a_manual_loops_clock_is_its_own() {
+        let l = ManualLoop::new();
+        let zero = l.now();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(l.now(), zero, "real time doesn't move it");
+        let seen = Rc::new(Cell::new(None));
+        let (s, ui) = (seen.clone(), l.ui());
+        l.ui().once(Duration::from_millis(100), Box::new(move || s.set(Some(ui.now()))));
+        l.advance(Duration::from_millis(250));
+        assert_eq!(seen.get(), Some(zero + Duration::from_millis(100)));
+        assert_eq!(l.now(), zero + Duration::from_millis(250));
     }
 
     #[test]

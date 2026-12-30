@@ -5,7 +5,7 @@ actions!(
     panel,
     [
         Dismiss, QuitApp, RowStart, RowEnd, SelectRowStart, SelectRowEnd, DeleteToRowStart, ItemIndent, ItemOutdent,
-        Bold, Italic, NoKey, IgnoreSpelling, ToggleSpelling, AttachPicture, ToggleLook
+        Bold, Italic, NoKey, IgnoreSpelling, ToggleSpelling, AttachPicture
     ]
 );
 
@@ -59,12 +59,6 @@ pub fn bind_editor(cx: &mut App) {
         KeyBinding::new("tab", ItemIndent, Some(FIELD)),
         KeyBinding::new("shift-tab", ItemOutdent, Some(FIELD)),
     ]);
-    // Markdown styled or plain, for the hand check: ⌃⌥⌘M, Ctrl+Alt+Shift+M off the Mac.
-    #[cfg(any(debug_assertions, feature = "bench"))]
-    {
-        let look = if cfg!(target_os = "macos") { "ctrl-alt-cmd-m" } else { "ctrl-alt-shift-m" };
-        cx.bind_keys([KeyBinding::new(look, ToggleLook, Some(FIELD))]);
-    }
 }
 
 /// How the app writes a key: "⌘↩" on the Mac, "Ctrl+Enter" elsewhere. `spec` is in GPUI's form ("cmd-enter"); "cmd"
@@ -115,7 +109,7 @@ mod tests {
             ("alt-cmd-z", "⌥⌘Z", "Ctrl+Alt+Z"),
             ("cmd-shift-b", "⇧⌘B", "Ctrl+Shift+B"),
             ("cmd-,", "⌘,", "Ctrl+,"),
-            ("ctrl-alt-cmd-m", "⌃⌥⌘M", "Ctrl+Alt+M"),
+            ("ctrl-alt-cmd-j", "⌃⌥⌘J", "Ctrl+Alt+J"),
             ("escape", "Esc", "Esc"),
             ("shift-tab", "⇧⇥", "Shift+Tab"),
             ("cmd-backspace", "⌘⌫", "Ctrl+Backspace"),

@@ -1,9 +1,9 @@
 //! The shared code's event loop (`notrino_app::uiloop`) on GPUI: a hop onto the UI thread through the job channel
-//! (`dispatch::post`), and timers as GPUI foreground tasks.
+//! (`dispatch::post`), timers as GPUI foreground tasks, and GPUI's clock.
 
 use std::cell::RefCell;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::AsyncApp;
 use notrino_app::uiloop::{TimerGuard, Ui, UiLoop};
@@ -60,6 +60,12 @@ impl UiLoop for GpuiLoop {
             }
         });
         TimerGuard::new(task)
+    }
+
+    /// The clock the timers count by: the system's, or a GPUI test's, which moves as the test advances it. The system's
+    /// before `install`.
+    fn now(&self) -> Instant {
+        APP.with(|a| a.borrow().as_ref().map(|a| a.background_executor().now())).unwrap_or_else(Instant::now)
     }
 }
 
@@ -129,5 +135,16 @@ mod tests {
         drop(guard);
         cx.executor().advance_clock(Duration::from_millis(100));
         assert_eq!(n.get(), 3, "stopped");
+    }
+
+    /// The timers' clock: in a test it moves only as the test advances it.
+    #[gpui::test]
+    fn now_is_the_executors_clock(cx: &mut gpui::TestAppContext) {
+        cx.update(install);
+        let zero = ui().now();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(ui().now(), zero);
+        cx.executor().advance_clock(Duration::from_millis(300));
+        assert_eq!(ui().now(), zero + Duration::from_millis(300));
     }
 }

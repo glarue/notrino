@@ -28,9 +28,6 @@ S="" PID="" TRACE="" SANDBOX_WHY=""
 # Set to 1 by scripts/handcheck.sh alone: sandbox_launch then gives the app NOTRINO_SANDBOX_HANDCHECK=1 (the guard
 # lets a hand check use hide_on_click_away). The smoke run and the bench run never set it.
 SANDBOX_HANDCHECK=""
-# How the hand check has the GPUI app show Markdown (handcheck.sh --look): plain or styled, given to the app as
-# NOTRINO_MD_LOOK. Empty: the app's own.
-SANDBOX_LOOK=""
 
 # Whether $1 is a sandbox: non-empty, absolute, strictly below /private/var/folders or /private/tmp, named
 # notrino-bench.*, plain characters, and a folder (not a link) whose resolved path is $1 itself (no ., .. or link in
@@ -104,7 +101,7 @@ sandbox_launch() {
   TRACE="$S/home/Library/Logs/jot-spike/notrino.jsonl"
   (cd "$S" && exec env -i HOME="$S/home" CFFIXED_USER_HOME="$S/home" TMPDIR="$S/tmp" PATH=/usr/bin:/bin \
     NOTRINO_TRACE=1 NOTRINO_SANDBOX="$S" NOTRINO_TRASH_DIR="$S/trash" MallocLargeCache=0 \
-    ${SANDBOX_HANDCHECK:+NOTRINO_SANDBOX_HANDCHECK=1} ${SANDBOX_LOOK:+NOTRINO_MD_LOOK="$SANDBOX_LOOK"} "$bin") \
+    ${SANDBOX_HANDCHECK:+NOTRINO_SANDBOX_HANDCHECK=1} "$bin") \
     </dev/null >"$S/app-output.log" 2>&1 &
   PID=$!
 }

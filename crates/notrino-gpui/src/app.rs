@@ -1,7 +1,8 @@
-//! The app's run: GPUI's event loop, the panel's window and its native host, the shared `Shell` behind the input queue,
-//! the menu-bar icon, the global shortcuts and the updater.
-use std::cell::OnceCell;
-use std::rc::Rc;
+//! The app's run: GPUI's event loop, the panel's window and its native host, what keeps the panel's text (the compose
+//! controller and the draft writer), the shared `Shell` behind the input queue, the menu-bar icon, the global shortcuts
+//! and the updater.
+use std::cell::{OnceCell, RefCell};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use futures::channel::mpsc::UnboundedReceiver;
@@ -16,15 +17,18 @@ use notrino_app::platform::Backdrop;
 use notrino_app::shell::{Input, Shell};
 use notrino_app::toast::Toaster;
 use notrino_app::tray::{self, Tray, TraySwitch};
+use notrino_app::update::ctl::UpdateCtl;
+use notrino_app::update::Status;
 use notrino_app::{platform, trace};
 
 use crate::dispatch::{self, dispatch_later, Job, Queue};
 use crate::host::ShellHost;
+use crate::panel::compose_ctl::{ComposeCtl, Hooks};
 #[cfg(any(windows, test))]
 use crate::panel::host::windows::{stale, Activation};
 use crate::panel::host::PanelHost;
 use crate::panel::ops::{NullPanel, PanelOps, PanelUi};
-use crate::panel::view::PanelDeps;
+use crate::panel::view::{PanelDeps, Redraw};
 use crate::panel::{self, Panel, PanelUiHandle};
 use crate::settings::MotionGlobal;
 use crate::theme::ThemeGlobal;
@@ -80,14 +84,15 @@ struct Kept {
     _tray: Option<Tray>,
     _hotkeys: Rc<HotkeyCtl>,
     _tray_switch: Rc<TraySwitch>,
-    _toaster: Toaster,
+    _toaster: Rc<Toaster>,
     _backdrop: Subscription,
 }
 
 impl Global for Kept {}
 
-/// The panel's GPUI side when its window didn't open: no field to empty or focus.
-struct NoPanelUi;
+/// The panel's GPUI side when its window didn't open: no field to empty or focus, and nothing typed. Quit still gives
+/// the drafts waiting in memory their try.
+struct NoPanelUi(Rc<ComposeCtl>);
 
 impl PanelUi for NoPanelUi {
     fn fresh_show(&self, _: Rect, _: Rect) {}
@@ -97,6 +102,64 @@ impl PanelUi for NoPanelUi {
     fn release(&self) -> bool {
         true
     }
+    fn land_came_back(&self) {}
+    fn flush_drafts(&self) -> usize {
+        self.0.flush_drafts("")
+    }
+    fn text_kept_nowhere(&self) -> bool {
+        self.0.compose().retained.is_some()
+    }
+}
+
+/// Where the compose controller's hooks to the menu-bar icon and the updater lead. `rest` fills it once they exist.
+/// Until then a notice for the icon is dropped (none comes before the panel's first show), the pinned line is kept, to
+/// be pinned once the toaster is made, and there is no ready line.
+#[derive(Default)]
+struct Ends {
+    toaster: RefCell<Option<Rc<Toaster>>>,
+    pinned: RefCell<Option<String>>,
+    update: RefCell<Weak<UpdateCtl>>,
+}
+
+impl Ends {
+    /// The controller's hooks: `redraw` the view's, the rest through here.
+    fn hooks(self: &Rc<Self>, redraw: Rc<dyn Fn()>) -> Hooks {
+        let (icon, pin, hint) = (self.clone(), self.clone(), self.clone());
+        Hooks {
+            redraw,
+            to_icon: Rc::new(move |n| {
+                if let Some(t) = icon.toaster() {
+                    t.show(n);
+                }
+            }),
+            pin: Rc::new(move |line| {
+                *pin.pinned.borrow_mut() = line.map(str::to_owned);
+                if let Some(t) = pin.toaster() {
+                    t.pin(line);
+                }
+            }),
+            ready_hint: Rc::new(move || hint.update.borrow().upgrade().and_then(|u| u.take_ready_hint())),
+        }
+    }
+
+    fn toaster(&self) -> Option<Rc<Toaster>> {
+        self.toaster.borrow().clone()
+    }
+
+    /// The toaster is made: it gets the line pinned so far.
+    fn set_toaster(&self, t: Rc<Toaster>) {
+        let pinned = self.pinned.borrow().clone();
+        if pinned.is_some() {
+            t.pin(pinned.as_deref());
+        }
+        *self.toaster.borrow_mut() = Some(t);
+    }
+}
+
+/// The compose controller, and where its hooks lead (`Ends`), which `rest` fills.
+struct Composing {
+    ctl: Rc<ComposeCtl>,
+    ends: Rc<Ends>,
 }
 
 /// The queue's `push`, once the queue exists: where the panel's view and its native window send their inputs.
@@ -122,7 +185,8 @@ fn install_globals(cx: &mut App, settings: &notrino_core::Settings, motion: Moti
 }
 
 /// The launch, once GPUI's loop runs, in the Slint app's order: the globals the panel reads, the job channel, the
-/// panel's window (the Slint app makes its panel first), then the rest once that window exists (`rest`).
+/// compose controller with the draft writer started (whose reports go to it), the panel's window (the Slint app makes
+/// its panel first), then the rest once that window exists (`rest`).
 fn launch(st: Arc<AppState>, cx: &mut App) {
     gpui_component::init(cx);
     ui_loop::install(cx);
@@ -139,7 +203,14 @@ fn launch(st: Arc<AppState>, cx: &mut App) {
         let p = p.clone();
         dispatch::defer_native(move || send(&p, i));
     });
-    let deps = PanelDeps::new(st.clone(), notrino_core::Settings::default_path(), notrino_app::spell::system());
+    // What keeps the panel's text. Where each autosave the draft writer wrote landed comes back to it; from here on the
+    // writer writes on its own thread.
+    let (ends, redraw) = (Rc::new(Ends::default()), Redraw::default());
+    let ctl = ComposeCtl::new(st.clone(), ui_loop::ui(), ends.hooks(redraw.hook()));
+    st.draft_writer.set_report(ctl.draft_report());
+    st.draft_writer.start(&st);
+    let compose = Composing { ctl: ctl.clone(), ends };
+    let deps = PanelDeps::new(st.clone(), ctl, redraw, notrino_core::Settings::default_path(), notrino_app::spell::system());
     // GPUI opens the window on the loop's next turn; its native host and the rest follow once it exists. Without a
     // panel (or a native host for it) the rest is built all the same, over no window, so the menu-bar icon and Quit
     // still work.
@@ -163,9 +234,12 @@ fn launch(st: Arc<AppState>, cx: &mut App) {
                     log::error!("the panel won't grow with its text: {e:#}");
                 }
                 let ui = PanelUiHandle::new(&p, cx);
-                rest(st, settings, native, ui, rx, push, cx);
+                rest(st, native, ui, rx, push, compose, cx);
             }
-            _ => rest(st, settings, Rc::new(NullPanel::default()), NoPanelUi, rx, push, cx),
+            _ => {
+                let ui = NoPanelUi(compose.ctl.clone());
+                rest(st, Rc::new(NullPanel::default()), ui, rx, push, compose, cx)
+            }
         })
     })
     .detach();
@@ -276,18 +350,19 @@ fn follow_backdrop<P: PanelOps + 'static>(native: Rc<P>, cx: &mut App) -> Subscr
     cx.observe_global::<ThemeGlobal>(set)
 }
 
-/// The launch once the panel's window exists (or failed to open): the updater, the card's backdrop, the queue over the
-/// shell host and the job task, the terminate and reopen observers, the menu-bar icon, the shortcuts, the toaster and its
-/// notices, then `ready`.
+/// The launch once the panel's window exists (or failed to open): the updater, whose ready line the panel's footer
+/// shows once, the card's backdrop, the queue over the shell host and the job task, the terminate and reopen observers,
+/// the menu-bar icon, the shortcuts, the toaster and its notices (the compose controller's among them), then `ready`.
 fn rest<P: PanelOps + 'static, U: PanelUi + 'static>(
     st: Arc<AppState>,
-    settings: notrino_core::Settings,
     native: Rc<P>,
     ui: U,
     rx: UnboundedReceiver<Job>,
     push: Push,
+    compose: Composing,
     cx: &mut App,
 ) {
+    let settings = st.settings.get();
     // The global shortcuts, registered once the tray is built; their manager lives in `Kept`: dropping it unregisters
     // them.
     let hotkeys = HotkeyCtl::new();
@@ -295,6 +370,14 @@ fn rest<P: PanelOps + 'static, U: PanelUi + 'static>(
     let tray_switch = TraySwitch::new();
     // The updater, its first look a minute from now. (The menu-bar menu follows it once the tray is built.)
     let update = notrino_app::update::ctl::for_app(&st, VERSION, ui_loop::ui(), || dispatch_later(Input::Quit));
+    // The first show after an update is ready says so in the footer, once; the line ends once the update isn't ready.
+    *compose.ends.update.borrow_mut() = Rc::downgrade(&update);
+    let c = Rc::downgrade(&compose.ctl);
+    update.on_change(move |s| {
+        if let (false, Some(c)) = (matches!(s, Status::Ready(_)), c.upgrade()) {
+            c.end_ready_hint();
+        }
+    });
     update.start();
     // The Shell behind the input queue, over the shell host. GPUI quits on the job task's next turn: Quit may be
     // handled inside a GPUI update, where the app is borrowed.
@@ -350,7 +433,9 @@ fn rest<P: PanelOps + 'static, U: PanelUi + 'static>(
     tray_switch.sync_unattached(&settings, st.forces_icon());
     // A degraded toast holds a switched-off icon on until it ends. (A plain save's pulse comes with the panel.)
     let ts = tray_switch.clone();
-    let toaster = Toaster::new(icon, Rc::new(move |on| ts.hold(on)), None, ui_loop::ui());
+    let toaster = Rc::new(Toaster::new(icon, Rc::new(move |on| ts.hold(on)), None, ui_loop::ui()));
+    // The panel's notices while it is hidden, and the drafts waiting in memory, pinned.
+    compose.ends.set_toaster(toaster.clone());
     if let Some(wanted) = st.unavailable_root.as_deref() {
         toaster.show(&Notice::Degraded(notrino_app::folder::toast(wanted, st.store.root(), notrino_core::places::home_dir().as_deref())));
     } else if st.settings_unreadable {
@@ -418,6 +503,56 @@ mod tests {
             assert_eq!(gpui_component::Theme::global(cx).foreground, crate::theme::color(fg), "the library's too");
             assert_eq!(cx.global::<MotionGlobal>().0, motion);
         });
+    }
+
+    /// A toaster over a switched-off icon switch, on `ml`, and what the switch's sink heard.
+    fn toaster_on(ml: &Arc<notrino_app::uiloop::ManualLoop>) -> (Rc<Toaster>, Rc<RefCell<Vec<bool>>>) {
+        let (tray, log) = (TraySwitch::new(), Rc::new(RefCell::new(vec![])));
+        let l = log.clone();
+        tray.set_sink(move |on| l.borrow_mut().push(on));
+        tray.sync_unattached(&notrino_core::Settings { menu_bar_icon: false, ..Default::default() }, false);
+        let t = tray.clone();
+        (Rc::new(Toaster::new(None, Rc::new(move |on| t.hold(on)), None, ml.ui())), log)
+    }
+
+    /// A pinned line holds the icon on and stays under toasts: each toast shows over it, and it comes back when the toast
+    /// ends; only unpinning lets the icon go.
+    #[test]
+    fn a_pinned_line_outlasts_toasts_and_holds_the_icon() {
+        use std::time::Duration;
+        let ml = notrino_app::uiloop::ManualLoop::new();
+        let (toaster, log) = toaster_on(&ml);
+        toaster.pin(Some("waiting"));
+        assert_eq!((log.borrow().clone(), toaster.text().as_deref()), (vec![false, true], Some("waiting")));
+        toaster.show(&Notice::Degraded("Screenshot failed · the note saves without it".into()));
+        assert_eq!(toaster.text().as_deref(), Some("Screenshot failed · the note saves without it"));
+        ml.advance(Duration::from_millis(4100));
+        assert_eq!((log.borrow().clone(), toaster.text().as_deref()), (vec![false, true], Some("waiting")), "back under it, still held");
+        toaster.show(&Notice::Success("Saved".into()));
+        toaster.pin(None);
+        assert_eq!((log.borrow().clone(), toaster.text().as_deref()), (vec![false, true], Some("Saved")), "a toast that showed held keeps the icon until it ends");
+        ml.advance(Duration::from_millis(1300));
+        assert_eq!((log.borrow().clone(), toaster.text()), (vec![false, true, false], None));
+    }
+
+    /// The compose controller's hooks before `rest` made the toaster: a notice for the icon is dropped, the pinned line
+    /// waits and is pinned once the toaster is made; after, both reach it. No updater, no ready line.
+    #[test]
+    fn the_compose_hooks_reach_the_toaster_once_it_is_made() {
+        let ml = notrino_app::uiloop::ManualLoop::new();
+        let ends = Rc::new(Ends::default());
+        let hooks = ends.hooks(Rc::new(|| {}));
+        (hooks.to_icon)(&Notice::Degraded("too early".into()));
+        (hooks.pin)(Some("waiting"));
+        assert_eq!((hooks.ready_hint)(), None);
+        let (toaster, _) = toaster_on(&ml);
+        ends.set_toaster(toaster.clone());
+        assert_eq!(toaster.text().as_deref(), Some("waiting"));
+        (hooks.to_icon)(&Notice::Degraded("on the icon".into()));
+        assert_eq!(toaster.text().as_deref(), Some("on the icon"));
+        (hooks.pin)(None);
+        ml.advance(std::time::Duration::from_secs(5));
+        assert_eq!(toaster.text(), None);
     }
 
     struct Blank;

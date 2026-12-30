@@ -1,10 +1,13 @@
 //! The panel's view: the card at the window's bottom, with the editor and the footer. Its inputs go to the shell through
-//! `raise`. The card is as tall as `Room` lets it be, and the view tells the room what its text wants.
+//! `raise`. The card is as tall as `Room` lets it be, and the view tells the room what its text wants. What is typed
+//! goes to the compose controller (`ComposeCtl`), which keeps it.
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{canvas, div, prelude::*, px, App, Context, Div, Entity, FocusHandle, Focusable, Role, Subscription, Window};
+use gpui::{canvas, div, prelude::*, px, App, Context, Div, Entity, FocusHandle, Focusable, MouseDownEvent, Role};
+use gpui::{Subscription, Window};
 use notrino_app::appstate::AppState;
 use notrino_app::placement::Rect;
 use notrino_app::settings::store::{Apply, SettingsStore};
@@ -13,12 +16,14 @@ use notrino_app::spell::SpellChecker;
 use notrino_app::theme::tokens::Tokens;
 use notrino_core::Settings;
 
+use super::compose_ctl::ComposeCtl;
 use super::editor::{Editor, EditorEvent};
 use super::frames::{self, Frames};
 use super::ops::{NullPanel, PanelOps};
 use super::room::{Room, CHROME_H, EDITOR_MAX, EDITOR_MIN, FOOTER_H, PAD, PAD_TOP};
 use super::spelling::Speller;
 use super::{CARD_RADIUS, PANEL_W};
+use crate::dispatch::defer_native;
 use crate::fonts::Fonts;
 use crate::keys::{self, Dismiss, QuitApp, ToggleSpelling};
 use crate::settings::{MotionGlobal, SettingsGlobal};
@@ -34,13 +39,16 @@ const FOOTER_GAP: f32 = 6.0;
 /// edit, which it keeps.
 pub struct PanelDeps {
     st: Arc<AppState>,
+    ctl: Rc<ComposeCtl>,
+    redraw: Redraw,
     settings: SettingsStore,
     speller: Rc<Speller>,
 }
 
 impl PanelDeps {
-    /// `settings_path` is where `st`'s settings came from and go. Spelling is on when they say so.
-    pub fn new(st: Arc<AppState>, settings_path: PathBuf, checker: Box<dyn SpellChecker>) -> PanelDeps {
+    /// `ctl` keeps what is typed, and its redraw hook is `redraw`'s. `settings_path` is where `st`'s settings came from
+    /// and go. Spelling is on when they say so.
+    pub fn new(st: Arc<AppState>, ctl: Rc<ComposeCtl>, redraw: Redraw, settings_path: PathBuf, checker: Box<dyn SpellChecker>) -> PanelDeps {
         /// The panel hands a change on itself.
         struct Panel;
         impl Apply for Panel {
@@ -48,7 +56,32 @@ impl PanelDeps {
         }
         let now = st.settings.get();
         let speller = Speller::new(checker, now.spell_check);
-        PanelDeps { settings: SettingsStore::new(now, settings_path, Box::new(Panel)), st, speller }
+        PanelDeps { settings: SettingsStore::new(now, settings_path, Box::new(Panel)), st, ctl, redraw, speller }
+    }
+}
+
+/// The view's end of the compose controller's redraw hook (`Hooks::redraw`), which the view fills as it is made. Until
+/// then a redraw does nothing.
+#[derive(Clone, Default)]
+pub struct Redraw(Rc<RefCell<Option<Draw>>>);
+
+/// What the view does at a redraw (`PanelView::redraw_hook`).
+type Draw = Rc<dyn Fn()>;
+
+impl Redraw {
+    /// The hook to give the controller.
+    pub fn hook(&self) -> Rc<dyn Fn()> {
+        let slot = self.0.clone();
+        Rc::new(move || {
+            let f = slot.borrow().clone();
+            if let Some(f) = f {
+                f();
+            }
+        })
+    }
+
+    fn set(&self, f: Rc<dyn Fn()>) {
+        *self.0.borrow_mut() = Some(f);
     }
 }
 
@@ -60,6 +93,8 @@ pub struct PanelView {
     /// The card's own focus: with the keyboard in nothing the card holds, its keys (Esc, Quit) still work.
     focus: FocusHandle,
     room: Rc<Room>,
+    /// The panel's native window (`set_ops`): the room's, and the input method's.
+    ops: Rc<dyn PanelOps>,
     frames: Rc<Frames>,
     _subscriptions: Vec<Subscription>,
 }
@@ -89,13 +124,47 @@ impl PanelView {
                 this.editor.update(cx, |e, cx| e.set_spelling(on, cx));
             }),
         ];
-        let room = Self::room_over(Rc::new(NullPanel::default()), window, cx);
-        PanelView { raise, deps, editor, focus: cx.focus_handle(), room, frames: Rc::default(), _subscriptions }
+        deps.redraw.set(Self::redraw_hook(window, cx));
+        let ops: Rc<dyn PanelOps> = Rc::new(NullPanel::default());
+        let room = Self::room_over(ops.clone(), window, cx);
+        PanelView { raise, deps, editor, focus: cx.focus_handle(), room, ops, frames: Rc::default(), _subscriptions }
     }
 
     /// The panel's native window, which grows and shrinks with the card.
     pub fn set_ops(&mut self, ops: Rc<dyn PanelOps>, window: &Window, cx: &mut Context<Self>) {
-        self.room = Self::room_over(ops, window, cx);
+        self.room = Self::room_over(ops.clone(), window, cx);
+        self.ops = ops;
+    }
+
+    /// The controller's redraw: the view draws again and takes the text it has for the editor (`redrawn`), on a task of
+    /// its own, since the controller may ask inside the view's own update. Once however many ask before it runs.
+    fn redraw_hook(window: &Window, cx: &Context<Self>) -> Rc<dyn Fn()> {
+        let (view, handle, app) = (cx.weak_entity(), window.window_handle(), cx.to_async());
+        let due = Rc::new(Cell::new(false));
+        Rc::new(move || {
+            if due.replace(true) {
+                return;
+            }
+            let (view, due) = (view.clone(), due.clone());
+            app.spawn(async move |cx| {
+                due.set(false);
+                let _ = handle.update(cx, |_, window, cx| view.update(cx, |v, cx| v.redrawn(window, cx)));
+            })
+            .detach();
+        })
+    }
+
+    fn redrawn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.deps.ctl.take_load() {
+            self.editor.update(cx, |e, cx| e.load(&text, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// The editor takes what the controller has for it: a text, or blank.
+    fn load_from_ctl(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.deps.ctl.take_load();
+        self.editor.update(cx, |e, cx| e.load(text.as_deref().unwrap_or_default(), window, cx));
     }
 
     fn room_over(ops: Rc<dyn PanelOps>, window: &Window, cx: &Context<Self>) -> Rc<Room> {
@@ -120,15 +189,20 @@ impl PanelView {
         &self.deps.st
     }
 
+    pub fn ctl(&self) -> &Rc<ComposeCtl> {
+        &self.deps.ctl
+    }
+
     /// Kept for the view's life (the window's): `panel::open` keeps the system light/dark observer here.
     pub(super) fn keep(&mut self, s: Subscription) {
         self._subscriptions.push(s);
     }
 
-    /// A new show, on `card`: blank, at rest.
+    /// A new show, on `card`, at rest: blank, or with the text a dismissal the drafts folder refused kept.
     pub fn fresh_show(&mut self, card: Rect, work: Rect, window: &mut Window, cx: &mut Context<Self>) {
         self.room.shown(card, work);
-        self.editor.update(cx, |e, cx| e.clear(window, cx));
+        self.deps.ctl.fresh_show();
+        self.load_from_ctl(window, cx);
         self.frames.new_show();
         cx.notify();
     }
@@ -139,10 +213,21 @@ impl PanelView {
         self.note_focus(window, cx);
     }
 
-    /// The window is gone.
+    /// The window is gone: what is being composed goes, and the committed text is kept as a dismissed draft
+    /// (`ComposeCtl::hidden`). The editor is left blank, or with the text the drafts folder refused.
     pub fn hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.room.hidden();
-        self.editor.update(cx, |e, cx| e.clear(window, cx));
+        let text = self.editor.update(cx, |e, cx| {
+            e.drop_composition(window, cx);
+            e.text(cx)
+        });
+        self.deps.ctl.hidden(&text);
+        self.load_from_ctl(window, cx);
+    }
+
+    /// The committed text: what a hide keeps, and what Quit writes.
+    pub fn text(&self, cx: &App) -> String {
+        self.editor.read(cx).text(cx)
     }
 
     /// `focused`, once per show, when the window is active and the field has GPUI's focus; then a frame for `frame`.
@@ -155,9 +240,30 @@ impl PanelView {
 
     fn on_editor(&mut self, editor: &Entity<Editor>, ev: &EditorEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
-            EditorEvent::Edited if frames::on() => self.frames.edited(&editor.read(cx).text(cx)),
+            EditorEvent::Edited => {
+                let text = editor.read(cx).text(cx);
+                if frames::on() {
+                    self.frames.edited(&text);
+                }
+                self.deps.ctl.edited(&text);
+            }
             EditorEvent::Focused => self.note_focus(window, cx),
+            // The input method drops it too, once this update is over.
+            EditorEvent::CompositionCanceled => {
+                let ops = self.ops.clone();
+                defer_native(move || ops.discard_composition());
+            }
             _ => {}
+        }
+    }
+
+    /// Any press in the card, after the editor heard it if it was in the editor. One outside the field commits
+    /// what is being composed, as on the Mac.
+    fn pressed(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        let editor = self.editor.read(cx);
+        if editor.is_composing() && editor.pressed_at() != Some(ev.position) {
+            let ops = self.ops.clone();
+            defer_native(move || ops.complete_composition());
         }
     }
 
@@ -234,7 +340,10 @@ impl Render for PanelView {
             .key_context(keys::PANEL)
             .track_focus(&self.focus)
             // A press on the card leaves the keyboard where it is: GPUI would give it to the card.
-            .on_any_mouse_down(|_, window, _| window.prevent_default())
+            .on_any_mouse_down(cx.listener(|this, ev, window, cx| {
+                window.prevent_default();
+                this.pressed(ev, cx);
+            }))
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::toggle_spelling))
@@ -261,6 +370,8 @@ impl Render for PanelView {
 pub(crate) mod tests {
     use super::*;
     use crate::dispatch::run_deferred;
+    use crate::panel::compose_ctl::tests::{current_draft, drafts};
+    use crate::panel::compose_ctl::Hooks;
     use crate::panel::ops::FakePanel;
     use crate::testrig::{self, by_role, click, commit_text, find, keys, mark_text, next_frame, type_text};
     use gpui::{Bounds, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext};
@@ -273,14 +384,18 @@ pub(crate) mod tests {
 
     type Raised = Rc<RefCell<Vec<Input>>>;
 
-    /// An app state with `settings` over an empty notes folder, and its settings file beside the folder.
+    /// An app state with `settings` over an empty notes folder, and its settings file beside the folder; a compose
+    /// controller on GPUI's loop (the rig installs it), its draft writer inline, with nowhere to send a notice.
     pub(crate) fn deps(settings: Settings, checker: Box<dyn SpellChecker>) -> (tempfile::TempDir, PanelDeps) {
         let dir = tempfile::tempdir().expect("a temporary folder");
         let root = dir.path().join("notes");
         std::fs::create_dir(&root).expect("a notes folder");
-        let st = AppState::open(Settings { root, ..settings }).expect("the app state");
+        let st = Arc::new(AppState::open(Settings { root, ..settings }).expect("the app state"));
+        let redraw = Redraw::default();
+        let hooks = Hooks { redraw: redraw.hook(), to_icon: Rc::new(|_| {}), pin: Rc::new(|_| {}), ready_hint: Rc::new(|| None) };
+        let ctl = ComposeCtl::new(st.clone(), crate::ui_loop::ui(), hooks);
         let file = dir.path().join("settings.toml");
-        (dir, PanelDeps::new(Arc::new(st), file, checker))
+        (dir, PanelDeps::new(st, ctl, redraw, file, checker))
     }
 
     const CARD: Rect = Rect { x: 100, y: 500, w: 640, h: 240 };
@@ -441,6 +556,83 @@ pub(crate) mod tests {
         cx.update(|window, cx| view.update(cx, |v, cx| v.hidden(window, cx)));
         cx.run_until_parked();
         assert_eq!(f.read_with(cx, |f, _| (f.text().to_string(), f.is_composing())), (String::new(), false));
+    }
+
+    /// What the input method composes is the system's until it commits: a hide keeps the text typed before it, as a
+    /// dismissed draft.
+    #[gpui::test]
+    fn a_hide_mid_composition_keeps_only_the_committed_text(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        type_text(cx, "ab");
+        let f = field(&view, cx);
+        mark_text(cx, &f, "にほ");
+        cx.update(|window, cx| view.update(cx, |v, cx| v.hidden(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| drafts(v.state())), ["ab"]);
+        show(&view, cx);
+        assert_eq!(f.read_with(cx, |f, _| (f.text().to_string(), f.is_composing())), (String::new(), false));
+    }
+
+    #[gpui::test]
+    fn a_composition_is_never_autosaved(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        type_text(cx, "ab");
+        let f = field(&view, cx);
+        mark_text(cx, &f, "にほ");
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| current_draft(v.state())).as_deref(), Some("ab"));
+    }
+
+    /// How many times `ops` was asked `call`.
+    fn asked(ops: &FakePanel, call: &str) -> usize {
+        ops.calls().iter().filter(|c| *c == call).count()
+    }
+
+    /// Esc or ⌘Z that cancel a composition have the input method drop it too, once the key's update is over.
+    #[gpui::test]
+    fn a_composition_esc_or_undo_cancel_is_dropped_by_the_input_method_too(cx: &mut TestAppContext) {
+        let (view, ops, cx) = panel_in_a_window(cx);
+        let f = field(&view, cx);
+        mark_text(cx, &f, "にほ");
+        keys(cx, "escape");
+        assert_eq!(asked(&ops, "discard_composition"), 0, "not inside the update");
+        run_deferred();
+        assert_eq!(asked(&ops, "discard_composition"), 1);
+        mark_text(cx, &f, "に");
+        keys(cx, "secondary-z");
+        run_deferred();
+        assert_eq!(asked(&ops, "discard_composition"), 2);
+        keys(cx, "escape");
+        run_deferred();
+        assert_eq!(asked(&ops, "discard_composition"), 2, "nothing composed");
+    }
+
+    /// A press in the card outside the field has the input method commit what it composes (GPUI's Mac view does
+    /// it at every press; the Windows window doesn't). One in the field, or with nothing composed, asks nothing.
+    #[gpui::test]
+    fn a_press_outside_the_field_completes_a_composition(cx: &mut TestAppContext) {
+        let (view, ops, cx) = panel_in_a_window(cx);
+        let f = field(&view, cx);
+        let bottom = cx.update(|window, _| window.viewport_size().height);
+        let (padding, in_field) = (gpui::point(px(5.), bottom - px(120.)), gpui::point(px(100.), bottom - px(200.)));
+        let press = |cx: &mut VisualTestContext, at| {
+            cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+            run_deferred();
+        };
+        press(cx, padding);
+        assert_eq!(asked(&ops, "complete_composition"), 0, "nothing composed");
+        mark_text(cx, &f, "にほ");
+        press(cx, in_field);
+        assert_eq!(asked(&ops, "complete_composition"), 0, "in the field");
+        mark_text(cx, &f, "にほ");
+        cx.simulate_mouse_down(padding, MouseButton::Left, Modifiers::none());
+        assert_eq!(asked(&ops, "complete_composition"), 0, "not inside the update");
+        run_deferred();
+        assert_eq!(asked(&ops, "complete_composition"), 1);
     }
 
     // --- keys

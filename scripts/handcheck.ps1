@@ -2,7 +2,7 @@
 # (from this script's folder), starts -Exe there and waits for it to quit, then removes the sandbox (-Keep leaves it and
 # prints its path).
 #   powershell -ExecutionPolicy Bypass -File handcheck.ps1 -Exe <the bench build's notrino-gpui.exe> [-Notes 2000] [-Keep]
-#       [-Behavior normal|hide_on_click_away|always_on_top] [-Look styled|plain] [-Bench [-Rounds 3] [-Cycles 20]]
+#       [-Behavior normal|hide_on_click_away|always_on_top] [-Bench [-Rounds 3] [-Cycles 20]]
 # The sandbox is <LocalAppData>\Temp\notrino-bench.<random>, LocalAppData being the system's known folder (whatever
 # TEMP, TMP or LOCALAPPDATA say): the bench build's guard takes a sandbox only there. It holds
 # home\AppData\Roaming\Notrino\settings.toml (no shortcut, no capture, the notes root inside), tmp, trash and notes.
@@ -10,7 +10,6 @@
 # -Behavior is the settings' window_behavior for the hand check (default hide_on_click_away, Windows' default; the app
 # gets NOTRINO_SANDBOX_HANDCHECK=1, which lets its sandbox guard take that value). -Bench ignores it: it is unattended,
 # runs with normal and never sets the opt-in.
-# -Look is how the app shows Markdown at first (NOTRINO_MD_LOOK), for the hand check alone.
 # When the app has quit, its exit code is printed; it goes to the results file too.
 # -Bench replaces the wait: per round, in a fresh sandbox, it starts -Exe, runs notrino-bench.exe on that pid (-Cycles
 # show, type and hide cycles, then the idle windows), stops that pid and removes the sandbox; then notrino-bench.exe
@@ -28,7 +27,6 @@ param(
     [ValidateRange(0, 1000000)][int]$Notes = 2000,
     [switch]$Keep,
     [ValidateSet('hide_on_click_away', 'normal', 'always_on_top')][string]$Behavior = 'hide_on_click_away',
-    [ValidateSet('styled', 'plain')][string]$Look = 'styled',
     [switch]$Bench,
     [ValidateRange(1, 100)][int]$Rounds = 3,
     [ValidateRange(1, 1000)][int]$Cycles = 20
@@ -131,7 +129,7 @@ function Initialize-Notes($sb) {
 }
 
 # Starts -Exe in the sandbox with only the sandbox's env changed, for that process alone. $HandCheck adds the guard's
-# opt-in for hide_on_click_away, and -Look; the unattended bench run never sets them.
+# opt-in for hide_on_click_away; the unattended bench run never sets it.
 function Start-App($sb, [bool]$HandCheck) {
     $script:Capture = $null
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -146,10 +144,7 @@ function Start-App($sb, [bool]$HandCheck) {
         NOTRINO_SANDBOX   = $sb.S
         NOTRINO_TRASH_DIR = $sb.Trash
     }
-    if ($HandCheck) {
-        $vars['NOTRINO_SANDBOX_HANDCHECK'] = '1'
-        $vars['NOTRINO_MD_LOOK'] = $Look
-    }
+    if ($HandCheck) { $vars['NOTRINO_SANDBOX_HANDCHECK'] = '1' }
     foreach ($k in $vars.Keys) { $psi.EnvironmentVariables[$k] = $vars[$k] }
     # The app's output goes to two files in the sandbox, copied by .NET tasks while it runs (no script block, so no
     # event needs this script's thread); Add-AppOutput appends them to the results file.

@@ -18,9 +18,9 @@ use notrino_app::panel::textkeys::{indent_item, row_span};
 use super::frames;
 use super::menu;
 use super::spelling::{self, Hook, Speller};
-use super::styling::{self, Look, Styler};
+use super::styling::{self, Styler};
 use crate::fonts::Fonts;
-use crate::keys::{Bold, DeleteToRowStart, IgnoreSpelling, ItemIndent, ItemOutdent, Italic, NoKey, ToggleLook};
+use crate::keys::{Bold, DeleteToRowStart, IgnoreSpelling, ItemIndent, ItemOutdent, Italic, NoKey};
 use crate::keys::{RowEnd, RowStart, SelectRowEnd, SelectRowStart};
 use crate::theme::{ThemeGlobal, FONT_PX};
 
@@ -42,6 +42,9 @@ pub enum EditorEvent {
     Moved,
     Focused,
     Blurred,
+    /// Esc or Undo canceled what an input method was composing: the field has dropped it, and the input method still
+    /// holds it.
+    CompositionCanceled,
 }
 
 /// The field as `Editor::look` last found it.
@@ -62,12 +65,13 @@ pub struct Editor {
     told: Rope,
     speller: Rc<Speller>,
     styler: Styler,
-    md_look: Look,
     /// The text has changed since the styles were set, or was replaced by the same: they moved with it, those of what
     /// went are gone, and what replaced a styled text has its styles.
     unstyled: bool,
     /// Where the right button was last pressed, in the window.
     right_click: Point<Pixels>,
+    /// Where any button was last pressed in the editor, in the window (`pressed_at`).
+    press: Option<Point<Pixels>>,
     /// The misspelled word the menu was last opened on, and where it was.
     offered: Option<(Range<usize>, SharedString)>,
     height: Pixels,
@@ -121,9 +125,9 @@ impl Editor {
             told: Rope::default(),
             speller,
             styler: Styler::default(),
-            md_look: styling::look_at_launch(),
             unstyled: false,
             right_click: Point::default(),
+            press: None,
             offered: None,
             height: px((FONT_PX * LINE_HEIGHT).round() + 2. * INSET_Y),
             #[cfg(test)]
@@ -183,16 +187,13 @@ impl Editor {
     /// the text when the next one comes; and only then can the caret's row be told.
     fn restyle(&mut self, reveal: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.unstyled = self.is_composing();
-        let mut styles = Vec::new();
-        if self.md_look == Look::Styled {
-            let (text, hold) = (self.field.read(cx).text().to_string(), self.composing());
-            styles = self.styler.decorations(&text, hold.clone(), cx.global::<ThemeGlobal>());
-            if let Some(hold) = hold {
-                let held = styling::lines_of(&text, &hold);
-                let old = self.field.read(cx).decorations().iter();
-                styles.extend(old.filter(|d| d.range.start < held.end && held.start < d.range.end).cloned());
-                styles.sort_by_key(|d| d.range.start);
-            }
+        let (text, hold) = (self.field.read(cx).text().to_string(), self.composing());
+        let mut styles = self.styler.decorations(&text, hold.clone(), cx.global::<ThemeGlobal>());
+        if let Some(hold) = hold {
+            let held = styling::lines_of(&text, &hold);
+            let old = self.field.read(cx).decorations().iter();
+            styles.extend(old.filter(|d| d.range.start < held.end && held.start < d.range.end).cloned());
+            styles.sort_by_key(|d| d.range.start);
         }
         let rewraps = styling::fonts(self.field.read(cx).decorations()) != styling::fonts(&styles);
         self.field.update(cx, |f, cx| f.set_decorations(styles, cx));
@@ -241,6 +242,12 @@ impl Editor {
             return self.seen.text.to_string();
         }
         self.field.read(cx).text().to_string()
+    }
+
+    /// Where the last press in the editor was, in the window: a handler further out, which hears the same press after
+    /// it, tells by it whether that press was in the editor.
+    pub fn pressed_at(&self) -> Option<Point<Pixels>> {
+        self.press
     }
 
     /// Whether an input method is composing.
@@ -514,6 +521,7 @@ impl Editor {
             cx.stop_propagation();
             self.cancel_composition(window, cx);
             self.note(window, cx);
+            cx.emit(EditorEvent::CompositionCanceled);
         }
     }
 
@@ -526,6 +534,7 @@ impl Editor {
             if self.seen.text == self.told {
                 cx.stop_propagation();
             }
+            cx.emit(EditorEvent::CompositionCanceled);
         }
     }
 
@@ -580,14 +589,10 @@ impl Editor {
         }
     }
 
-    fn toggle_look(&mut self, _: &ToggleLook, window: &mut Window, cx: &mut Context<Self>) {
-        self.md_look = if self.md_look == Look::Styled { Look::Plain } else { Look::Styled };
-        self.restyle(false, window, cx);
-    }
-
     /// Every press in the editor, before the field sees it. One with Alt held would add a cursor, and a drag from it a
     /// block of them: it only places the caret.
     fn pressed(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.press = Some(ev.position);
         if ev.button == MouseButton::Right {
             self.right_click = ev.position;
         }
@@ -643,7 +648,6 @@ impl Render for Editor {
                 e.wrap("*", window, cx);
             }))
             .on_action(cx.listener(Self::ignore_spelling))
-            .on_action(cx.listener(Self::toggle_look))
             .on_action(|_: &NoKey, _, _| {})
             .child(
                 div().absolute().left(-past_x).right_0().top(-past_y).bottom(-past_y).child(
@@ -1106,6 +1110,22 @@ mod tests {
         r.mark("に");
         press(r.cx, "escape");
         assert_eq!((r.text().as_str(), r.edits()), ("a  b", 1));
+    }
+
+    /// Esc and Undo say when they cancel a composition (the input method still holds it), and only then.
+    #[gpui::test]
+    fn esc_and_undo_tell_when_they_cancel_a_composition(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        let canceled = |r: &mut Rig| r.events().iter().filter(|e| **e == EditorEvent::CompositionCanceled).count();
+        r.start("ab", 2..2);
+        r.mark("にほ");
+        press(r.cx, "escape");
+        r.mark("に");
+        r.undo();
+        assert_eq!(canceled(&mut r), 2);
+        press(r.cx, "escape");
+        r.undo();
+        assert_eq!(canceled(&mut r), 2, "nothing composed");
     }
 
     /// The library's own Undo leaves what was composed for a Redo to bring back as if typed.
