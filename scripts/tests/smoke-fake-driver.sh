@@ -6,7 +6,7 @@
 # the real driver's posts, its type, key and press reset it, then write $SMOKE_POST_STAMP when that is set. Its labels
 # are the panel's window, then the fake app's `ui.<pid>` lines (Save and Close when there is none), then the editor:
 # a text area holding `buffer.<pid>` (FAKE_NO_FIELD_TEXT: an empty one, as if the text never reached the tree), which
-# value prints.
+# value and editor print. input-source reads and switches the keyboard in `source`, which the fake app reads too.
 CTL="$(cd "$(dirname "$0")" && pwd -P)"
 [ -f "$CTL/driver.ctl" ] && . "$CTL/driver.ctl"
 echo "$*" >>"$CTL/driver.log"
@@ -72,6 +72,22 @@ case "$cmd" in
     fi
     cat "$CTL/buffer.$1" 2>/dev/null
     echo
+    ;;
+  editor)
+    # The panel's text area, read as value reads the focused element: 10 with FAKE_VALUE_NONE.
+    pid_cmd "$1"
+    [ -n "${FAKE_VALUE_NONE:-}" ] && { echo "no text area" >&2; exit 10; }
+    cat "$CTL/buffer.$1" 2>/dev/null
+    echo
+    ;;
+  input-source)
+    # The keyboard in use is `source` here (U.S. when there is none); an id switches to it. FAKE_SOURCE_STUCK: a switch
+    # away from Japanese is taken and never carried out, as a busy Mac can.
+    if [ $# -ge 1 ]; then
+      [ -n "${FAKE_SOURCE_STUCK:-}" ] && grep -qF Kotoeri "$CTL/source" 2>/dev/null || echo "$1" >"$CTL/source"
+    else
+      cat "$CTL/source" 2>/dev/null || echo com.apple.keylayout.US
+    fi
     ;;
   labels)
     pid_cmd "$1"

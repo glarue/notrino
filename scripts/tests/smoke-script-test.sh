@@ -295,19 +295,19 @@ a_check_the_app_lacks_is_refused() {
     'smoke: not run')" ] && nothing_launched; } || { show; ok=1; }
   return $ok
 }
-# SMOKE_APP=gpui with no check named runs its own, in order: launch, shell and second-launch. shell, on the fake's
+# SMOKE_APP=gpui with no check named runs its own, in order: launch, shell, japanese and second-launch. shell, on the fake's
 # panel: the show (shown, focused, Close), "hello gpui" typed and then in the panel's AX tree as the field's value,
 # Esc and hidden, shown again to an empty field, Close and hidden; and the log names the fonts, none of them fallen back.
 # Each of those missing fails it, with its reason.
-gpui_checks_are_launch_shell_and_second_launch() {
+gpui_checks_are_launch_shell_japanese_and_second_launch() {
   local ok=0 p want log
   new_case gpui-checks
   APP=gpui OTHER="$CTL/other-app"
   cp "$FAKE_APP" "$OTHER"
   run_smoke
   { [ "$RC" -eq 0 ] &&
-    [ "$(sed -E 's/ [0-9]+s$/ Ns/' "$C/out")" = "$(printf 'PASS launch Ns\nPASS shell Ns\nPASS second-launch Ns\nsmoke: pass')" ] &&
-    [ "$(n_launched)" -eq 5 ] && all_gone && lock_gone; } || { show; ok=1; }
+    [ "$(sed -E 's/ [0-9]+s$/ Ns/' "$C/out")" = "$(printf 'PASS launch Ns\nPASS shell Ns\nPASS japanese Ns\nPASS second-launch Ns\nsmoke: pass')" ] &&
+    [ "$(n_launched)" -eq 6 ] && all_gone && lock_gone; } || { show; ok=1; }
   # shell's own launch (the second) got exactly this, in this order (then the teardown's quit).
   p="$(launched | sed -n 2p)"
   want="$(printf 'type hello gpui\nkey esc\npress Close\nquit')"
@@ -321,6 +321,38 @@ gpui_checks_are_launch_shell_and_second_launch() {
   shell_fails fell-back app.ctl "$(printf 'FAKE_LOG=%q' "$log")" 'the log says: WARN .*font fell back: wanted A' || ok=1
   shell_fails no-fonts app.ctl "$(printf 'FAKE_LOG=%q' 'INFO notrino_gpui::app: tray: built')" 'the log has no "fonts: ui "' || ok=1
   return $ok
+}
+# japanese, on the fake's input method: nihongo composes with no text line and goes in at Return, and Esc in an
+# unfinished word drops it with the panel up; the keyboard in use before the run is put back
+# (one not U.S. here). Each of those missing fails it, with its reason; a keyboard that won't switch back is said loudly.
+gpui_japanese_composes_and_the_keyboard_comes_back() {
+  local ok=0
+  new_case gpui-japanese
+  APP=gpui
+  echo com.apple.keylayout.Dvorak >"$CTL/source"
+  run_smoke japanese
+  { [ "$RC" -eq 0 ] && grep -qE '^PASS japanese [0-9]+s$' "$C/out" && [ "$(cat "$CTL/source")" = com.apple.keylayout.Dvorak ] &&
+    all_gone; } || { show; ok=1; }
+  japanese_fails latin 'FAKE_JP_LATIN=1' 'composing nihongo, the field holds "nihongo"' || ok=1
+  japanese_fails early 'FAKE_JP_TEXT_EARLY=1' 'the app took the unfinished word for text' || ok=1
+  japanese_fails esc 'FAKE_JP_ESC_HIDES=1' 'after Esc the field holds|Esc in an unfinished word hid the panel' || ok=1
+  new_case gpui-japanese-stuck
+  APP=gpui
+  echo 'FAKE_SOURCE_STUCK=1' >"$CTL/driver.ctl"
+  run_smoke japanese
+  grep -qF 'THE KEYBOARD IS STILL' "$C/out" "$C/err" || { echo "a keyboard that won't switch back went unsaid"; show; ok=1; }
+  return $ok
+}
+# japanese under SMOKE_APP=gpui with the line $2 in the fake's app.ctl, in case $1: it fails (twice) with the ERE $3
+# in its summary line, and the keyboard is U.S. again.
+japanese_fails() {
+  new_case "japanese-$1"
+  APP=gpui
+  printf '%s\n' "$2" >"$CTL/app.ctl"
+  run_smoke japanese
+  [ "$RC" -eq 1 ] && grep -E '^FAIL japanese [0-9]+s · ' "$C/out" | grep -qE -- "$3" && [ "$(n_launched)" -eq 2 ] &&
+    [ "$(cat "$CTL/source" 2>/dev/null || echo com.apple.keylayout.US)" = com.apple.keylayout.US ] && all_gone ||
+    { show; return 1; }
 }
 # shell under SMOKE_APP=gpui with the line $3 in the fake's $2 (app.ctl or driver.ctl), in case $1: it fails (twice)
 # with the ERE $4 in its summary line.
@@ -378,7 +410,8 @@ second_fails() {
   [ "$RC" -eq 1 ] && grep -E '^FAIL second-launch [0-9]+s · ' "$C/out" | grep -qE -- "$3" && all_gone || { show; return 1; }
 }
 check "SMOKE_APP=gpui uses its binary and its checks" gpui_app_uses_its_binary_and_checks
-check "the GPUI app's checks are launch, shell and second-launch" gpui_checks_are_launch_shell_and_second_launch
+check "the GPUI app's checks are launch, shell, japanese and second-launch" gpui_checks_are_launch_shell_japanese_and_second_launch
+check "japanese composes, fails with its reason, and puts the keyboard back" gpui_japanese_composes_and_the_keyboard_comes_back
 check "the Slint app's checks gain second-launch" slint_checks_gain_second_launch
 check "an unknown SMOKE_APP is not run" an_unknown_smoke_app_is_not_run
 check "a check the app lacks is refused" a_check_the_app_lacks_is_refused

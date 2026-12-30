@@ -450,6 +450,69 @@ check_shell() {
   [ -z "$bad" ] || { echo "the log says: $(one_line "$bad")"; return 1; }
 }
 
+# japanese (the GPUI app's, SMOKE_APP=gpui): macOS's own Japanese input method, by real key codes, in a panel whose app
+# was never activated. nihongo and Return puts one Japanese word in (日本語 where macOS converts as you type, else
+# にほんご); the app hears of the text only when a word is in. Esc then takes back only the unfinished word: the text
+# stays, and so does the panel. The keyboard is switched before the show: at the first show of a launch, an app that
+# isn't the active one can miss a switch (a plain AppKit panel does too; 2 of 5). No Space: a Return posted to the app
+# never reaches the input method's candidate list, so the word stays unfinished; by hand, Space then Return puts the
+# chosen word in (2026-12-30).
+JAPANESE=com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese
+# Presses the keys $1, one by one.
+press_keys() {
+  local k
+  for k in $1; do "$DRIVER" key "$PID" "$k" || { echo "$k failed"; return 1; }; done
+}
+# Reads the panel's editor into VALUE; 1 when there is none yet, 2 when the driver couldn't say.
+read_editor() {
+  VALUE="$("$DRIVER" editor "$PID" "$W_PANEL" 2>/dev/null)"
+  case $? in 0) VALUE_NONE=0 ;; 10) VALUE="" VALUE_NONE=1; return 1 ;; *) return 2 ;; esac
+}
+# Waits for the panel's editor to hold exactly $1.
+wait_editor() {
+  local end=$((SECONDS + T_WAIT_MS / 1000 + 1))
+  while :; do
+    read_editor
+    case $? in 0) [ "$VALUE" = "$1" ] && return 0 ;; 2) return 2 ;; esac
+    [ $SECONDS -lt $end ] || return 1
+    sleep 0.1
+  done
+}
+# Waits for it to hold $1 and a Japanese word more, with no Latin letter in that.
+wait_japanese() {
+  local end=$((SECONDS + T_WAIT_MS / 1000 + 1)) more
+  while :; do
+    read_editor
+    [ $? -ne 2 ] || return 2
+    more="${VALUE#"$1"}"
+    if [ -n "$more" ] && [ "$1$more" = "$VALUE" ] && ! printf '%s' "$more" | LC_ALL=C grep -q '[ -~]'; then return 0; fi
+    [ $SECONDS -lt $end ] || return 1
+    sleep 0.1
+  done
+}
+check_japanese() {
+  local word from
+  smoke_input_source "$JAPANESE" || return 1
+  show_panel || return 1
+  from="$(trace_mark)"
+  press_keys "n i h o n g o" || return 1
+  wait_japanese "" || { echo "composing nihongo, the field holds $(held)"; return 1; }
+  ! tail -n "+$from" "$TRACE" | grep -qF '"ev":"text"' || { echo "the app took the unfinished word for text"; return 1; }
+  press_keys return || return 1
+  "$DRIVER" wait-trace "$TRACE" text "$T_WAIT_MS" "$from" >/dev/null || { echo "Return put nothing in"; return 1; }
+  wait_japanese "" || { echo "after Return the field holds $(held)"; return 1; }
+  word="$VALUE"
+  case "$word" in 日本語 | にほんご) ;; *) echo "nihongo went in as $(held)"; return 1 ;; esac
+
+  from="$(trace_mark)"
+  press_keys "n i" || return 1
+  wait_editor "${word}に" || { echo "composing に, the field holds $(held)"; return 1; }
+  press_keys esc || return 1
+  wait_editor "$word" || { echo "after Esc the field holds $(held), not \"$word\""; return 1; }
+  smoke_sleep 1 || return 1
+  ! tail -n "+$from" "$TRACE" | grep -qF '"ev":"hidden"' || { echo "Esc in an unfinished word hid the panel"; return 1; }
+}
+
 # second-launch (both apps): with the app up, its own binary started again, then the other app's (the GPUI app's under
 # slint, the Slint app's under gpui), each from the sandbox with the same environment. Each hands off to the running
 # app and exits 0 within 10 s; after each, the instance lock still holds the app's pid, and the app runs on.

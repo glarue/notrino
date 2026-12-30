@@ -45,7 +45,7 @@ SMOKE_SHELL=$$
 # The checks, in run order. With none named, those that checks.sh defines run; screenshot only with --with-screenshot.
 SMOKE_ALL_CHECKS="new-note append draft delete-undo delete-commit two-window relaunch second-launch"
 # The GPUI app's checks (SMOKE_APP=gpui), in run order.
-SMOKE_GPUI_CHECKS="launch shell second-launch"
+SMOKE_GPUI_CHECKS="launch shell japanese second-launch"
 
 T_READY=15        # s: the launch's ready
 T_WAIT_MS=5000    # any other wait
@@ -61,7 +61,7 @@ OPT_NOW=0 OPT_KEEP=0 OPT_SHOT=0
 CHECKS="" SUMMARY="" ANY_FAIL=0 ANY_NOTRUN=0 STOPPED="" DONE_CHECKS=0 EV=""
 LOCK="" LOCK_HELD=0 RUN_DIR="" BIN="" BIN_REAL="" FAKE=0 DRV="" GUARDED="" RUN_T0_MS=""
 APP_NAME="" APP_PKG="" APP_BIN="" APP_LINK="" APP_CHECKS="" APP_HAS="" APP_WHY="" APP_OTHER_BIN="" OTHER_BIN=""
-S="" PID="" AGAIN_PID="" TRACE="" TRIP_PID="" DRIVER=smoke_drv DEFERRED="" CLEANED=0 CLEANUP_TRIP="" CUR_CHECK="" CUR_T0=0 VERIFIED=0
+S="" PID="" AGAIN_PID="" OWN_SOURCE="" TRACE="" TRIP_PID="" DRIVER=smoke_drv DEFERRED="" CLEANED=0 CLEANUP_TRIP="" CUR_CHECK="" CUR_T0=0 VERIFIED=0
 
 # The summary goes to fd 9 and messages to fd 8, the script's own stdout and stderr, saved at the start: a trap can run
 # while a command's output is redirected. The child gets neither.
@@ -386,10 +386,10 @@ input_watch() {
 # check can call it outside $(…): bash holds a trap until a command substitution ends.
 smoke_drv() {
   case "${1:-}" in
-    type | key | press | value | labels | quit | pid-path)
+    type | key | press | value | editor | labels | quit | pid-path)
       [ "${2:-}" = "$PID" ] && own_child ||
         { say "refusing $1 for pid ${2:-none}: not the sandbox app's live pid ($PID)"; return 97; } ;;
-    wait-trace | idle | last-input-ms | now-ms | session-ok | others-panel | frontmost | check-access) ;;
+    wait-trace | idle | last-input-ms | now-ms | session-ok | others-panel | frontmost | check-access | input-source) ;;
     *) say "unknown driver step ${1:-}"; return 64 ;;
   esac
   [ -s "$RUN_DIR/tripwire" ] && return 98
@@ -435,6 +435,26 @@ smoke_sleep() {
   done
   [ -s "$RUN_DIR/tripwire" ] && return 98
   input_watch || return 99
+}
+# Switches the session's keyboard to $1 for a check. The one in use before the run's first switch is Graham's own
+# (OWN_SOURCE, read once); smoke_own_source puts it back after every try and in the trap, and says so when it can't: macOS
+# can take a switch and not carry it out, on a busy machine.
+smoke_input_source() {
+  [ -n "$OWN_SOURCE" ] || OWN_SOURCE="$("$DRV" input-source)"
+  [ -n "$OWN_SOURCE" ] || { echo "can't tell which keyboard is in use"; return 1; }
+  "$DRIVER" input-source "$1" || { echo "can't switch to the keyboard $1"; return 1; }
+}
+smoke_own_source() {
+  local i=0
+  [ -n "$OWN_SOURCE" ] || return 0
+  while [ $i -lt 10 ]; do
+    "$DRV" input-source "$OWN_SOURCE" 2>/dev/null
+    sleep 0.2
+    [ "$("$DRV" input-source)" = "$OWN_SOURCE" ] && return 0
+    i=$((i + 1))
+  done
+  say "THE KEYBOARD IS STILL $("$DRV" input-source): switch it back to $OWN_SOURCE"
+  return 1
 }
 # Shows the panel: SIGUSR2 to the sandbox app (its show signal, wired only in sandbox mode).
 smoke_show() {
@@ -909,6 +929,7 @@ attempt() {
     VERIFIED=1
     "$fn" >"$RUN_DIR/why"
     rc=$?
+    smoke_own_source
     tripped >/dev/null || sample_tripwire
     if tripped >/dev/null; then
       : # below
@@ -1031,6 +1052,7 @@ smoke_cleanup() {
   [ "$CLEANED" = 1 ] && return 0
   CLEANED=1
   trap '' INT TERM HUP
+  smoke_own_source
   [ -n "$AGAIN_PID" ] && kill_again
   if [ -n "$PID" ]; then quit_child gentle; fi
   stop_tripwire

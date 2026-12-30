@@ -75,7 +75,34 @@ BUF=""
 T="$(printf '\t')"
 STATE=compose # compose, recent, edit, prompt, deleted
 NOTE=""       # the note Recent selects and edit opens, from the notes root
-set_buf() { BUF="$1"; printf '%s' "$BUF" >"$CTL/buffer.$ME"; }
+set_buf() { BUF="$1"; printf '%s%s' "$BUF" "$(shown_comp)" >"$CTL/buffer.$ME"; }
+# Japanese, with the fake driver's `source` on Kotoeri's: a letter composes, shown after the text (nihongo as 日本語,
+# ni as に, any other as its letters), and raises no text line; Return commits it (a text line), Esc drops it and
+# leaves the panel up. FAKE_JP_LATIN: the input method never attaches, so letters go in as typed. FAKE_JP_TEXT_EARLY: a
+# text line for each composing letter. FAKE_JP_ESC_HIDES: Esc hides the panel while composing.
+COMP=""
+japanese() {
+  [ -z "${FAKE_JP_LATIN:-}" ] && [ "$(cat "$CTL/source" 2>/dev/null)" = com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese ]
+}
+shown_comp() { case "$COMP" in nihongo) printf '日本語' ;; ni) printf 'に' ;; *) printf '%s' "$COMP" ;; esac; }
+letter() {
+  if japanese; then
+    COMP="$COMP$1"
+    [ -n "${FAKE_JP_TEXT_EARLY:-}" ] && ev text
+    set_buf "$BUF"
+  else
+    set_buf "$BUF$1"
+    ev text
+  fi
+}
+commit() {
+  local w
+  w="$(shown_comp)"
+  COMP=""
+  set_buf "$BUF$w"
+  ev text
+}
+drop_comp() { COMP=""; set_buf "$BUF"; }
 # The panel's elements but the editor, a line each (role, label, value; tab-separated).
 ui() { printf '%s\n' "$@" >"$CTL/ui.$ME.tmp" && mv "$CTL/ui.$ME.tmp" "$CTL/ui.$ME"; }
 btn() { printf 'AXButton%s%s%s' "$T" "$1" "$T"; }
@@ -170,13 +197,16 @@ handle() {
     "type "*) set_buf "$BUF${1#type }" ;;
     "key cmd+return") save ;;
     "key cmd+q" | quit) quit ;;
-    "key esc") esc ;;
+    "key esc")
+      if [ -n "$COMP" ] && [ -z "${FAKE_JP_ESC_HIDES:-}" ]; then drop_comp; else [ -z "$COMP" ] || drop_comp; esc; fi
+      ;;
+    "key "[a-z]) letter "${1#key }" ;;
     "key opt+up")
       STATE=recent NOTE="$(newest)"
       ui "$(btn Save)" "$(btn Close)" "$(btn "$(first)")"
       ev hist_opened
       ;;
-    "key return") ret ;;
+    "key return") if [ -n "$COMP" ]; then commit; else ret; fi ;;
     "key opt+cmd+z" | "press Restore draft") restore ;;
     "key cmd+shift+delete" | "press Delete") ask_trash ;;
     "press Undo") undo ;;

@@ -4,9 +4,11 @@
 // locked or the display asleep (others-panel: no other Nōtrino window); 3 check-access: a permission missing; 4 press:
 // no element with that label; 5 wait-trace: timed out; 6 quit: no running application for the pid, or it outlived the
 // wait; 7 the pid isn't alive; 8 the identity guard refused the pid; 9 others-panel: no window list; 10 value: no
-// focused element, or it has no value (never printed as ""); 64 usage or an unknown command or key.
+// focused element, or it has no value (never printed as ""); editor: no text area; 11 input-source: not switched on in System Settings, or
+// macOS refused it; 64 usage or an unknown command or key.
 import AppKit
 import ApplicationServices
+import Carbon
 import Darwin
 
 func fail(_ msg: String, _ code: Int32) -> Never {
@@ -65,7 +67,7 @@ func stampPost() {
 
 // MARK: keys
 let keyCodes: [String: CGKeyCode] = [
-    "return": 36, "esc": 53, "delete": 51, "up": 126, "down": 125, "tab": 48,
+    "return": 36, "esc": 53, "delete": 51, "up": 126, "down": 125, "left": 123, "right": 124, "tab": 48, "space": 49,
     "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11,
     "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "o": 31, "u": 32, "i": 34, "p": 35,
     "l": 37, "j": 38, "k": 40, "n": 45, "m": 46,
@@ -162,6 +164,21 @@ case "others-panel":
     }
     exit(1)
 
+case "input-source":
+    // The keyboard in use, by its id; with an id, switches to that one, which must be switched on already. It is the
+    // whole session's: the caller puts the old one back.
+    func id(_ s: TISInputSource) -> String {
+        guard let v = TISGetInputSourceProperty(s, kTISPropertyInputSourceID) else { return "" }
+        return Unmanaged<CFString>.fromOpaque(v).takeUnretainedValue() as String
+    }
+    guard args.count > 1 else {
+        out(id(TISCopyCurrentKeyboardInputSource().takeRetainedValue()))
+        break
+    }
+    let on = (TISCreateInputSourceList(nil, false)?.takeRetainedValue() as? [TISInputSource]) ?? []
+    guard let source = on.first(where: { id($0) == args[1] }) else { fail("\(args[1]) isn't switched on", 11) }
+    guard TISSelectInputSource(source) == noErr else { fail("macOS refused \(args[1])", 11) }
+
 case "pid-path":
     let p = pidArg(1)
     out(pathOf(p) ?? "")
@@ -234,6 +251,22 @@ case "value":
     }
     guard let v = attr(f as! AXUIElement, kAXValueAttribute as String) else { fail("the focused element has no value", 10) }
     out((v as? String) ?? "\(v)")
+
+case "editor":
+    // The text of the panel's editor: the first text area in the window titled args[2]. The GPUI app names no focused
+    // element (`value`'s question) while it isn't the active app, which it never is.
+    let p = guardedPid(1)
+    guard args.count > 2 else { fail("usage: editor <pid> <window title>", 64) }
+    var text: String?
+    for w in windows(p) where label(w) == args[2] {
+        _ = walk(w) { el in
+            guard (attr(el, kAXRoleAttribute as String) as? String) == (kAXTextAreaRole as String) else { return false }
+            text = attr(el, kAXValueAttribute as String) as? String
+            return true
+        }
+    }
+    guard let t = text else { fail("no text area in a window titled \(args[2])", 10) }
+    out(t)
 
 case "labels":
     let p = guardedPid(1)

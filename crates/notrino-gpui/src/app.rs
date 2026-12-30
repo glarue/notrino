@@ -33,6 +33,8 @@ use crate::{ui_loop, VERSION};
 /// Runs the app: in the tray, hidden, until the hotkey or the tray's "New note".
 pub fn run(st: AppState) -> Result<(), String> {
     let st = Arc::new(st);
+    #[cfg(target_os = "macos")]
+    be_an_app_first();
     let app = gpui_platform::application();
     // An Accessory app on the Mac: no Dock icon or menu bar, and never activated at launch. Never elsewhere: on Windows
     // headless means no graphics.
@@ -41,6 +43,22 @@ pub fn run(st: AppState) -> Result<(), String> {
     // Only Quit ends the app, never a last window closing (there is none yet).
     app.with_quit_mode(QuitMode::Explicit).run(move |cx| launch(st, cx));
     Ok(())
+}
+
+/// Makes GPUI's `NSApplication` before GPUI's platform does. The platform asks for the keyboard layout as it is made, with
+/// no application object yet; macOS then takes the process for one without a user interface, and gives its windows no
+/// input method (Japanese stays Latin letters) until the app is activated, which the panel never does. The smoke run's
+/// `japanese` check holds this.
+#[cfg(target_os = "macos")]
+fn be_an_app_first() {
+    // GPUI's own class, which it registers before `main`: its platform keeps its state in it.
+    let Some(class) = objc2::runtime::AnyClass::get(c"GPUIApplication") else {
+        log::error!("GPUI's application class has another name: no input method will work in the panel");
+        return;
+    };
+    // SAFETY: `sharedApplication`, sent to an `NSApplication` subclass on the main thread, makes the one application or
+    // returns it.
+    let _: Option<objc2::rc::Retained<objc2::runtime::AnyObject>> = unsafe { objc2::msg_send![class, sharedApplication] };
 }
 
 /// A second launch's hand-off (SIGUSR1): what opening Nōtrino again does (Finder, Spotlight, a Dock click, or a second
