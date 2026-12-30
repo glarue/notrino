@@ -490,19 +490,31 @@ wait_japanese() {
     sleep 0.1
   done
 }
+# Whether $1 is nihongo's whole word.
+is_word() { case "$1" in 日本語 | にほんご) ;; *) return 1 ;; esac; }
+# Waits for the editor to hold that word: by then every key of nihongo has been handled.
+wait_word() {
+  local end=$((SECONDS + T_WAIT_MS / 1000 + 1))
+  while :; do
+    read_editor
+    case $? in 0) is_word "$VALUE" && return 0 ;; 2) return 2 ;; esac
+    [ $SECONDS -lt $end ] || return 1
+    sleep 0.1
+  done
+}
 check_japanese() {
   local word from
   smoke_input_source "$JAPANESE" || return 1
   show_panel || return 1
   from="$(trace_mark)"
   press_keys "n i h o n g o" || return 1
-  wait_japanese "" || { echo "composing nihongo, the field holds $(held)"; return 1; }
+  wait_word || { echo "composing nihongo, the field holds $(held)"; return 1; }
   ! tail -n "+$from" "$TRACE" | grep -qF '"ev":"text"' || { echo "the app took the unfinished word for text"; return 1; }
   press_keys return || return 1
   "$DRIVER" wait-trace "$TRACE" text "$T_WAIT_MS" "$from" >/dev/null || { echo "Return put nothing in"; return 1; }
   wait_japanese "" || { echo "after Return the field holds $(held)"; return 1; }
   word="$VALUE"
-  case "$word" in 日本語 | にほんご) ;; *) echo "nihongo went in as $(held)"; return 1 ;; esac
+  is_word "$word" || { echo "nihongo went in as $(held)"; return 1; }
 
   from="$(trace_mark)"
   press_keys "n i" || return 1

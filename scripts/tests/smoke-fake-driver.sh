@@ -6,7 +6,8 @@
 # the real driver's posts, its type, key and press reset it, then write $SMOKE_POST_STAMP when that is set. Its labels
 # are the panel's window, then the fake app's `ui.<pid>` lines (Save and Close when there is none), then the editor:
 # a text area holding `buffer.<pid>` (FAKE_NO_FIELD_TEXT: an empty one, as if the text never reached the tree), which
-# value and editor print. input-source reads and switches the keyboard in `source`, which the fake app reads too.
+# value and editor print. input-source reads and switches the keyboard in `source`, which the fake app reads too
+# (FAKE_SOURCE_UNREADABLE, FAKE_SOURCE_REFUSED, FAKE_SOURCE_STUCK, FAKE_SOURCE_STUCK_CALLS: see input-source below).
 CTL="$(cd "$(dirname "$0")" && pwd -P)"
 [ -f "$CTL/driver.ctl" ] && . "$CTL/driver.ctl"
 echo "$*" >>"$CTL/driver.log"
@@ -82,9 +83,21 @@ case "$cmd" in
     ;;
   input-source)
     # The keyboard in use is `source` here (U.S. when there is none); an id switches to it. FAKE_SOURCE_STUCK: a switch
-    # away from Japanese is taken and never carried out, as a busy Mac can.
+    # away from Japanese is taken and never carried out, as a busy Mac can; with FAKE_SOURCE_STUCK_CALLS=n, only the
+    # first n such switches. FAKE_SOURCE_REFUSED: a switch to Japanese fails. FAKE_SOURCE_UNREADABLE: a read fails.
     if [ $# -ge 1 ]; then
-      [ -n "${FAKE_SOURCE_STUCK:-}" ] && grep -qF Kotoeri "$CTL/source" 2>/dev/null || echo "$1" >"$CTL/source"
+      case "$1" in *Kotoeri*) [ -n "${FAKE_SOURCE_REFUSED:-}" ] && { echo "no input source $1" >&2; exit 1; } ;; esac
+      if grep -qF Kotoeri "$CTL/source" 2>/dev/null; then
+        [ -n "${FAKE_SOURCE_STUCK:-}" ] && exit 0
+        if [ -n "${FAKE_SOURCE_STUCK_CALLS:-}" ]; then
+          n=$(($(cat "$CTL/stuck-calls" 2>/dev/null || echo 0) + 1))
+          echo "$n" >"$CTL/stuck-calls"
+          [ "$n" -le "$FAKE_SOURCE_STUCK_CALLS" ] && exit 0
+        fi
+      fi
+      echo "$1" >"$CTL/source"
+    elif [ -n "${FAKE_SOURCE_UNREADABLE:-}" ]; then
+      exit 1
     else
       cat "$CTL/source" 2>/dev/null || echo com.apple.keylayout.US
     fi

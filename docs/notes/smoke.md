@@ -12,8 +12,10 @@ With no check named it runs all of the app's checks, in the order below (the scr
 Each check gets a fresh sandbox and a fresh launch.
 
 ## The app: `SMOKE_APP`
-- `slint` (the default): the Slint app, `target/debug/notrino`, and every check below but launch and shell.
-- `gpui`: the GPUI port, `target/debug/notrino-gpui`, and its own checks: launch, shell and second-launch.
+- `slint` (the default): the Slint app, `target/debug/notrino`, and every check below but launch, shell and
+  japanese.
+- `gpui`: the GPUI port, `target/debug/notrino-gpui`, and its own checks: launch, shell, japanese and
+  second-launch.
 
 Either way the build is `cargo build -p notrino -p notrino-gpui`: second-launch starts the other app's binary too.
 Anything else is `not run` (exit 2). A check named that the app doesn't have (new-note under `gpui`, launch under
@@ -50,6 +52,12 @@ binary.
 - **shell** (the GPUI app's): the first read of a GPUI window from outside. Show (shown, focused, the panel's Close),
   type `hello gpui`: the panel's AX tree has an unlabeled text area holding exactly that. Esc: hidden; shown again, the
   field is empty. Close: hidden. The log holds a `fonts: ui ` line and no `font fell back`.
+- **japanese** (the GPUI app's): switches the session's keyboard to Japanese (Romaji), shows the panel and types
+  `nihongo` by key codes: the text area holds 日本語 (or にほんご) and the app hears of no text until Return puts the word
+  in. Then `ni` (に) and Esc: the unfinished word is gone, the text stays and the panel stays up. The keyboard in use
+  before is put back after each try and when the run is interrupted; if it won't go back, the run says so
+  (`THE KEYBOARD IS STILL …`). It needs Japanese (Romaji) added in System Settings ▸ Keyboard ▸ Input Sources; without
+  it the check fails.
 
 ## What it doesn't
 - How anything looks: layout, color, motion, and the wording of toasts and prompts (the delete's footer line is the one

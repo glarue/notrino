@@ -24,8 +24,8 @@
 #
 # SMOKE_APP picks the app under test: slint (the default), the Slint app (cargo package notrino, target/debug/notrino)
 # and its checks; or gpui, the GPUI port (notrino-gpui, target/debug/notrino-gpui) and its own (launch, shell,
-# second-launch). Anything else is not run. A named check that only the other app has is refused before anything runs.
-# The other app's binary is second-launch's second hand-off.
+# japanese, second-launch). Anything else is not run. A named check that only the other app has is refused before anything
+# runs. The other app's binary is second-launch's second hand-off.
 #
 # Test seams, honored only as named: NOTRINO_SMOKE_BIN (the app; a script bypasses arming, anything else must be this
 # worktree's binary of the app under test), NOTRINO_SMOKE_DRIVER, NOTRINO_SMOKE_NO_BUILD=1, NOTRINO_SMOKE_REAL_HOME
@@ -437,8 +437,8 @@ smoke_sleep() {
   input_watch || return 99
 }
 # Switches the session's keyboard to $1 for a check. The one in use before the run's first switch is Graham's own
-# (OWN_SOURCE, read once); smoke_own_source puts it back after every try and in the trap, and says so when it can't: macOS
-# can take a switch and not carry it out, on a busy machine.
+# (OWN_SOURCE, kept until it is back); smoke_own_source puts it back after every try and in the trap, and says so when it
+# can't: macOS can take a switch and not carry it out, on a busy machine.
 smoke_input_source() {
   [ -n "$OWN_SOURCE" ] || OWN_SOURCE="$("$DRV" input-source)"
   [ -n "$OWN_SOURCE" ] || { echo "can't tell which keyboard is in use"; return 1; }
@@ -450,7 +450,8 @@ smoke_own_source() {
   while [ $i -lt 10 ]; do
     "$DRV" input-source "$OWN_SOURCE" 2>/dev/null
     sleep 0.2
-    [ "$("$DRV" input-source)" = "$OWN_SOURCE" ] && return 0
+    # Put back: forgotten, so a later switch of Graham's own stands.
+    [ "$("$DRV" input-source)" = "$OWN_SOURCE" ] && { OWN_SOURCE=""; return 0; }
     i=$((i + 1))
   done
   say "THE KEYBOARD IS STILL $("$DRV" input-source): switch it back to $OWN_SOURCE"

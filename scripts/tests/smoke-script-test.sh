@@ -323,8 +323,9 @@ gpui_checks_are_launch_shell_japanese_and_second_launch() {
   return $ok
 }
 # japanese, on the fake's input method: nihongo composes with no text line and goes in at Return, and Esc in an
-# unfinished word drops it with the panel up; the keyboard in use before the run is put back
-# (one not U.S. here). Each of those missing fails it, with its reason; a keyboard that won't switch back is said loudly.
+# unfinished word drops it with the panel up; the keyboard in use before the run (one not U.S. here) is put back, once.
+# Each of those missing fails it, with its own reason; so does a keyboard that can't be read or switched. A switch back
+# that takes only on a retry is retried; one that never takes is said loudly, and the trap tries again.
 gpui_japanese_composes_and_the_keyboard_comes_back() {
   local ok=0
   new_case gpui-japanese
@@ -332,27 +333,61 @@ gpui_japanese_composes_and_the_keyboard_comes_back() {
   echo com.apple.keylayout.Dvorak >"$CTL/source"
   run_smoke japanese
   { [ "$RC" -eq 0 ] && grep -qE '^PASS japanese [0-9]+s$' "$C/out" && [ "$(cat "$CTL/source")" = com.apple.keylayout.Dvorak ] &&
-    all_gone; } || { show; ok=1; }
+    [ "$(switches_to com.apple.keylayout.Dvorak)" -eq 1 ] && all_gone; } || { show; ok=1; }
   japanese_fails latin 'FAKE_JP_LATIN=1' 'composing nihongo, the field holds "nihongo"' || ok=1
   japanese_fails early 'FAKE_JP_TEXT_EARLY=1' 'the app took the unfinished word for text' || ok=1
-  japanese_fails esc 'FAKE_JP_ESC_HIDES=1' 'after Esc the field holds|Esc in an unfinished word hid the panel' || ok=1
+  japanese_fails late 'FAKE_JP_TEXT_LATE=1' 'the app took the unfinished word for text' || ok=1
+  japanese_fails swallowed 'FAKE_JP_RETURN_SWALLOWED=1' 'Return put nothing in' || ok=1
+  japanese_fails after-return 'FAKE_JP_WORD=nihongo' 'after Return the field holds "nihongo"' || ok=1
+  japanese_fails wrong-word 'FAKE_JP_WORD=二本後' 'nihongo went in as "二本後"' || ok=1
+  japanese_fails ni 'FAKE_JP_NI_LATIN=1' 'composing に, the field holds "日本語ni"' || ok=1
+  japanese_fails esc-clears 'FAKE_JP_ESC_CLEARS=1' 'after Esc the field holds "", not "日本語"' || ok=1
+  japanese_fails esc-hides 'FAKE_JP_ESC_HIDES=1' 'Esc in an unfinished word hid the panel' || ok=1
+  japanese_fails refused 'FAKE_SOURCE_REFUSED=1' "can't switch to the keyboard com.apple.inputmethod.Kotoeri" driver.ctl || ok=1
+  japanese_fails unreadable 'FAKE_SOURCE_UNREADABLE=1' "can't tell which keyboard is in use" driver.ctl || ok=1
+  new_case gpui-japanese-slow-back
+  APP=gpui
+  echo com.apple.keylayout.Dvorak >"$CTL/source"
+  echo 'FAKE_SOURCE_STUCK_CALLS=2' >"$CTL/driver.ctl"
+  run_smoke japanese
+  { [ "$RC" -eq 0 ] && [ "$(cat "$CTL/source")" = com.apple.keylayout.Dvorak ] &&
+    [ "$(switches_to com.apple.keylayout.Dvorak)" -eq 3 ] && ! grep -qF 'THE KEYBOARD IS STILL' "$C/out" "$C/err"; } ||
+    { show; ok=1; }
   new_case gpui-japanese-stuck
   APP=gpui
   echo 'FAKE_SOURCE_STUCK=1' >"$CTL/driver.ctl"
   run_smoke japanese
   grep -qF 'THE KEYBOARD IS STILL' "$C/out" "$C/err" || { echo "a keyboard that won't switch back went unsaid"; show; ok=1; }
+  # Ten tries after the check, ten more in the trap.
+  [ "$(switches_to com.apple.keylayout.US)" -eq 20 ] ||
+    { echo "switches back: $(switches_to com.apple.keylayout.US), not 20"; ok=1; }
   return $ok
 }
-# japanese under SMOKE_APP=gpui with the line $2 in the fake's app.ctl, in case $1: it fails (twice) with the ERE $3
-# in its summary line, and the keyboard is U.S. again.
+# How often the fake driver was told to switch to the keyboard $1.
+switches_to() { grep -cxF "input-source $1" "$CTL/driver.log"; }
+# japanese under SMOKE_APP=gpui with the line $2 in the fake's $4 (app.ctl), in case $1: it fails (twice) with the ERE
+# $3 in its summary line, and the keyboard is U.S. again.
 japanese_fails() {
   new_case "japanese-$1"
   APP=gpui
-  printf '%s\n' "$2" >"$CTL/app.ctl"
+  printf '%s\n' "$2" >"$CTL/${4:-app.ctl}"
   run_smoke japanese
   [ "$RC" -eq 1 ] && grep -E '^FAIL japanese [0-9]+s · ' "$C/out" | grep -qE -- "$3" && [ "$(n_launched)" -eq 2 ] &&
     [ "$(cat "$CTL/source" 2>/dev/null || echo com.apple.keylayout.US)" = com.apple.keylayout.US ] && all_gone ||
     { show; return 1; }
+}
+# A run interrupted during japanese: the trap puts the keyboard back.
+an_interrupted_japanese_check_puts_the_keyboard_back() {
+  new_case japanese-interrupt
+  APP=gpui
+  echo com.apple.keylayout.Dvorak >"$CTL/source"
+  echo 'FAKE_JP_LATIN=1' >"$CTL/app.ctl"
+  start_smoke japanese
+  wait_for 'grep -q "^editor " "$CTL/driver.log" 2>/dev/null' || { kill "$SMOKE_PID"; finish_smoke; show; return 1; }
+  kill -TERM "$SMOKE_PID"
+  finish_smoke
+  [ "$RC" -eq 2 ] && out_has '^NOT RUN japanese · interrupted \(TERM\)' &&
+    [ "$(cat "$CTL/source")" = com.apple.keylayout.Dvorak ] && all_gone && lock_gone || { show; return 1; }
 }
 # shell under SMOKE_APP=gpui with the line $3 in the fake's $2 (app.ctl or driver.ctl), in case $1: it fails (twice)
 # with the ERE $4 in its summary line.
@@ -412,6 +447,7 @@ second_fails() {
 check "SMOKE_APP=gpui uses its binary and its checks" gpui_app_uses_its_binary_and_checks
 check "the GPUI app's checks are launch, shell, japanese and second-launch" gpui_checks_are_launch_shell_japanese_and_second_launch
 check "japanese composes, fails with its reason, and puts the keyboard back" gpui_japanese_composes_and_the_keyboard_comes_back
+check "an interrupted japanese check puts the keyboard back" an_interrupted_japanese_check_puts_the_keyboard_back
 check "the Slint app's checks gain second-launch" slint_checks_gain_second_launch
 check "an unknown SMOKE_APP is not run" an_unknown_smoke_app_is_not_run
 check "a check the app lacks is refused" a_check_the_app_lacks_is_refused

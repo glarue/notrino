@@ -79,17 +79,28 @@ set_buf() { BUF="$1"; printf '%s%s' "$BUF" "$(shown_comp)" >"$CTL/buffer.$ME"; }
 # Japanese, with the fake driver's `source` on Kotoeri's: a letter composes, shown after the text (nihongo as 日本語,
 # ni as に, any other as its letters), and raises no text line; Return commits it (a text line), Esc drops it and
 # leaves the panel up. FAKE_JP_LATIN: the input method never attaches, so letters go in as typed. FAKE_JP_TEXT_EARLY: a
-# text line for each composing letter. FAKE_JP_ESC_HIDES: Esc hides the panel while composing.
+# text line for each composing letter. FAKE_JP_TEXT_LATE: it stalls after ni (に in the editor), and raises a text line
+# only with nihongo's last letter. FAKE_JP_RETURN_SWALLOWED: Return neither commits nor raises a text line.
+# FAKE_JP_WORD: what Return commits instead. FAKE_JP_NI_LATIN: ni shows as its letters. In a composition, Esc also hides
+# the panel, the text kept, with FAKE_JP_ESC_HIDES, and takes all the text with FAKE_JP_ESC_CLEARS.
 COMP=""
 japanese() {
   [ -z "${FAKE_JP_LATIN:-}" ] && [ "$(cat "$CTL/source" 2>/dev/null)" = com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese ]
 }
-shown_comp() { case "$COMP" in nihongo) printf '日本語' ;; ni) printf 'に' ;; *) printf '%s' "$COMP" ;; esac; }
+shown_comp() {
+  case "$COMP" in
+    nihongo) printf '日本語' ;;
+    ni) if [ -n "${FAKE_JP_NI_LATIN:-}" ]; then printf 'ni'; else printf 'に'; fi ;;
+    *) printf '%s' "$COMP" ;;
+  esac
+}
 letter() {
   if japanese; then
     COMP="$COMP$1"
     [ -n "${FAKE_JP_TEXT_EARLY:-}" ] && ev text
+    [ -n "${FAKE_JP_TEXT_LATE:-}" ] && [ "$COMP" = nihongo ] && ev text
     set_buf "$BUF"
+    [ -n "${FAKE_JP_TEXT_LATE:-}" ] && [ "$COMP" = ni ] && sleep 1
   else
     set_buf "$BUF$1"
     ev text
@@ -97,12 +108,18 @@ letter() {
 }
 commit() {
   local w
-  w="$(shown_comp)"
+  [ -n "${FAKE_JP_RETURN_SWALLOWED:-}" ] && return
+  w="${FAKE_JP_WORD:-$(shown_comp)}"
   COMP=""
   set_buf "$BUF$w"
   ev text
 }
-drop_comp() { COMP=""; set_buf "$BUF"; }
+drop_comp() {
+  COMP=""
+  [ -n "${FAKE_JP_ESC_CLEARS:-}" ] && BUF=""
+  set_buf "$BUF"
+  [ -n "${FAKE_JP_ESC_HIDES:-}" ] && ev hidden
+}
 # The panel's elements but the editor, a line each (role, label, value; tab-separated).
 ui() { printf '%s\n' "$@" >"$CTL/ui.$ME.tmp" && mv "$CTL/ui.$ME.tmp" "$CTL/ui.$ME"; }
 btn() { printf 'AXButton%s%s%s' "$T" "$1" "$T"; }
@@ -198,7 +215,7 @@ handle() {
     "key cmd+return") save ;;
     "key cmd+q" | quit) quit ;;
     "key esc")
-      if [ -n "$COMP" ] && [ -z "${FAKE_JP_ESC_HIDES:-}" ]; then drop_comp; else [ -z "$COMP" ] || drop_comp; esc; fi
+      if [ -n "$COMP" ]; then drop_comp; else esc; fi
       ;;
     "key "[a-z]) letter "${1#key }" ;;
     "key opt+up")
