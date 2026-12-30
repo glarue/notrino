@@ -10,21 +10,22 @@
 //! wait over, a hide, a quit, or another delete or discard commits it (`commit_discard`): the entry is deleted with its
 //! pictures, here on the main thread (drafts are this computer's; nothing waits on the notes folder). While it waits,
 //! the drafts limit never counts its entry (`Drafts::park`): a draft kept meanwhile (a note left, a save that hides, a
-//! hide) prunes no other draft. A hide commits it first all the same.
+//! hide) prunes no other draft. A hide commits it first all the same. What it does to the box and its entry is shared
+//! code (`panel::discard`); the prompt, the line and the editor are here.
 
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::Ctl;
-use crate::error::Notice;
-use crate::panel::compose::{PanelTrash, Pending};
-use crate::service;
-use crate::trash_wait::{self, UNDO_DELETE_MS};
+use crate::panel::discard::{self, Discarded};
+use crate::panel::route;
+use crate::trash_wait;
 
 impl Ctl {
-    /// Discard applies now: Compose or Recent is on top (no note), and the box holds a draft reopened from the list.
+    /// Discard applies now (`route::discard_shown`): Compose or Recent is on top, and the box holds a draft reopened from
+    /// the list.
     pub(super) fn discard_shown(&self) -> bool {
-        matches!(self.nav.top_view(), 0 | 1) && self.compose.borrow().discardable()
+        route::discard_shown(self.top(), self.compose.borrow().discardable())
     }
 
     /// Discard, from the trash button, ⇧⌘⌫ or the ⋯ menu (through `ask_trash`): asks first. Nothing unless it applies
@@ -54,27 +55,20 @@ impl Ctl {
             return;
         }
         self.sync_text();
-        let text = self.compose.borrow().text.clone();
-        let parked = self.compose.borrow_mut().park_for_discard(&self.st);
-        match parked {
-            Ok(Some(id)) => {
-                if let Some(t) = self.take_trash() {
+        let done = discard::discard(&mut self.compose.borrow_mut(), &self.st, Instant::now());
+        match done {
+            Discarded::Parked { replaced, waiting } => {
+                if let Some(t) = replaced {
                     self.commit_trash(t);
                 }
-                let (line, full) = (trash_wait::discarded_line(&text, false), trash_wait::discarded_line(&text, true));
-                let until = Instant::now() + Duration::from_millis(UNDO_DELETE_MS);
-                let t = PanelTrash { what: Pending::Draft { id }, line, full, until };
-                let replaced = self.compose.borrow_mut().start_trash(t);
+                let replaced = self.compose.borrow_mut().start_trash(waiting);
                 if let Some(t) = replaced {
                     self.commit_trash(t); // none: it was taken above
                 }
                 self.groups.borrow_mut().forget(); // the box emptied from code: ⌘Z must not cross it
             }
-            Ok(None) => {}
-            Err(e) => {
-                log::warn!("{e}");
-                self.notify(Notice::DraftBlocked(e.message()));
-            }
+            Discarded::Nothing => {}
+            Discarded::Refused(n) => self.notify(n),
         }
         self.render_all();
         self.kick();
@@ -85,7 +79,7 @@ impl Ctl {
     /// Otherwise it stays a row in the list (Recent shows it now), and what was typed stays. True when it went back
     /// into the box.
     pub(super) fn undo_discard(self: &Rc<Self>, id: ulid::Ulid) -> bool {
-        service::unpark_draft_logic(&self.st, id);
+        discard::relist(&mut self.compose.borrow_mut(), &self.st, id);
         let empty = self.nav.top_view() != 3 && {
             self.sync_text();
             !self.compose.borrow().can_save()
@@ -93,7 +87,6 @@ impl Ctl {
         if empty && self.restore_draft(Some(&id.to_string())) {
             return true;
         }
-        self.compose.borrow_mut().refresh_drafts(&self.st);
         self.nav.notes_changed();
         false
     }
@@ -101,20 +94,13 @@ impl Ctl {
     /// The discard waiting for its Undo, taken with its line: the id of the entry it parked. `None`, and nothing taken,
     /// when none waits or a note's delete does.
     pub(super) fn take_discard(&self) -> Option<ulid::Ulid> {
-        let id = match self.compose.borrow().waiting_trash()?.what {
-            Pending::Draft { id } => id,
-            Pending::Note { .. } => return None,
-        };
-        self.take_trash();
-        Some(id)
+        discard::take(&mut self.compose.borrow_mut())
     }
 
     /// Commits the discard of the draft `id`: its entry is deleted, pictures and screenshot with it, here on the main
     /// thread, as the drafts limit deletes one (drafts never go to the Trash). ↺ follows the list as it is now.
     pub(super) fn commit_discard(&self, id: ulid::Ulid) {
-        service::unpark_draft_logic(&self.st, id);
-        service::discard_draft_logic(&self.st, id);
-        self.compose.borrow_mut().refresh_drafts(&self.st);
+        discard::commit(&mut self.compose.borrow_mut(), &self.st, id);
     }
 }
 

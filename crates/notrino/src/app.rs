@@ -33,8 +33,9 @@ use crate::panel::frame_ctl::{FrameCtl, WindowOps};
 use crate::panel::history_ctl::HistoryCtl;
 use crate::panel::nav_ctl::{Landing, NavCtl, NavDelivery, NavHop};
 use crate::panel::note_ctl::{NoteCtl, NoteSent, SaveOutcome, Wrote};
+use crate::panel::popup::{self, Accepted, Field, Popup};
 use crate::panel::reading::BrowseLink;
-use crate::panel::search::{accept_name_in_query, accept_tag_in_query, match_names, match_tags, search_name_query, search_tag_query, tag_query, NameOp};
+use crate::panel::route::{self, PickedFor, PicturesTo, Top};
 use crate::panel::search_ctl::SearchCtl;
 use crate::placement::Rect;
 use crate::platform::login::{LoginItem, LoginState, NOT_AVAILABLE, SET_FAILED};
@@ -1142,7 +1143,7 @@ pub(crate) struct Ctl {
     pub(crate) theme: ThemeCtl,
     /// The note view (the router drives it): edit and append buffers, leave drafts.
     note: Rc<NoteCtl>,
-    /// The `#` popup: the tags loaded when it opened, and the rows it shows now.
+    /// The popup at the caret (`#`, `[[`, search's names), and the rows it shows now.
     tags: RefCell<TagState>,
     /// Where notices for the menu-bar icon go: the tray in the app (set once the tray exists), a capture in tests.
     toast_sink: RefCell<Rc<dyn Fn(&Notice)>>,
@@ -1257,17 +1258,6 @@ fn came_back_later(back: &std::sync::Mutex<Vec<CameBack>>, b: CameBack) {
     });
 }
 
-/// Where pictures picked in the panel go, as `Ctl::picked_for` reads it when the dialog opens and again when it closes:
-/// once it changed, they aren't attached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PickedFor {
-    to: PicturesTo,
-    /// The panel's show (`Compose::show_seq`).
-    show: u64,
-    /// For the note being edited, what the editor showed (`NoteCtl::shows`).
-    note: Option<u64>,
-}
-
 /// The panel's picture dialog is up: the Shell was told as it opened (its losing the keyboard to the dialog is no click
 /// away), and is told it closed when this goes, with the dialog's answer or without one.
 struct PickerOpen(Rc<dyn Fn(bool)>);
@@ -1283,15 +1273,6 @@ impl Drop for PickerOpen {
     fn drop(&mut self) {
         (self.0)(false);
     }
-}
-
-/// Where pictures coming into the panel (picked or pasted) go (`Ctl::pictures_go_to`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PicturesTo {
-    /// Compose's chips: compose and the history drawer, and an append, which saves them.
-    Compose,
-    /// The note being edited, after the caret's line.
-    Note,
 }
 
 /// Where `Ctl::sync_waiting` sends the line to pin on the menu-bar icon (`None`: unpin it).
@@ -1321,32 +1302,6 @@ impl Default for DragHooks {
     }
 }
 
-/// Most rows the `#` popup shows.
-const TAG_ROWS: usize = 8;
-// One popup, sized for one row limit in every mode.
-const _: () = assert!(TAG_ROWS == linkpick::MAX_ROWS);
-
-/// Which opener the one popup serves: a `#` tag, an `app:` / `project:` name in search (for that operator), or a `[[` /
-/// `@@` link.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum PopupMode {
-    #[default]
-    Tag,
-    Name(NameOp),
-    Link,
-}
-
-impl PopupMode {
-    /// What its rows are, as the popup's accessible name says (`TagPopup`'s `names`; a link picker names its own).
-    fn names(self) -> &'static str {
-        match self {
-            PopupMode::Tag | PopupMode::Link => "Tag",
-            PopupMode::Name(NameOp::App) => "App",
-            PopupMode::Name(NameOp::Project) => "Project",
-        }
-    }
-}
-
 /// The text the editing tools act on (`Ctl::editing`): the single editor's (`run` `None`), or a column run's, with its
 /// selection from `anchor` to `caret` (bytes).
 struct Editing {
@@ -1356,38 +1311,11 @@ struct Editing {
     caret: usize,
 }
 
-/// What the popup holds between keystrokes. The tags and the names load once per opening; the link sources once per
-/// link query.
+/// The popup (`panel::popup`), and the model its rows are shown from.
 #[derive(Default)]
 struct TagState {
-    mode: PopupMode,
-    cache: Vec<service::TagCountDto>,
-    shown: Vec<service::TagCountDto>,
-    /// Name mode: the `(name, detail)` of each name its operator completes, and the names shown.
-    name_cache: Vec<(String, String)>,
-    names: Vec<String>,
-    /// Link mode: the opener of the query `sources` were loaded for, kept while that query lasts, open or closed
-    /// (`Ctl::forget_link_sources` ends it); `sources` is `None` when that load failed.
-    loaded_for: Option<usize>,
-    sources: Option<linkpick::Sources>,
-    /// Link mode: the rows shown, and the query they are for (`link_query`'s answer).
-    picks: Vec<linkpick::PickRow>,
-    link_at: Option<(usize, String)>,
+    popup: Popup,
     rows: Option<Rc<slint::VecModel<crate::TagItem>>>,
-    /// How many times the link sources were loaded.
-    #[cfg(test)]
-    loads: usize,
-}
-
-impl TagState {
-    /// The rows the popup shows now (0 on the hint row).
-    fn len(&self) -> usize {
-        match self.mode {
-            PopupMode::Tag => self.shown.len(),
-            PopupMode::Name(_) => self.names.len(),
-            PopupMode::Link => self.picks.len(),
-        }
-    }
 }
 
 thread_local! {
@@ -1679,16 +1607,24 @@ impl Ctl {
         self.kick();
     }
 
-    /// Where pictures coming into the panel go now (`PicturesTo`): the note being edited, or compose's chips (compose, an
-    /// append). `None` while the note on show can't be edited, and over the history list or search (ruling R20: they
-    /// take none, as they take no drop).
-    fn pictures_go_to(&self, ui: &PanelWindow) -> Option<PicturesTo> {
+    /// What is on top, for the shared rules (`panel::route`). A note whose window is gone reads as one that can't be
+    /// edited.
+    fn top(&self) -> Top {
         match self.nav.top_view() {
-            0 => Some(PicturesTo::Compose),
-            3 if ui.get_note_mode() != 0 => Some(PicturesTo::Compose),
-            3 => (!ui.get_read_only()).then_some(PicturesTo::Note),
-            _ => None,
+            0 => Top::Compose,
+            1 => Top::List,
+            2 => Top::Search,
+            _ => self.ui.upgrade().map_or(Top::Note { append: false, read_only: true }, |ui| Top::Note {
+                append: ui.get_note_mode() != 0,
+                read_only: ui.get_read_only(),
+            }),
         }
+    }
+
+    /// Where pictures coming into the panel go now (`route::pictures_go_to`); `None` too once the window is gone.
+    fn pictures_go_to(&self) -> Option<PicturesTo> {
+        self.ui.upgrade()?;
+        route::pictures_go_to(self.top())
     }
 
     /// A note is open in edit mode on top, as `pictures_go_to` reads it: editable or not. 📷 is the note's there, and
@@ -1697,12 +1633,10 @@ impl Ctl {
         self.nav.top_view() == 3 && self.ui.upgrade().is_some_and(|ui| ui.get_note_mode() == 0)
     }
 
-    /// Where pictures picked now would go (`PickedFor`); `None` while the panel is hidden, over the history list or
-    /// search, or while the note on show can't be edited.
-    fn picked_for(&self, ui: &PanelWindow) -> Option<PickedFor> {
-        let to = self.pictures_go_to(ui).filter(|_| self.visible.get())?;
-        let note = (to == PicturesTo::Note).then(|| self.note.shows());
-        Some(PickedFor { to, show: self.compose.borrow().show_seq(), note })
+    /// Where pictures picked now would go (`route::picked_for`); `None` too once the window is gone.
+    fn picked_for(&self) -> Option<PickedFor> {
+        self.ui.upgrade()?;
+        route::picked_for(self.visible.get(), self.top(), self.compose.borrow().show_seq(), self.note.shows())
     }
 
     /// "Attach Picture…" (the footer's button, ⌘⇧A, the editor's menu): the system's open dialog, a sheet on the panel,
@@ -1710,7 +1644,7 @@ impl Ctl {
     /// (`picked`). Nothing over the history list or search, or while the note on show can't be edited.
     fn attach_picture(&self) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let Some(asked) = self.picked_for(&ui) else { return };
+        let Some(asked) = self.picked_for() else { return };
         let open = PickerOpen::new(self.picker_hook.borrow().clone());
         let me = self.me.clone();
         let pick = self.ways_in.borrow().pick.clone();
@@ -1728,7 +1662,7 @@ impl Ctl {
     /// The dialog opened for `asked` picked `files` (none: canceled). They go there (`take_pictures`) while it is where
     /// pictures go; once the panel hid or the note left, the pictures among them aren't attached, and the notice says so.
     fn picked(&self, asked: PickedFor, files: Vec<PathBuf>) {
-        if self.ui.upgrade().and_then(|ui| self.picked_for(&ui)) == Some(asked) {
+        if self.picked_for() == Some(asked) {
             self.take_pictures(attach::Incoming::Files(files), column_ctl::Landing::AfterCaret);
         } else {
             let names: Vec<String> = attach::sort_files(files).0.into_iter().map(|p| PictureSource::File(p).name()).collect();
@@ -1743,7 +1677,7 @@ impl Ctl {
     /// (`take_pictures`), and true. False leaves the paste to the editor, as ever: text, files that aren't pictures, and
     /// anything over the history list or search, or while the note on show can't be edited.
     fn paste_pictures(&self) -> bool {
-        if self.ui.upgrade().and_then(|ui| self.pictures_go_to(&ui)).is_none() {
+        if self.pictures_go_to().is_none() {
             return false;
         }
         let read = self.ways_in.borrow().paste.clone();
@@ -1752,11 +1686,9 @@ impl Ctl {
         true
     }
 
-    /// The panel takes files dropped from Finder: it shows compose (a new note), or a note (appended to, or edited).
-    /// Over the history list or search, a drop is nothing, and so is one while the panel hides (its collapse still on
-    /// screen: the hide kept the draft already).
+    /// The panel takes files dropped from Finder now (`route::takes_drops`).
     fn takes_drops(&self) -> bool {
-        self.visible.get() && matches!(self.nav.top_view(), 0 | 3)
+        route::takes_drops(self.visible.get(), self.top())
     }
 
     /// Files dropped on the panel from Finder go where pictures go (`take_pictures`) while it takes them (`takes_drops`):
@@ -1774,7 +1706,7 @@ impl Ctl {
     /// the caret's line (`NavCtl::attach_pictures`). A dialog canceled brings none.
     fn take_pictures(&self, incoming: attach::Incoming, at: column_ctl::Landing) {
         use attach::Incoming::{Files, Pasted};
-        let Some(to) = self.ui.upgrade().and_then(|ui| self.pictures_go_to(&ui)) else { return };
+        let Some(to) = self.pictures_go_to() else { return };
         match (to, incoming) {
             (_, Files(files)) if files.is_empty() => {}
             (PicturesTo::Compose, Files(files)) => {
@@ -2616,8 +2548,7 @@ impl Ctl {
     /// compose's (`service::capture_for_note`), off the main thread (`shot_runner`). It lands in `shot_landed`. True when a
     /// capture started: none while one is out, nor while the note can't be edited (it takes no picture either).
     fn shot_into_note(&self) -> bool {
-        let asked = self.ui.upgrade().and_then(|ui| self.picked_for(&ui)).filter(|p| p.to == PicturesTo::Note);
-        let Some(asked) = asked else { return false };
+        let Some(asked) = self.picked_for().filter(|p| p.to == PicturesTo::Note) else { return false };
         if self.shot_out.replace(true) {
             return false;
         }
@@ -2638,7 +2569,7 @@ impl Ctl {
     fn shot_landed(&self, asked: PickedFor, r: Result<capture::PendingShot, crate::platform::CaptureError>) {
         self.shot_out.set(false);
         match r {
-            Ok(s) if self.ui.upgrade().and_then(|ui| self.picked_for(&ui)) == Some(asked) => {
+            Ok(s) if self.picked_for() == Some(asked) => {
                 let shot = PictureSource::Screenshot { png: s.png, captured: s.captured };
                 self.nav.attach_pictures(vec![shot], column_ctl::Landing::AfterCaret);
             }
@@ -2720,30 +2651,17 @@ impl Ctl {
         self.render();
     }
 
-    /// Opens, refreshes or closes the popup for the editor text before the caret (in column mode, the focused run's):
-    /// the link picker for a `[[` or `@@` query (it wins over a `#word` at the same caret), else the `#` popup. Compose,
-    /// the history drawer's editor and an editable note take it, with the caret collapsed; a read-only note never does
-    /// (search has `update_search_tags`: tags, and `app:` / `project:` names).
+    /// The editor's text changed (in column mode, the focused run's): the popup opens, refreshes or closes for the text
+    /// before the caret (`Popup::update`). Compose, the history drawer's editor and an editable note take it, with the
+    /// caret collapsed; a read-only note never does (search has `update_search_tags`).
     fn update_tags(&self, ui: &PanelWindow) {
-        let e = self.editing(ui).filter(|e| e.anchor == e.caret);
-        let e = match e {
-            Some(e) if matches!(self.nav.top_view(), 0 | 1 | 3) && !ui.get_read_only() => e,
-            _ => {
-                self.forget_link_sources();
-                self.nav.set_tag_popup(false);
-                return;
-            }
-        };
-        let (text, b) = (e.text.as_str(), e.caret);
-        if let Some((opener, query)) = linkpick::link_query(text, b) {
-            return self.open_link_popup(ui, opener, query);
-        }
-        self.forget_link_sources();
-        let Some((_, name)) = tag_query(text, b) else {
+        let e = self.editing(ui).filter(|e| e.anchor == e.caret && self.nav.top_view() != 2);
+        let Some(e) = e else {
+            self.forget_link_sources();
             self.nav.set_tag_popup(false);
             return;
         };
-        self.open_tag_popup(ui, &name, true);
+        self.update_popup(ui, Field::Editor { read_only: ui.get_read_only() }, &e.text, e.caret);
     }
 
     /// The search caret moved (also after typing, an accepted tag or name, or a pill click): the popup follows the
@@ -2756,151 +2674,55 @@ impl Ctl {
         }
     }
 
-    /// The user typed in the search bar: the popup follows a `#name` that starts a term before the caret, else the
-    /// `app:` / `project:` term the caret is in.
+    /// The user typed in the search bar: the popup follows the term the caret is in (`Popup::update`).
     fn update_search_tags(&self, q: &str) {
         let Some(ui) = self.ui.upgrade() else { return };
-        let caret = ui.get_search_caret().max(0) as usize;
-        if let Some((_, name)) = search_tag_query(q, caret) {
-            self.open_tag_popup(&ui, &name, false);
-        } else if let Some((op, _, typed)) = search_name_query(q, caret) {
-            self.open_name_popup(&ui, op, &typed);
+        self.update_popup(&ui, Field::Search, q, ui.get_search_caret().max(0) as usize);
+    }
+
+    /// Opens, refreshes or closes the popup for `text` in `field` with the caret at byte `caret`. The router may have
+    /// closed it itself since (Esc, the ⋯ menu, a level change) or never opened it (under the menu): then it opens anew,
+    /// and loads what it lists again. No `tags` borrow is held across a Slint call.
+    fn update_popup(&self, ui: &PanelWindow, field: Field, text: &str, caret: usize) {
+        let (up, today) = (self.nav.tag_popup_open(), self.now().date_naive());
+        let open = {
+            let popup = &mut self.tags.borrow_mut().popup;
+            if !up {
+                popup.close();
+            }
+            popup.update(&self.st, field, text, caret, today)
+        };
+        if open {
+            self.show_popup(ui);
         } else {
             self.nav.set_tag_popup(false);
         }
     }
 
-    /// Opens or refreshes the popup on the names `op` completes that contain `typed` (apps from the index, with their
-    /// note counts; projects from their rules), or closes it when none does: name mode has no hint row. The names load
-    /// when it opens for `op` (from closed, another mode or the other operator). Nothing here runs under a borrow that
-    /// Slint callbacks could re-enter.
-    fn open_name_popup(&self, ui: &PanelWindow, op: NameOp, typed: &str) {
-        let was_open = self.nav.tag_popup_open() && self.tags.borrow().mode == PopupMode::Name(op);
-        let loaded = match op {
-            _ if was_open => None,
-            NameOp::App => service::apps_logic(&self.st).ok().map(|v| v.into_iter().map(|a| (a.display, a.count.to_string())).collect()),
-            NameOp::Project => Some(crate::projects::pick_list(&self.st).into_iter().map(|(_, name)| (name, String::new())).collect()),
-        };
-        if !was_open && loaded.is_none() {
-            self.nav.set_tag_popup(false);
-            return;
-        }
-        let items: Vec<crate::TagItem> = {
-            let mut t = self.tags.borrow_mut();
-            t.mode = PopupMode::Name(op);
-            if let Some(v) = loaded {
-                t.name_cache = v;
-            }
-            let rows = match_names(&t.name_cache, typed, TAG_ROWS);
-            t.names = rows.iter().map(|(name, _)| name.clone()).collect();
-            rows.into_iter().map(|(name, detail)| crate::TagItem { label: name.into(), count: detail.into() }).collect()
-        };
-        if items.is_empty() {
-            self.nav.set_tag_popup(false);
-            return;
-        }
-        self.show_popup(ui, items, false, PopupMode::Name(op));
-    }
-
-    /// Opens or refreshes the `#` popup on the tags matching `name`, or closes it when none does. With no tags at
-    /// all it shows the hint row when `hint_row`, else it closes. The tags load when it opens in tag mode (from closed,
-    /// or from the link picker). Nothing here runs under a borrow that Slint callbacks could re-enter.
-    fn open_tag_popup(&self, ui: &PanelWindow, name: &str, hint_row: bool) {
-        let was_open = self.nav.tag_popup_open() && self.tags.borrow().mode == PopupMode::Tag;
-        let loaded = if was_open { None } else { service::tags_logic(&self.st).ok() };
-        if !was_open && loaded.is_none() {
-            self.nav.set_tag_popup(false); // no link rows stay up for a `#word`
-            return;
-        }
-        let (hint, items) = {
-            let mut t = self.tags.borrow_mut();
-            t.mode = PopupMode::Tag;
-            if let Some(v) = loaded {
-                t.cache = v;
-            }
-            let hint = hint_row && t.cache.is_empty();
-            t.shown = if hint { Vec::new() } else { match_tags(&t.cache, name, TAG_ROWS) };
-            let items: Vec<crate::TagItem> =
-                t.shown.iter().map(|x| crate::TagItem { label: format!("#{}", x.display).into(), count: x.count.to_string().into() }).collect();
-            (hint, items)
-        };
-        if !hint && items.is_empty() {
-            self.nav.set_tag_popup(false);
-            return;
-        }
-        self.show_popup(ui, items, hint, PopupMode::Tag);
-    }
-
-    /// Opens or refreshes the link picker on the candidates for `query`, typed after the `[[` or `@@` at byte `opener`,
-    /// or closes it when there are none (link mode has no hint row). What it searches loads once per query, not per
-    /// keystroke: the first keystroke of the query at `opener` loads it, and the rest reuse it, the popup open or
-    /// closed. A load that fails is logged once and leaves the popup closed for the rest of that query. Past the newest
-    /// notes it loads, each new query text is one indexed search (`linkpick::top_up`).
-    fn open_link_popup(&self, ui: &PanelWindow, opener: usize, query: String) {
-        if self.tags.borrow().loaded_for != Some(opener) {
-            let loaded = linkpick::load_sources(&self.st).map_err(|e| log::warn!("link picker: {e}")).ok();
-            let mut t = self.tags.borrow_mut();
-            (t.loaded_for, t.sources) = (Some(opener), loaded);
-            #[cfg(test)]
-            {
-                t.loads += 1;
-            }
-        }
-        let today = self.now().date_naive();
-        let items: Option<Vec<crate::TagItem>> = {
-            let mut g = self.tags.borrow_mut();
-            let t = &mut *g;
-            if let Some(src) = t.sources.as_mut() {
-                // Past the pool, the index is searched for the words typed: once per query text, a failure logged.
-                if let Err(e) = linkpick::top_up(&self.st, src, &query) {
-                    log::warn!("link picker: {e}");
-                }
-            }
-            match t.sources.as_ref() {
-                None => None,
-                Some(src) => {
-                    t.mode = PopupMode::Link;
-                    t.picks = linkpick::candidates(src, &query, today);
-                    t.link_at = Some((opener, query));
-                    Some(t.picks.iter().map(|r| crate::TagItem { label: r.label.as_str().into(), count: r.detail.as_str().into() }).collect())
-                }
-            }
-        };
-        match items {
-            Some(items) if !items.is_empty() => self.show_popup(ui, items, false, PopupMode::Link),
-            _ => self.nav.set_tag_popup(false),
-        }
-    }
-
-    /// Ends the link picker's query: the next `[[` or `@@` loads what it searches again. After an edit that leaves
-    /// the query, an accepted link, a save, a hide and a change in the notes folder.
+    /// Ends the link picker's query (`Popup::forget_link_sources`): after a save, a hide and a change in the notes
+    /// folder, and with nothing to type in or a selection.
     fn forget_link_sources(&self) {
-        let mut t = self.tags.borrow_mut();
-        (t.loaded_for, t.sources) = (None, None);
+        self.tags.borrow_mut().popup.forget_link_sources();
     }
 
-    /// Shows `items` in the popup, the first one selected (none on the hint row), as `mode` has them (wide for the link
-    /// picker; named for what they are: tags, apps or projects), and opens it. No `tags` borrow is held across a Slint
-    /// call.
-    fn show_popup(&self, ui: &PanelWindow, items: Vec<crate::TagItem>, hint: bool, mode: PopupMode) {
-        let (model, fresh) = {
+    /// Shows the popup's rows, the first one selected (none on the hint row), wide for the link picker and named for what
+    /// they are (tags, apps or projects), and opens it. No `tags` borrow is held across a Slint call.
+    fn show_popup(&self, ui: &PanelWindow) {
+        let (model, fresh, items, hint, wide, names) = {
             let mut t = self.tags.borrow_mut();
-            match &t.rows {
-                Some(m) => (m.clone(), false),
-                None => {
-                    let m = Rc::new(slint::VecModel::default());
-                    t.rows = Some(m.clone());
-                    (m, true)
-                }
-            }
+            let fresh = t.rows.is_none();
+            let model = t.rows.get_or_insert_with(|| Rc::new(slint::VecModel::default())).clone();
+            let p = &t.popup;
+            let items = p.rows().iter().map(|r| crate::TagItem { label: r.label.as_str().into(), count: r.detail.as_str().into() }).collect();
+            (model, fresh, items, p.hint(), p.wide(), p.mode().names())
         };
         if fresh {
             ui.set_tag_items(slint::ModelRc::from(model.clone()));
         }
         sync_rows(&model, items);
         ui.set_tag_hint(hint);
-        ui.set_tag_popup_wide(mode == PopupMode::Link);
-        ui.set_tag_popup_names(mode.names().into());
+        ui.set_tag_popup_wide(wide);
+        ui.set_tag_popup_names(names.into());
         ui.set_tag_sel(if hint { -1 } else { 0 });
         self.nav.set_tag_popup(true);
     }
@@ -2911,75 +2733,62 @@ impl Ctl {
         if !self.nav.tag_popup_open() {
             return false;
         }
-        let n = self.tags.borrow().len() as i32;
-        match code {
-            0 | 1 if n > 0 => {
-                let step = if code == 0 { n - 1 } else { 1 };
-                ui.set_tag_sel((ui.get_tag_sel().max(0) + step) % n);
-                true
-            }
-            // The hint row: nothing to pick, and nothing to type either.
-            0 | 1 => true,
-            _ if n == 0 => true,
-            _ => self.accept_tag(ui.get_tag_sel()),
+        if self.tags.borrow().popup.hint() {
+            return true; // the hint row: nothing to pick, and nothing to type either
         }
+        if !matches!(code, 0 | 1) {
+            return self.accept_tag(ui.get_tag_sel());
+        }
+        let (taken, sel) = {
+            let p = &mut self.tags.borrow_mut().popup;
+            (p.step(code == 1), p.selected())
+        };
+        ui.set_tag_sel(sel as i32);
+        taken
     }
 
-    /// Replaces `#typed` before the caret with `#display` (no trailing space) as one undoable edit, and closes the
-    /// popup. False (popup closed) when the caret is no longer in a `#word`: the key is then the editor's. In search
-    /// the query takes `#display ` (one space, so the tag searches exactly), or a name its `app:` / `project:` term
-    /// (`accept_name_in_query`), and runs; a stale popup (the caret left the term) only closes, and still takes the
-    /// key, so Enter never opens the selected hit. The link picker's rows go to `accept_link`.
+    /// Row `i` of the popup, picked with Enter or Tab, or clicked: what it writes (`Popup::accept`) goes in as one
+    /// undoable edit, or, in search, is the query, which runs. False when the key is the editor's (the popup closed, as
+    /// the caret left what the rows were for). A stale popup over search only closes, and still takes the key, so Enter
+    /// never opens the selected hit. A link's rows are always the editor's, clicked as they fade out under search too.
     fn accept_tag(&self, i: i32) -> bool {
         let Some(ui) = self.ui.upgrade() else { return false };
-        let mode = self.tags.borrow().mode;
-        if mode == PopupMode::Link {
-            return self.accept_link(&ui, i);
-        }
-        let shown = self.tags.borrow().shown.get(i.max(0) as usize).cloned();
-        if self.nav.top_view() == 2 {
+        let i = i.max(0) as usize;
+        let link = self.tags.borrow().popup.mode() == popup::Mode::Link;
+        if self.nav.top_view() == 2 && !link {
             let (q, caret) = (ui.get_search_query(), ui.get_search_caret().max(0) as usize);
-            self.nav.set_tag_popup(false);
-            let accepted = match mode {
-                PopupMode::Name(op) => {
-                    let name = self.tags.borrow().names.get(i.max(0) as usize).cloned();
-                    let at = search_name_query(&q, caret).filter(|&(now, _, _)| now == op);
-                    name.zip(at).map(|(name, (_, start, _))| accept_name_in_query(&q, start, caret, op, &name))
-                }
-                _ => shown.zip(search_tag_query(&q, caret)).map(|(tag, (hash, _))| accept_tag_in_query(&q, hash, caret, &tag.display)),
-            };
-            if let Some((q, caret)) = accepted {
-                self.search.set_query(&q, caret);
+            let accepted = self.accept_row(Field::Search, &q, caret, i, None);
+            if let Accepted::Query { text, caret } = accepted {
+                self.search.set_query(&text, caret);
             }
             return true;
         }
-        let e = self.editing(&ui);
-        self.nav.set_tag_popup(false);
-        let Some(Editing { text, caret, .. }) = e else { return false };
-        let (Some(tag), Some((hash, _))) = (shown, tag_query(&text, caret)) else { return false };
-        self.replace_undoable(hash..caret, &text[hash..caret], &format!("#{}", tag.display), false);
-        true
+        let Some(Editing { text, caret, .. }) = self.editing(&ui) else {
+            self.nav.set_tag_popup(false);
+            return false;
+        };
+        let note = self.nav.note_path().map(PathBuf::from);
+        let dir = linkpick::note_dir(note.as_deref());
+        match self.accept_row(Field::Editor { read_only: ui.get_read_only() }, &text, caret, i, dir.as_deref()) {
+            Accepted::Edit { range, insert } => {
+                self.replace_undoable(range.clone(), &text[range], &insert, false);
+                true
+            }
+            Accepted::NotOurs => false,
+            Accepted::Query { .. } | Accepted::Closed => true,
+        }
     }
 
-    /// Replaces the link query the rows were for (its `[[` or `@@` and the whole query, `linkpick::accept_range`) with
-    /// pick `i`'s Markdown link as one undoable edit, the caret after it, no trailing space, and closes the popup. The
-    /// link is relative to the folder of the note being edited or appended to; in compose it climbs to the root
-    /// (`linkpick::link_markdown`), as the day folder the draft lands in is the day it is saved on. False (popup closed)
-    /// when the text no longer holds that query or the caret is outside it: the key is then the editor's.
-    fn accept_link(&self, ui: &PanelWindow, i: i32) -> bool {
-        let (pick, shown_for) = {
-            let t = self.tags.borrow();
-            (t.picks.get(i.max(0) as usize).map(|r| r.pick.clone()), t.link_at.clone())
+    /// `Popup::accept`, the router following the popup as it closes (the hint row stays up).
+    fn accept_row(&self, field: Field, text: &str, caret: usize, i: usize, note_dir: Option<&Path>) -> Accepted {
+        let (accepted, open) = {
+            let p = &mut self.tags.borrow_mut().popup;
+            (p.accept(field, text, caret, i, note_dir), p.is_open())
         };
-        let e = self.editing(ui);
-        self.nav.set_tag_popup(false);
-        let (Some(pick), Some(shown_for), Some(Editing { text, caret, .. })) = (pick, shown_for, e) else { return false };
-        let Some(range) = linkpick::accept_range(&text, caret, &shown_for) else { return false };
-        let target = self.nav.note_path().map(PathBuf::from);
-        let md = linkpick::link_markdown(&pick, linkpick::note_dir(target.as_deref()).as_deref());
-        self.replace_undoable(range.clone(), &text[range], &md, false);
-        self.forget_link_sources();
-        true
+        if !open {
+            self.nav.set_tag_popup(false);
+        }
+        accepted
     }
 
     /// ⌘B / ⌘I / Aa bar: wraps the selection in `marker` (in column mode, the focused run's).
@@ -9455,7 +9264,7 @@ pub(crate) mod key_tests {
     fn the_link_picker_loads_its_sources_once_per_query() {
         let (_d, ui, ctl) = wired_on_the_16th();
         note_at(&ctl, "GC windows", GC);
-        let loads = || ctl.tags.borrow().loads;
+        let loads = || ctl.tags.borrow().popup.loads();
         let paste = |s: &str| {
             ui.set_text(s.into());
             ui.invoke_set_selection(s.len() as i32, s.len() as i32);
@@ -9512,7 +9321,7 @@ pub(crate) mod key_tests {
         typed(w, " orchid");
         assert!(ui.get_tag_popup_open());
         assert_eq!(tag_labels(&ui), ["Zygomorphic orchid survey"]);
-        assert_eq!(ctl.tags.borrow().loads, 1, "one load for the query");
+        assert_eq!(ctl.tags.borrow().popup.loads(), 1, "one load for the query");
         chord(w, &[], slint::platform::Key::Return);
         assert_eq!(ui.get_text(), "[Zygomorphic orchid survey](../../../2026/01/2026-01-01/n0000.md)");
     }
