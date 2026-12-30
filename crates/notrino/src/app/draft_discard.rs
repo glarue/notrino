@@ -14,7 +14,6 @@
 //! code (`panel::discard`); the prompt, the line and the editor are here.
 
 use std::rc::Rc;
-use std::time::Instant;
 
 use super::Ctl;
 use crate::panel::discard::{self, Discarded};
@@ -55,13 +54,13 @@ impl Ctl {
             return;
         }
         self.sync_text();
-        let done = discard::discard(&mut self.compose.borrow_mut(), &self.st, Instant::now());
+        let done = discard::discard(&mut self.compose.borrow_mut(), &self.st);
         match done {
             Discarded::Parked { replaced, waiting } => {
                 if let Some(t) = replaced {
                     self.commit_trash(t);
                 }
-                let replaced = self.compose.borrow_mut().start_trash(waiting);
+                let replaced = waiting.start(&mut self.compose.borrow_mut());
                 if let Some(t) = replaced {
                     self.commit_trash(t); // none: it was taken above
                 }

@@ -2775,17 +2775,14 @@ impl Ctl {
                 true
             }
             Accepted::NotOurs => false,
-            Accepted::Query { .. } | Accepted::Closed => true,
+            Accepted::Query { .. } | Accepted::Closed | Accepted::Taken => true,
         }
     }
 
-    /// `Popup::accept`, the router following the popup as it closes (the hint row stays up).
+    /// `Popup::accept`, the router following the popup as it closes (it stays up on the hint row alone).
     fn accept_row(&self, field: Field, text: &str, caret: usize, i: usize, note_dir: Option<&Path>) -> Accepted {
-        let (accepted, open) = {
-            let p = &mut self.tags.borrow_mut().popup;
-            (p.accept(field, text, caret, i, note_dir), p.is_open())
-        };
-        if !open {
+        let accepted = self.tags.borrow_mut().popup.accept(field, text, caret, i, note_dir);
+        if accepted != Accepted::Taken {
             self.nav.set_tag_popup(false);
         }
         accepted

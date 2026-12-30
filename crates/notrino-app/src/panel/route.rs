@@ -1,5 +1,5 @@
 //! What the panel does by what is on top in it: where pictures go, whether it takes a drop, whether Discard applies, and
-//! what Save saves.
+//! what the Save button would save.
 
 /// What is on top in the panel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,9 +64,9 @@ pub fn discard_shown(top: Top, discardable: bool) -> bool {
     discardable && matches!(top, Top::Compose | Top::List)
 }
 
-/// What the footer's Save button does.
+/// The footer's Save button, by what a press on it would do (what a save did is `service::SaveKind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SaveKind {
+pub enum SaveButton {
     /// Saves the box as a new note.
     New,
     /// Saves the note being edited.
@@ -75,23 +75,23 @@ pub enum SaveKind {
     Append,
 }
 
-impl SaveKind {
+impl SaveButton {
     /// The button's text.
     pub fn label(self) -> &'static str {
         match self {
-            SaveKind::New => "Save",
-            SaveKind::Edit => "Save edit",
-            SaveKind::Append => "Append",
+            SaveButton::New => "Save",
+            SaveButton::Edit => "Save edit",
+            SaveButton::Append => "Append",
         }
     }
 }
 
-/// What Save does with `top` on top; `None` over search, which has nothing to save.
-pub fn save_kind(top: Top) -> Option<SaveKind> {
+/// The Save button with `top` on top; `None` over search, which has nothing to save.
+pub fn save_button(top: Top) -> Option<SaveButton> {
     match top {
-        Top::Compose | Top::List => Some(SaveKind::New),
-        Top::Note { append: true, .. } => Some(SaveKind::Append),
-        Top::Note { append: false, .. } => Some(SaveKind::Edit),
+        Top::Compose | Top::List => Some(SaveButton::New),
+        Top::Note { append: true, .. } => Some(SaveButton::Append),
+        Top::Note { append: false, .. } => Some(SaveButton::Edit),
         Top::Search => None,
     }
 }
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn the_save_button_is_named_for_what_it_does() {
-        let label = |t| save_kind(t).map(SaveKind::label);
+        let label = |t| save_button(t).map(SaveButton::label);
         assert_eq!(ALL.map(label), [Some("Save"), Some("Save"), None, Some("Append"), Some("Save edit"), Some("Save edit")]);
     }
 }

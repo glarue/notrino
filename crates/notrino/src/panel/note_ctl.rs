@@ -28,6 +28,7 @@ use crate::lines::Ink;
 use crate::panel::column_ctl::{ColumnCtl, Landing};
 use crate::panel::compose::AUTOSAVE_DELAY;
 use crate::panel::reading::{caret_for, lines, link_to, LinkTo, Reading};
+use crate::panel::route::SaveButton;
 use crate::panel::stack::{self, leave_drafts, unchanged, Bufs, DraftReq, Fetch, Mode, NoteLevel};
 use crate::service::{self, Kept, NoteRead, OpenNoteDto, Resolve, SaveShot, Sent};
 use crate::PanelWindow;
@@ -1288,7 +1289,7 @@ impl NoteCtl {
                 ui.set_trash_enabled(n.mode == Mode::Edit && n.fetch.is_none());
                 self.publish_two_devices(&ui, Some(n));
                 ui.set_read_only(n.mode == Mode::Edit && (!n.editable || n.base_hash.is_none()));
-                ui.set_save_label(if n.mode == Mode::Edit { "Save edit" } else { "Append" }.into());
+                ui.set_save_label(if n.mode == Mode::Edit { SaveButton::Edit } else { SaveButton::Append }.label().into());
                 ui.set_can_save(stack::note_can_save(n, ui.get_text().trim().is_empty(), self.attached()));
             }
             None => {
@@ -1302,7 +1303,7 @@ impl NoteCtl {
                 // The trash button with no note on top is `Ctl::render`'s: a reopened draft's Discard, or none.
                 self.publish_two_devices(&ui, None);
                 ui.set_read_only(false);
-                ui.set_save_label("Save".into());
+                ui.set_save_label(SaveButton::New.label().into());
             }
         }
     }

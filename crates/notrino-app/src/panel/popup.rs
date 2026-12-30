@@ -61,9 +61,11 @@ pub enum Accepted {
     Edit { range: Range<usize>, insert: String },
     /// The search bar's new query, and the caret's byte offset in it.
     Query { text: String, caret: usize },
-    /// Nothing goes in, and the key is still taken: a stale popup over the search bar, closed now (so Enter never opens
-    /// the selected hit), or the hint row, which stays.
+    /// It closed, nothing goes in, and the key is still taken: a stale popup over the search bar (so Enter never opens
+    /// the selected hit).
     Closed,
+    /// Nothing goes in, the key is taken, and the popup stays: the hint row.
+    Taken,
     /// It closed, and the key is the editor's: the caret left what the rows were for.
     NotOurs,
 }
@@ -237,10 +239,11 @@ impl Popup {
     /// `#display ` (one space, so the tag searches exactly), or a name in its `app:` / `project:` term. A link replaces
     /// the whole query its rows were for (`linkpick::accept_range`) with Markdown relative to `note_dir`, the folder of
     /// the note being edited or appended to; `None` in compose, whose links climb to the root
-    /// (`linkpick::link_markdown`), as the day folder the draft lands in is the day it is saved on. The popup closes.
+    /// (`linkpick::link_markdown`), as the day folder the draft lands in is the day it is saved on. The popup closes,
+    /// except on the hint row (`Accepted::Taken`).
     pub fn accept(&mut self, field: Field, text: &str, caret: usize, i: usize, note_dir: Option<&Path>) -> Accepted {
         if self.open && self.hint {
-            return Accepted::Closed;
+            return Accepted::Taken;
         }
         self.open = false;
         match field {
@@ -338,12 +341,16 @@ mod tests {
         service::index_saved(st, &r.rel);
     }
 
+    fn seed_tags(st: &AppState) {
+        for (i, t) in ["a #work", "b #work", "c #home", "d #wine"].iter().enumerate() {
+            note(st, t, &format!("2026-11-05T09:0{i}"));
+        }
+    }
+
     /// `app`, with three tags on four notes.
     fn tagged() -> (tempfile::TempDir, AppState) {
         let (d, st) = app();
-        for (i, t) in ["a #work", "b #work", "c #home", "d #wine"].iter().enumerate() {
-            note(&st, t, &format!("2026-11-05T09:0{i}"));
-        }
+        seed_tags(&st);
         (d, st)
     }
 
@@ -417,7 +424,7 @@ mod tests {
         assert!(p.hint() && p.rows().is_empty());
         assert!(p.step(true) && p.step(false), "↑ and ↓ are taken, and pick nothing");
         assert_eq!(p.selected(), 0);
-        assert_eq!(p.accept(EDITOR, "#a", 2, 0, None), Accepted::Closed, "Enter is taken");
+        assert_eq!(p.accept(EDITOR, "#a", 2, 0, None), Accepted::Taken);
         assert!(p.is_open() && p.hint(), "and the hint stays");
         note(&st, "x #ab", GC);
         p.close();
@@ -660,10 +667,10 @@ mod tests {
         let (_d, st) = app();
         let mut p = Popup::default();
         assert!(!typed(&mut p, &st, Field::Search, "#a") && !p.hint() && !p.is_open(), "no tags: no hint row in search");
-        note(&st, "a #work #wine", GC);
+        seed_tags(&st);
         assert!(!typed(&mut p, &st, Field::Search, "#a x#w"), "the # does not start a term");
         assert!(typed(&mut p, &st, Field::Search, "#a x#w #w"));
-        assert_eq!(labels(&p).len(), 2);
+        assert_eq!(labels(&p), ["#work", "#wine"]);
     }
 
     #[test]
