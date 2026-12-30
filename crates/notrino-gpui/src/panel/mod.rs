@@ -150,7 +150,7 @@ impl PanelUi for PanelUiHandle {
     }
 
     fn text_kept_nowhere(&self) -> bool {
-        self.ctl.compose().retained.is_some()
+        self.ctl.text_kept_nowhere()
     }
 }
 

@@ -357,6 +357,9 @@ mod tests {
         mark_text(cx, &field, "に");
         assert_eq!(drawn(&editor, cx), []);
         press(cx, "secondary-z");
+        // The step it takes back, once the input method has let go, as the panel's view does.
+        cx.update(|window, cx| Editor::finish_undo(&editor, window, cx));
+        cx.run_until_parked();
         assert_eq!(editor.read_with(cx, |e, cx| e.text(cx)), "a **b** c");
         assert_eq!(drawn(&editor, cx), was);
     }

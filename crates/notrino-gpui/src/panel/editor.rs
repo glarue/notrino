@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{div, prelude::*, px, relative, Action, App, Bounds, Context, Entity, EntityInputHandler as _, EventEmitter};
-use gpui::{MouseButton, MouseDownEvent, Pixels, Point, SharedString, Subscription, Window};
+use gpui::{Focusable as _, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Subscription, Window};
 use gpui_component::input::{Backspace, Copy, CorrectSpelling, Cut, Escape, Indent, IndentInline, Outdent, OutdentInline};
 use gpui_component::input::{InputEvent, Misspelling, Rope, RopeExt as _, Textarea, TextareaState};
 use gpui_component::input::{Paste, Redo, SelectAll, Undo};
@@ -43,7 +43,7 @@ pub enum EditorEvent {
     Focused,
     Blurred,
     /// Esc or Undo canceled what an input method was composing: the field has dropped it, and the input method still
-    /// holds it.
+    /// holds it. After an Undo, `finish_undo` is owed once the input method has dropped it too.
     CompositionCanceled,
 }
 
@@ -63,6 +63,9 @@ pub struct Editor {
     seen: Seen,
     /// The committed text at the last `Edited`, or as `clear`, `load` or `drop_composition` left it.
     told: Rope,
+    /// The text an Undo that canceled a composition left, while the step it goes on to take back waits for
+    /// `finish_undo`. No `Edited` meanwhile: the text is in passing.
+    held_undo: Option<Rope>,
     speller: Rc<Speller>,
     styler: Styler,
     /// The text has changed since the styles were set, or was replaced by the same: they moved with it, those of what
@@ -128,6 +131,7 @@ impl Editor {
             unstyled: false,
             right_click: Point::default(),
             press: None,
+            held_undo: None,
             offered: None,
             height: px((FONT_PX * LINE_HEIGHT).round() + 2. * INSET_Y),
             #[cfg(test)]
@@ -170,7 +174,7 @@ impl Editor {
             None if self.unstyled => self.restyle(true, window, cx),
             None => {}
         }
-        if !self.is_composing() && self.seen.text != self.told {
+        if !self.is_composing() && self.held_undo.is_none() && self.seen.text != self.told {
             self.told = self.seen.text.clone();
             self.reveal_caret(cx);
             cx.emit(EditorEvent::Edited);
@@ -284,6 +288,7 @@ impl Editor {
     /// `text`, with the caret at its end and nothing to undo.
     pub fn load(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let end = text.len();
+        self.held_undo = None;
         self.speller.start_over();
         self.field.update(cx, |f, cx| {
             f.set_value(text.to_string(), window, cx);
@@ -526,16 +531,31 @@ impl Editor {
     }
 
     /// While composing, the library's Undo takes the composition back but keeps it for Redo. Here it is canceled, which
-    /// keeps nothing. A selection it had replaced is an undo step then, and the library's Undo goes on to bring it back.
+    /// keeps nothing. A selection it had replaced is an undo step then, which brings it back selected; that step waits
+    /// for `finish_undo`, once the input method has dropped the composition too. It may answer with an empty
+    /// composition, which deletes a selection: what this leaves is a caret.
     fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
         if self.field_composes(cx) {
+            cx.stop_propagation();
             self.cancel_composition(window, cx);
             self.look(window, cx);
-            if self.seen.text == self.told {
-                cx.stop_propagation();
-            }
+            self.held_undo = (self.seen.text != self.told).then(|| self.seen.text.clone());
             cx.emit(EditorEvent::CompositionCanceled);
         }
+    }
+
+    /// The step an Undo that canceled a composition held back (`undo`), taken back now, once the input method has dropped
+    /// the composition too: the selection the composition had replaced comes back. Not if the text changed meanwhile;
+    /// then that text is told. Outside the editor's own update: the Undo goes through the field's keys.
+    pub fn finish_undo(editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
+        let field = editor.update(cx, |e, cx| {
+            let left = e.held_undo.take()?;
+            (!e.field_composes(cx) && *e.field.read(cx).text() == left).then(|| e.field.focus_handle(cx))
+        });
+        if let Some(field) = field {
+            field.dispatch_action(&Undo, window, cx);
+        }
+        editor.update(cx, |e, cx| e.note(window, cx));
     }
 
     /// The menu for the field's last right-click.
@@ -802,6 +822,13 @@ mod tests {
 
         fn undo(&mut self) {
             press(self.cx, "secondary-z");
+        }
+
+        /// What the panel's view does once the input method has dropped a composition an Undo canceled.
+        fn finish_undo(&mut self) {
+            let editor = self.editor.clone();
+            self.cx.update(|window, cx| Editor::finish_undo(&editor, window, cx));
+            self.cx.run_until_parked();
         }
 
         fn redo(&mut self) {
@@ -1140,15 +1167,37 @@ mod tests {
         assert_eq!(r.text(), "ab");
         r.undo();
         assert_eq!(r.text(), "");
-        // What was under it comes back.
+        // What was under it comes back, once the input method has dropped the composition too: until then a caret,
+        // which an empty composition it may answer with leaves as it is.
         r.start("a word b", 2..6);
         r.mark("に");
         r.undo();
+        assert_eq!((r.whole().as_str(), r.selection(), r.passed_on()), ("a  b", 2..2, 0));
+        r.with(|e, window, cx| e.field().update(cx, |f, cx| f.replace_text_in_range(None, "", window, cx)));
+        assert_eq!(r.whole(), "a  b");
+        r.finish_undo();
         assert_eq!((r.whole().as_str(), r.selection()), ("a word b", 2..6));
         assert_eq!(r.edits(), 0, "the text is the one last told");
         r.redo();
         assert_eq!(r.text(), "a  b", "without what was composed");
         assert_eq!(r.last_heard(), Some((EditorEvent::Edited, "a  b".into(), false)));
+    }
+
+    /// The step an Undo held back while it canceled a composition isn't taken back once other text came in meanwhile:
+    /// that text is told.
+    #[gpui::test]
+    fn a_held_undo_is_dropped_when_the_text_changed_meanwhile(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("a word b", 2..6);
+        r.mark("に");
+        r.undo();
+        r.typed("x");
+        assert_eq!(r.edits(), 0, "the text is in passing");
+        r.finish_undo();
+        assert_eq!((r.text().as_str(), r.passed_on()), ("a x b", 0));
+        assert_eq!(r.last_heard(), Some((EditorEvent::Edited, "a x b".into(), false)));
+        r.finish_undo();
+        assert_eq!((r.text().as_str(), r.edits()), ("a x b", 1), "once");
     }
 
     /// The editor hears of a mark only once the update that made it ends: until then its remembered range is the old

@@ -407,8 +407,7 @@ impl PanelOps for PanelHost {
         self.win.invalidateShadow();
     }
 
-    /// The view's input context drops its marked text (`discardMarkedText`): the input method forgets the composition
-    /// the field has already dropped.
+    /// The view's input context drops its marked text (`discardMarkedText`): the input method forgets the composition.
     fn discard_composition(&self) {
         // SAFETY: on the main thread. `inputContext` is NSView's (nil for a view that takes no text), and
         // `discardMarkedText` NSTextInputContext's.

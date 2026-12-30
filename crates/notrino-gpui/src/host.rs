@@ -103,13 +103,14 @@ impl<P: PanelOps, U: PanelUi> Host for ShellHost<P, U> {
         self.ui.returned();
     }
 
-    /// The window goes, then the panel's side: the field drops what is being composed and keeps its text. Then the
-    /// input method drops the composition too, after the hide's trace event: nothing waits on it.
+    /// The window goes; the input method drops what it composes, while the field still holds it, so anything it commits
+    /// in answer lands in place of it (GPUI's own order, at a press); then the panel's side: the field drops what is
+    /// left of it and keeps its text.
     fn hide(&mut self) {
         self.panel.hide();
+        self.panel.discard_composition();
         self.ui.hidden();
         trace::log("hidden");
-        self.panel.discard_composition();
     }
 
     fn release(&mut self) -> bool {
@@ -245,7 +246,7 @@ mod tests {
         assert_eq!(r.panel.calls(), ["record_front", &fresh, &at, "set_card_rect 0,240,640", "focus_field", "set_dock Regular"]);
     }
 
-    /// Once the window is gone and the field has dropped what was being composed, the input method drops it too.
+    /// Once the window is gone the input method drops what it composes, then the field.
     #[test]
     fn a_hide_asks_the_panel_to_let_go_and_tells_it_once_the_window_is_gone() {
         let mut r = rig(one_display(), Some((700.0, 400.0)));
@@ -258,7 +259,7 @@ mod tests {
         r.panel.lets_go.set(true);
         shell.handle(Input::Esc, &mut r.host);
         let calls = r.panel.calls();
-        assert_eq!(calls[..4], ["release", "hide", "hidden", "discard_composition"], "{calls:?}");
+        assert_eq!(calls[..4], ["release", "hide", "discard_composition", "hidden"], "{calls:?}");
     }
 
     #[test]
@@ -387,7 +388,7 @@ mod tests {
             self.ctl.flush_drafts(&self.text.borrow())
         }
         fn text_kept_nowhere(&self) -> bool {
-            self.ctl.compose().retained.is_some()
+            self.ctl.text_kept_nowhere()
         }
     }
 

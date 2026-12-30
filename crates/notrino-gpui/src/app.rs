@@ -107,7 +107,7 @@ impl PanelUi for NoPanelUi {
         self.0.flush_drafts("")
     }
     fn text_kept_nowhere(&self) -> bool {
-        self.0.compose().retained.is_some()
+        self.0.text_kept_nowhere()
     }
 }
 
@@ -160,6 +160,20 @@ impl Ends {
 struct Composing {
     ctl: Rc<ComposeCtl>,
     ends: Rc<Ends>,
+}
+
+impl Composing {
+    /// The first show after an update is ready says so in the footer, once (the Slint app's `connect_ready_hint`); the
+    /// line ends once the update isn't ready.
+    fn follow(&self, update: &Rc<UpdateCtl>) {
+        *self.ends.update.borrow_mut() = Rc::downgrade(update);
+        let c = Rc::downgrade(&self.ctl);
+        update.on_change(move |s| {
+            if let (false, Some(c)) = (matches!(s, Status::Ready(_)), c.upgrade()) {
+                c.end_ready_hint();
+            }
+        });
+    }
 }
 
 /// The queue's `push`, once the queue exists: where the panel's view and its native window send their inputs.
@@ -370,14 +384,7 @@ fn rest<P: PanelOps + 'static, U: PanelUi + 'static>(
     let tray_switch = TraySwitch::new();
     // The updater, its first look a minute from now. (The menu-bar menu follows it once the tray is built.)
     let update = notrino_app::update::ctl::for_app(&st, VERSION, ui_loop::ui(), || dispatch_later(Input::Quit));
-    // The first show after an update is ready says so in the footer, once; the line ends once the update isn't ready.
-    *compose.ends.update.borrow_mut() = Rc::downgrade(&update);
-    let c = Rc::downgrade(&compose.ctl);
-    update.on_change(move |s| {
-        if let (false, Some(c)) = (matches!(s, Status::Ready(_)), c.upgrade()) {
-            c.end_ready_hint();
-        }
-    });
+    compose.follow(&update);
     update.start();
     // The Shell behind the input queue, over the shell host. GPUI quits on the job task's next turn: Quit may be
     // handled inside a GPUI update, where the app is borrowed.
@@ -477,6 +484,7 @@ fn rest<P: PanelOps + 'static, U: PanelUi + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panel::compose_ctl::tests::toaster_on;
     use crate::testrig;
     use gpui::{div, Context, IntoElement, Render, TestAppContext, Window};
     use std::cell::{Cell, RefCell};
@@ -505,16 +513,6 @@ mod tests {
         });
     }
 
-    /// A toaster over a switched-off icon switch, on `ml`, and what the switch's sink heard.
-    fn toaster_on(ml: &Arc<notrino_app::uiloop::ManualLoop>) -> (Rc<Toaster>, Rc<RefCell<Vec<bool>>>) {
-        let (tray, log) = (TraySwitch::new(), Rc::new(RefCell::new(vec![])));
-        let l = log.clone();
-        tray.set_sink(move |on| l.borrow_mut().push(on));
-        tray.sync_unattached(&notrino_core::Settings { menu_bar_icon: false, ..Default::default() }, false);
-        let t = tray.clone();
-        (Rc::new(Toaster::new(None, Rc::new(move |on| t.hold(on)), None, ml.ui())), log)
-    }
-
     /// A pinned line holds the icon on and stays under toasts: each toast shows over it, and it comes back when the toast
     /// ends; only unpinning lets the icon go.
     #[test]
@@ -533,6 +531,41 @@ mod tests {
         assert_eq!((log.borrow().clone(), toaster.text().as_deref()), (vec![false, true], Some("Saved")), "a toast that showed held keeps the icon until it ends");
         ml.advance(Duration::from_millis(1300));
         assert_eq!((log.borrow().clone(), toaster.text()), (vec![false, true, false], None));
+    }
+
+    /// The ready line over a real updater, as `rest` wires it: a newer version ready says so at the next show, once, and
+    /// the line ends once the update isn't ready (here a failed restart).
+    #[test]
+    fn the_ready_line_follows_the_updater() {
+        use notrino_app::update::ctl::fakes::FakeBackend;
+        use notrino_app::update::place::Placement;
+        let d = tempfile::tempdir().unwrap();
+        let st = Arc::new(AppState::open(notrino_core::Settings { root: d.path().join("notes"), ..Default::default() }).unwrap());
+        let ml = notrino_app::uiloop::ManualLoop::new();
+        let ends = Rc::new(Ends::default());
+        let ctl = ComposeCtl::new(st, ml.ui(), ends.hooks(Rc::new(|| {})));
+        let compose = Composing { ctl: ctl.clone(), ends };
+        let fake = FakeBackend::new(["0.1.1", "0.1.2"].map(|v| Ok(Some(v.to_owned()))).into());
+        let record = d.path().join(notrino_app::update::record::FILE);
+        let update = UpdateCtl::new(Some(fake.clone()), Placement::Writable, record, false, "0.1.0", ml.ui());
+        compose.follow(&update);
+        let line = || ctl.compose().line().map(str::to_owned);
+        let ready = |v: &str| Some(format!("Nōtrino {v} is ready"));
+        update.check_now();
+        update.settle();
+        ctl.fresh_show();
+        assert_eq!(line(), ready("0.1.1"));
+        ctl.hidden("");
+        ctl.fresh_show();
+        assert_eq!(line(), None, "once");
+        ctl.hidden("");
+        update.check_now();
+        update.settle();
+        ctl.fresh_show();
+        assert_eq!(line(), ready("0.1.2"));
+        fake.on_hand_off(|_| Err("x".into()));
+        assert!(update.restart().is_err());
+        assert_eq!((update.status(), line()), (Status::Failed("x".into()), None), "the line ends with the update");
     }
 
     /// The compose controller's hooks before `rest` made the toaster: a notice for the icon is dropped, the pinned line

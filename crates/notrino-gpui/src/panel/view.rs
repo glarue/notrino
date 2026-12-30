@@ -248,10 +248,16 @@ impl PanelView {
                 self.deps.ctl.edited(&text);
             }
             EditorEvent::Focused => self.note_focus(window, cx),
-            // The input method drops it too, once this update is over.
+            // The input method drops it too, once this update is over; then an Undo takes back what it held back
+            // (`Editor::finish_undo`), so an empty composition the input method answers with finds no selection.
             EditorEvent::CompositionCanceled => {
-                let ops = self.ops.clone();
-                defer_native(move || ops.discard_composition());
+                let (ops, editor, handle, mut app) = (self.ops.clone(), editor.clone(), window.window_handle(), cx.to_async());
+                defer_native(move || {
+                    ops.discard_composition();
+                    if let Err(e) = handle.update(&mut app, |_, window, cx| Editor::finish_undo(&editor, window, cx)) {
+                        log::warn!("panel: an Undo that canceled a composition didn't reach the editor: {e:#}");
+                    }
+                });
             }
             _ => {}
         }
@@ -586,6 +592,32 @@ pub(crate) mod tests {
         assert_eq!(view.read_with(cx, |v, _| current_draft(v.state())).as_deref(), Some("ab"));
     }
 
+    /// The shell host's release and Quit flush, through the handle it holds over the window: the editor's committed
+    /// text is written, never what is being composed, and the editor is left as it is.
+    #[gpui::test]
+    fn the_hosts_release_and_quit_flush_write_the_committed_text(cx: &mut TestAppContext) {
+        use crate::panel::compose_ctl::tests::waits;
+        use crate::panel::ops::PanelUi as _;
+        use crate::panel::{Panel, PanelUiHandle};
+        let (view, _ops, cx) = panel_in_a_window(cx);
+        let f = field(&view, cx);
+        let window = cx.window_handle().downcast::<gpui_component::Root>().expect("the rig's root view");
+        let ui = cx.update(|_, cx| PanelUiHandle::new(&Panel { window, view: view.clone() }, cx));
+        let st = view.read_with(cx, |v, _| v.deps.st.clone());
+        type_text(cx, "ab");
+        mark_text(cx, &f, "にほ");
+        assert!(ui.release());
+        assert_eq!(current_draft(&st).as_deref(), Some("ab"));
+        assert!(view.read_with(cx, |v, cx| v.editor.read(cx).is_composing()), "the editor as it is");
+        commit_text(cx, &f, "日本");
+        mark_text(cx, &f, "か");
+        waits(&st, "waiting");
+        assert_eq!(current_draft(&st).as_deref(), Some("ab"), "the autosave isn't due yet");
+        assert_eq!(ui.flush_drafts(), 0);
+        assert_eq!((current_draft(&st).as_deref(), drafts(&st)), (Some("ab日本"), vec!["waiting".to_string()]));
+        assert!(!ui.text_kept_nowhere());
+    }
+
     /// How many times `ops` was asked `call`.
     fn asked(ops: &FakePanel, call: &str) -> usize {
         ops.calls().iter().filter(|c| *c == call).count()
@@ -608,6 +640,39 @@ pub(crate) mod tests {
         keys(cx, "escape");
         run_deferred();
         assert_eq!(asked(&ops, "discard_composition"), 2, "nothing composed");
+    }
+
+    /// ⌘Z over a composition that had replaced a selection: the input method drops the composition before the selection
+    /// comes back, so an empty composition it answers with (as Windows' may) deletes nothing.
+    #[gpui::test]
+    fn an_undo_over_a_selection_brings_it_back_once_the_input_method_let_go(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler as _;
+        let (view, ops, cx) = panel_in_a_window(cx);
+        let (f, editor) = (field(&view, cx), view.read_with(cx, |v, _| v.editor.clone()));
+        cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.load("a word b", window, cx);
+                e.field().update(cx, |f, cx| f.set_selected_range(2..6, cx));
+            })
+        });
+        // The input method's answer, as GPUI's window hands it to the field; and the selection it found.
+        let (handle, app, at, found) = (cx.window_handle(), cx.to_async(), f.clone(), Rc::new(RefCell::new(None)));
+        let found_it = found.clone();
+        *ops.on_discard.borrow_mut() = Some(Box::new(move || {
+            let mut app = app.clone();
+            let _ = handle.update(&mut app, |_, window, cx| {
+                *found_it.borrow_mut() = Some(at.read(cx).selected_range());
+                at.update(cx, |f, cx| f.replace_text_in_range(None, "", window, cx));
+            });
+        }));
+        mark_text(cx, &f, "に");
+        keys(cx, "secondary-z");
+        run_deferred();
+        cx.run_until_parked();
+        assert_eq!(*found.borrow(), Some(2..2), "a caret when the input method answers");
+        let now = view.read_with(cx, |v, cx| (v.editor.read(cx).text(cx), v.editor.read(cx).selection(cx)));
+        assert_eq!(now, ("a word b".to_string(), 2..6));
+        assert_eq!(asked(&ops, "discard_composition"), 1);
     }
 
     /// A press in the card outside the field has the input method commit what it composes (GPUI's Mac view does

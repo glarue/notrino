@@ -204,6 +204,11 @@ impl ComposeCtl {
         waiting
     }
 
+    /// Whether the panel's text is kept only here, written nowhere (`Compose::retained`): Quit loses it.
+    pub fn text_kept_nowhere(&self) -> bool {
+        self.compose.borrow().retained.is_some()
+    }
+
     /// The draft writer's report (`DraftWriter::set_report`): where each autosave it wrote landed comes back through the
     /// loop (`UiLoop::post`) to `draft_written`, on this thread. One that finds the controller gone is dropped.
     pub fn draft_report(self: &Rc<Self>) -> impl Fn(Kept) + Send + Sync + 'static {
@@ -648,19 +653,24 @@ pub(crate) mod tests {
         assert!(r.ctl.compose().line().is_none());
     }
 
-    /// The warning for drafts waiting in memory, as the app wires it: pinned on a `Toaster` over a switched-off
-    /// `TraySwitch`. Returns the rig, the toaster and what the switch's sink heard.
-    fn waiting_icon() -> (Rig, Rc<toast::Toaster>, Rc<RefCell<Vec<bool>>>) {
+    /// A toaster on `ml` over a switched-off icon switch, as the app wires it, and what the switch's sink heard.
+    pub(crate) fn toaster_on(ml: &Arc<ManualLoop>) -> (Rc<toast::Toaster>, Rc<RefCell<Vec<bool>>>) {
         use notrino_app::tray::TraySwitch;
         let (tray, log) = (TraySwitch::new(), Rc::new(RefCell::new(vec![])));
         let l = log.clone();
         tray.set_sink(move |on| l.borrow_mut().push(on));
         tray.sync_unattached(&Settings { menu_bar_icon: false, ..Default::default() }, false);
+        let t = tray.clone();
+        (Rc::new(toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), None, ml.ui())), log)
+    }
+
+    /// The warning for drafts waiting in memory, as the app wires it: pinned on a `Toaster` over a switched-off
+    /// `TraySwitch`. Returns the rig, the toaster and what the switch's sink heard.
+    fn waiting_icon() -> (Rig, Rc<toast::Toaster>, Rc<RefCell<Vec<bool>>>) {
         let d = tempfile::tempdir().unwrap();
         let st = Arc::new(AppState::open(Settings { root: d.path().to_path_buf(), ..Default::default() }).unwrap());
         let ml = ManualLoop::new();
-        let t = tray.clone();
-        let toaster = Rc::new(toast::Toaster::new(None, Rc::new(move |on| t.hold(on)), None, ml.ui()));
+        let (toaster, log) = toaster_on(&ml);
         let (heard, pin) = (Rc::new(Heard::default()), toaster.clone());
         let hooks = Hooks { pin: Rc::new(move |line| pin.pin(line)), ..hooks(&heard) };
         let ctl = ComposeCtl::new(st.clone(), ml.ui(), hooks);

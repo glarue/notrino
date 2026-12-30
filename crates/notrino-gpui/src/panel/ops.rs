@@ -33,8 +33,8 @@ pub trait PanelOps {
     fn set_card_rect(&self, top: f64, h: f64, w: f64);
     /// The window's shadow follows what is drawn in it now.
     fn update_shadow(&self);
-    /// The system's input method drops what it composes. After the field has dropped its own composition (a hide, or
-    /// Esc or ⌘Z canceling it), so that the input method starts afresh and has nothing to commit later.
+    /// The system's input method drops what it composes, so that it starts afresh and has nothing to commit later: at a
+    /// hide before the field drops its own composition, and after Esc or ⌘Z canceled the field's.
     fn discard_composition(&self);
     /// The system's input method commits what it composes, as a press outside the field asks. On the Mac GPUI's view
     /// does it at every press, so this does nothing there.
@@ -115,6 +115,8 @@ pub struct FakePanel {
     /// What `resize_draws` answers, and what stands in for the drawing: it runs at the end of every `resize`.
     pub draws: Cell<bool>,
     pub on_resize: std::cell::RefCell<Option<Box<dyn Fn()>>>,
+    /// What stands in for the input method's answer: it runs at the end of every `discard_composition`.
+    pub on_discard: std::cell::RefCell<Option<Box<dyn Fn()>>>,
     /// Inside `together`, and how many calls to the window's frame or the blur's were made outside it.
     together: Cell<bool>,
     pub apart: Cell<usize>,
@@ -132,6 +134,7 @@ impl FakePanel {
             lets_go: Cell::new(true),
             draws: Cell::new(false),
             on_resize: Default::default(),
+            on_discard: Default::default(),
             together: Cell::new(false),
             apart: Cell::new(0),
             shadows: Default::default(),
@@ -214,6 +217,9 @@ impl PanelOps for FakePanel {
     }
     fn discard_composition(&self) {
         self.log("discard_composition".into());
+        if let Some(f) = &*self.on_discard.borrow() {
+            f();
+        }
     }
     fn complete_composition(&self) {
         self.log("complete_composition".into());
