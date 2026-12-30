@@ -115,3 +115,6 @@ jump_damp            = 29.5      # its damping, 1/s (about 2*sqrt(stiffness) = n
 [viewer]  # the picture viewer
 zoom_stiff           = 900.0     # a zoom springs to its target: pull, 1/s^2; 50–10000
 zoom_damp            = 60.0      # its damping, 1/s (about 2*sqrt(stiffness) = no overshoot); 5–200
+
+[editor]  # the panel's editor
+undo_pause_ms        = 1000.0    # typing after a pause this long starts a new undo step, ms; 0–10000

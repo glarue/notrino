@@ -1,6 +1,7 @@
 //! All motion tunables in one serde struct, loaded from `motion.toml`. Compiled defaults are the tuned values; the
 //! shipped `crates/notrino-app/motion.toml` is `render()` of them. Nothing else in the crate hard-codes a feel value.
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -136,6 +137,8 @@ const MAX_LABEL_PRINT_PX: f64 = 24.0;
 const MAX_REDUCE_FADE_MS: Ms = 400.0;
 /// The ceiling knee is at most this wide, px: the advertised range.
 const MAX_PUSH_KNEE_PX: f64 = 128.0;
+/// The pause that ends an undo step is at most this long, ms: the advertised range.
+const MAX_UNDO_PAUSE_MS: Ms = 10_000.0;
 /// Keys that left motion.toml for the settings (`diagnose` says where they went).
 const MOVED_TO_SETTINGS: [&str; 2] = ["edge.view_px", "edge.push_cap_px"];
 
@@ -824,6 +827,31 @@ impl ViewerCfg {
     }
 }
 
+/// The panel's editor.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct EditorCfg {
+    /// Typing after a pause this long starts a new undo step, ms.
+    pub undo_pause_ms: Ms,
+}
+
+impl Default for EditorCfg {
+    fn default() -> Self {
+        EditorCfg { undo_pause_ms: 1000.0 }
+    }
+}
+
+impl EditorCfg {
+    /// `undo_pause_ms` (0–10000, NaN is the default) as a duration, which can't be made of a negative one.
+    pub fn undo_pause(&self) -> Duration {
+        Duration::from_secs_f64(Self::undo_pause_ms_used(self.undo_pause_ms) / 1000.0)
+    }
+
+    fn undo_pause_ms_used(v: f64) -> f64 {
+        if v.is_nan() { EditorCfg::default().undo_pause_ms } else { v.clamp(0.0, MAX_UNDO_PAUSE_MS) }
+    }
+}
+
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct MotionConfig {
@@ -839,6 +867,7 @@ pub struct MotionConfig {
     pub views: ViewsCfg,
     pub settings: SettingsCfg,
     pub viewer: ViewerCfg,
+    pub editor: EditorCfg,
 }
 
 impl Default for MotionConfig {
@@ -854,6 +883,7 @@ impl Default for MotionConfig {
             views: ViewsCfg::default(),
             settings: SettingsCfg::default(),
             viewer: ViewerCfg::default(),
+            editor: EditorCfg::default(),
         }
     }
 }
@@ -1027,6 +1057,7 @@ impl MotionConfig {
             ("settle", "reduce_fade_ms", SettleCfg::reduce_fade_ms_used, format!("0–{MAX_REDUCE_FADE_MS}")),
             ("settle", "label_print_px", SettleCfg::label_print_px_used, format!("0–{MAX_LABEL_PRINT_PX}")),
             ("edge", "push_knee_px", EdgeCfg::push_knee_px_used, format!("0–{MAX_PUSH_KNEE_PX}")),
+            ("editor", "undo_pause_ms", EditorCfg::undo_pause_ms_used, format!("0–{MAX_UNDO_PAUSE_MS}")),
             // No preset sets it, so under every preset.
             ("indicator", "hold_floor", IndicatorCfg::hold_floor_used, format!("{MIN_HOLD_FLOOR}–1")),
         ];
@@ -1279,6 +1310,8 @@ impl MotionConfig {
         o.push_str("\n[viewer]  # the picture viewer\n");
         kv(&mut o, "zoom_stiff", self.viewer.zoom_stiff, "a zoom springs to its target: pull, 1/s^2; 50–10000");
         kv(&mut o, "zoom_damp", self.viewer.zoom_damp, "its damping, 1/s (about 2*sqrt(stiffness) = no overshoot); 5–200");
+        o.push_str("\n[editor]  # the panel's editor\n");
+        kv(&mut o, "undo_pause_ms", self.editor.undo_pause_ms, "typing after a pause this long starts a new undo step, ms; 0–10000");
         o
     }
 }
@@ -1649,6 +1682,26 @@ flip_speed           = 2.0       # "flip-live" runs its flip's settles this many
         assert_eq!(Overrides::from_settings(&s), Overrides { results_ceiling: Some("flip-live"), haptic: Some(false), scrub_multiplier: Some(12.0), max_list_h: 640.0 });
         let s = Settings { results_placement: Some(ResultsPlacement::Push), ..Default::default() };
         assert_eq!(Overrides::from_settings(&s).results_ceiling, Some("push"));
+    }
+
+    #[test]
+    fn the_undo_pause_is_one_second_and_in_the_file() {
+        assert_eq!(MotionConfig::default().editor.undo_pause_ms, 1000.0);
+        let file = MotionConfig::default().render();
+        assert!(file.contains("[editor]"));
+        // `kv` aligns the values.
+        assert!(file.split_whitespace().collect::<Vec<_>>().join(" ").contains("undo_pause_ms = 1000"));
+        assert_eq!(include_str!("../../motion.toml").replace("\r\n", "\n"), file, "the shipped file");
+    }
+
+    /// `Duration` panics on a negative or NaN count.
+    #[test]
+    fn a_nonsense_undo_pause_is_clamped_and_diagnosed() {
+        let pause = |undo_pause_ms: f64| EditorCfg { undo_pause_ms }.undo_pause().as_millis();
+        assert_eq!((pause(1000.0), pause(-5.0), pause(f64::NAN), pause(1e300)), (1000, 0, 1000, 10_000));
+        let w = MotionConfig::diagnose("[editor]\nundo_pause_ms = -5\n");
+        assert!(w.len() == 1 && w[0].contains("editor.undo_pause_ms = -5") && w[0].contains("using 0"), "{w:?}");
+        assert!(MotionConfig::diagnose("[editor]\nundo_pause_ms = 700\n").is_empty());
     }
 
     #[test]

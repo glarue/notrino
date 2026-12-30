@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 pub mod map;
+pub mod para;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -10,7 +11,7 @@ pub mod macos;
 pub mod none;
 
 pub trait SpellChecker: Send {
-    /// Byte ranges of the misspelled words in `text`.
+    /// Byte ranges of the misspelled words in `text`, in order.
     fn misspelled(&self, text: &str) -> Vec<Range<usize>>;
     /// Up to five suggestions for the word at `word` (a byte range into `text`).
     fn guesses(&self, text: &str, word: Range<usize>) -> Vec<String>;
