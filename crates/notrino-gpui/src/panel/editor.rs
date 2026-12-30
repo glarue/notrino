@@ -1,14 +1,15 @@
 //! The panel's editor: the one place that touches gpui-component's text field, and where everything the panel writes
 //! comes from. The field's value holds what an input method is still composing (Japanese, a dead key); `Editor` hands
 //! out the committed text only, so a half-composed word is never saved. Around the field it adds what the library
-//! lacks: the row keys, a list item's Tab, bold and italic, and a single cursor.
+//! lacks: the row keys, a list item's Tab, bold and italic, a single cursor, and keys that commit nothing while an
+//! input method composes.
 use std::ops::Range;
 use std::time::Duration;
 
 use gpui::{div, prelude::*, px, relative, Action, App, Bounds, Context, Entity, EntityInputHandler as _, EventEmitter};
 use gpui::{MouseButton, MouseDownEvent, Pixels, SharedString, Subscription, Window};
-use gpui_component::input::{Backspace, IndentInline, InputEvent, OutdentInline, Rope, RopeExt as _};
-use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::input::{Backspace, Escape, Indent, IndentInline, InputEvent, Outdent, OutdentInline, Redo, Rope};
+use gpui_component::input::{RopeExt as _, Textarea, TextareaState, Undo};
 use gpui_component::Size;
 use notrino_app::panel::textkeys::{indent_item, row_span};
 
@@ -23,7 +24,7 @@ const LINE_HEIGHT: f32 = 1.17;
 /// What happened in the editor. Its handler finds the editor up to date: `Editor::text` is what was committed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorEvent {
-    /// The text was edited. Never for text being composed, `clear` or `load`.
+    /// The committed text changed. Never for what is being composed, nor by `clear`, `load` or `drop_composition`.
     Edited,
     /// The caret or the selection moved without an edit.
     Moved,
@@ -45,6 +46,8 @@ struct Seen {
 pub struct Editor {
     field: Entity<TextareaState>,
     seen: Seen,
+    /// The committed text at the last `Edited`, or as `clear`, `load` or `drop_composition` left it.
+    told: Rope,
     height: Pixels,
     _subscriptions: [Subscription; 2],
 }
@@ -59,20 +62,21 @@ impl Editor {
             TextareaState::new(window, cx).undo_group_interval(undo_pause).scroll_bounce(false).placeholder(placeholder)
         });
         let _subscriptions = [
-            cx.observe_in(&field, window, |this, _, window, cx| this.note_move(window, cx)),
+            cx.observe_in(&field, window, |this, _, window, cx| this.note(window, cx)),
             cx.subscribe_in(&field, window, |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => {
-                    // The field sends this before the observer above runs: a commit must be seen first.
-                    this.look(window, cx);
-                    this.reveal_caret(cx);
-                    cx.emit(EditorEvent::Edited);
-                }
+                InputEvent::Change => this.note(window, cx),
                 InputEvent::Focus => cx.emit(EditorEvent::Focused),
                 InputEvent::Blur => cx.emit(EditorEvent::Blurred),
                 InputEvent::PressEnter { .. } => {}
             }),
         ];
-        Editor { field, seen: Seen::default(), height: px(FONT_PX * LINE_HEIGHT) + insets(), _subscriptions }
+        Editor {
+            field,
+            seen: Seen::default(),
+            told: Rope::default(),
+            height: px(FONT_PX * LINE_HEIGHT) + insets(),
+            _subscriptions,
+        }
     }
 
     /// Reads the field again. True when the caret or the selection isn't where it was.
@@ -92,8 +96,17 @@ impl Editor {
         moved
     }
 
-    fn note_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.look(window, cx) {
+    /// Tells what became of the field since the last look: `Edited` when the committed text isn't the one last told, else
+    /// `Moved` when the caret or the selection moved. It goes by the text, not by the field's `Change`, which is missing
+    /// where a composition ends and still leaves another text: canceled, it doesn't bring back the selection it
+    /// replaced; unmarked, the library compares with a text from before an earlier cancel.
+    fn note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let moved = self.look(window, cx);
+        if !self.is_composing() && self.seen.text != self.told {
+            self.told = self.seen.text.clone();
+            self.reveal_caret(cx);
+            cx.emit(EditorEvent::Edited);
+        } else if moved {
             cx.emit(EditorEvent::Moved);
         }
     }
@@ -127,14 +140,19 @@ impl Editor {
         self.seen.marked.clone()
     }
 
-    /// Takes the composition out of the field; the committed text and the caret's place stay.
+    /// Takes the composition out of the field; the committed text and the caret's place stay. A selection it had
+    /// replaced stays gone, and no event says so: whoever drops it reads `text`.
     pub fn drop_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // With no composition the same call would delete the selection.
-        if !self.field_composes(cx) {
-            return;
+        if self.field_composes(cx) {
+            self.cancel_composition(window, cx);
+            self.look(window, cx);
+            self.told = self.seen.text.clone();
         }
+    }
+
+    /// Only while the field composes: with no composition the same call would delete the selection.
+    fn cancel_composition(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.field.update(cx, |f, cx| f.replace_and_mark_text_in_range(None, "", None, window, cx));
-        self.note_move(window, cx);
     }
 
     /// Blank, with nothing to undo.
@@ -150,7 +168,11 @@ impl Editor {
             f.set_selected_range(end..end, cx);
         });
         self.reveal_caret(cx);
-        self.note_move(window, cx);
+        let moved = self.look(window, cx);
+        self.told = self.seen.text.clone();
+        if moved {
+            cx.emit(EditorEvent::Moved);
+        }
     }
 
     /// Puts `insert` in place of `range`: one undo step, the caret after it. With nothing to take out or put in, only
@@ -159,13 +181,19 @@ impl Editor {
         if self.field_composes(cx) {
             return false;
         }
-        self.select(range.clone(), cx);
         if range.is_empty() && insert.is_empty() {
-            self.note_move(window, cx);
+            self.select(range, cx);
+            self.note(window, cx);
             return true;
         }
-        self.field.update(cx, |f, cx| f.replace(insert.to_string(), window, cx));
-        // `Edited` is on its way: looked at here, the caret's new place isn't told as a move too.
+        self.field.update(cx, |f, cx| {
+            // `range` isn't selected first: undo would bring that selection back in place of the caret.
+            let utf16 = f.text().offset_to_offset_utf16(range.start)..f.text().offset_to_offset_utf16(range.end);
+            end_undo_step(f, cx);
+            f.replace_text_in_range(Some(utf16), insert, window, cx);
+            end_undo_step(f, cx);
+        });
+        // `Edited` follows. Looked at here, `text` is right even if a mark comes in this same update.
         self.look(window, cx);
         true
     }
@@ -181,7 +209,6 @@ impl Editor {
         self.replace(range.clone(), &format!("{marker}{inner}{marker}"), window, cx);
         let start = range.start + marker.len();
         self.select(start..start + inner.len(), cx);
-        self.look(window, cx);
         true
     }
 
@@ -298,6 +325,10 @@ impl Editor {
             return;
         }
         let at = self.row_edge(end, cx);
+        // Drawn at a wrapped row's end, the caret is past `at`: the selection reaches that far already.
+        if extend && end && at <= self.caret(cx) {
+            return;
+        }
         self.field.update(cx, |f, cx| {
             let from = match (extend, f.is_selection_reversed()) {
                 (false, _) => at,
@@ -339,7 +370,36 @@ impl Editor {
         }
         self.replace(edit.range, &edit.insert, window, cx);
         self.select(edit.caret..edit.caret, cx);
-        self.look(window, cx);
+    }
+
+    /// While composing, the library's ⌘] and ⌘[ commit the half-composed text and never end the undo step it opened,
+    /// and its Redo records that text as a step: they do nothing then.
+    fn hold_while_composing(&mut self, cx: &mut Context<Self>) {
+        if self.field_composes(cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// While composing, the library's Escape commits the half-composed text and lets the key go on. Here it cancels the
+    /// composition, and that is all it does.
+    fn escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.field_composes(cx) {
+            cx.stop_propagation();
+            self.cancel_composition(window, cx);
+            self.note(window, cx);
+        }
+    }
+
+    /// While composing, the library's Undo takes the composition back but keeps it for Redo. Here it is canceled, which
+    /// keeps nothing. A selection it had replaced is an undo step then, and the library's Undo goes on to bring it back.
+    fn undo(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.field_composes(cx) {
+            self.cancel_composition(window, cx);
+            self.look(window, cx);
+            if self.seen.text == self.told {
+                cx.stop_propagation();
+            }
+        }
     }
 
     /// A click with Alt held would add a cursor, and a drag from it a block of them: it only places the caret.
@@ -354,6 +414,12 @@ impl Editor {
     }
 }
 
+/// Setting the selection, though to what it is, ends an undo step: the typing before and after stays apart from what
+/// is between two of these.
+fn end_undo_step(f: &mut TextareaState, cx: &mut Context<TextareaState>) {
+    f.set_selected_range_with_direction(f.selected_range(), f.is_selection_reversed(), cx);
+}
+
 /// The field's own space above and below its rows, together.
 fn insets() -> Pixels {
     Size::default().input_py() * 2.
@@ -364,6 +430,11 @@ impl Render for Editor {
         div()
             .w_full()
             .capture_any_mouse_down(cx.listener(Self::alt_click))
+            .capture_action(cx.listener(|e, _: &Indent, _, cx| e.hold_while_composing(cx)))
+            .capture_action(cx.listener(|e, _: &Outdent, _, cx| e.hold_while_composing(cx)))
+            .capture_action(cx.listener(|e, _: &Redo, _, cx| e.hold_while_composing(cx)))
+            .capture_action(cx.listener(Self::escape))
+            .capture_action(cx.listener(Self::undo))
             .on_action(cx.listener(|e, _: &RowStart, _, cx| e.go_to_row_edge(false, false, cx)))
             .on_action(cx.listener(|e, _: &RowEnd, _, cx| e.go_to_row_edge(true, false, cx)))
             .on_action(cx.listener(|e, _: &SelectRowStart, _, cx| e.go_to_row_edge(false, true, cx)))
@@ -398,7 +469,7 @@ mod tests {
     use crate::keys::{self, Bold, DeleteToRowStart, Italic, RowEnd, RowStart, SelectRowEnd, SelectRowStart};
     use crate::testrig::{by_role, commit_text, keys as press, mark_text, open, type_text};
     use gpui::{point, Modifiers, Point, TestAppContext, VisualTestContext};
-    use gpui_component::input::{Paste, SelectAll, Undo};
+    use gpui_component::input::{Paste, SelectAll};
 
     const MAC: bool = cfg!(target_os = "macos");
     const ADD_CURSOR: &str = if MAC { "cmd-alt-down" } else { "ctrl-alt-down" };
@@ -408,11 +479,13 @@ mod tests {
     const SELECT_ROW_START: &str = if MAC { "shift-cmd-left" } else { "shift-home" };
     const SELECT_ROW_END: &str = if MAC { "shift-cmd-right" } else { "shift-end" };
 
-    /// A view `width` wide over one editor. It counts the Undos that reach it, and keeps what each event found.
+    /// A view `width` wide over one editor. It counts the Undos and Escapes that reach it, and keeps what each event
+    /// found.
     struct Fixture {
         editor: Entity<Editor>,
         width: Pixels,
         undos: usize,
+        escapes: usize,
         /// The event, and `Editor::text` and `is_composing` as its handler reads them.
         heard: Vec<(EditorEvent, String, bool)>,
         _hear: gpui::Subscription,
@@ -423,6 +496,7 @@ mod tests {
             div()
                 .size_full()
                 .on_action(cx.listener(|this, _: &Undo, _, _| this.undos += 1))
+                .on_action(cx.listener(|this, _: &Escape, _, _| this.escapes += 1))
                 .child(div().w(self.width).child(self.editor.clone()))
         }
     }
@@ -447,7 +521,7 @@ mod tests {
                 let e = editor.read(cx);
                 this.heard.push((*ev, e.text(cx), e.is_composing()));
             });
-            Fixture { editor, width, undos: 0, heard: Vec::new(), _hear }
+            Fixture { editor, width, undos: 0, escapes: 0, heard: Vec::new(), _hear }
         });
         let editor = view.read_with(cx, |v, _| v.editor.clone());
         let field = editor.read_with(cx, |e, _| e.field().clone());
@@ -521,6 +595,15 @@ mod tests {
             press(self.cx, "secondary-z");
         }
 
+        fn redo(&mut self) {
+            press(self.cx, REDO);
+        }
+
+        /// The last event, and the text and `is_composing` its handler read.
+        fn last_heard(&mut self) -> Option<(EditorEvent, String, bool)> {
+            self.view.read_with(self.cx, |v, _| v.heard.last().cloned())
+        }
+
         fn act(&mut self, action: impl Action) {
             self.cx.dispatch_action(action);
             self.cx.run_until_parked();
@@ -541,6 +624,12 @@ mod tests {
         /// A row's height as drawn (GPUI rounds it to the screen's pixels).
         fn line(&mut self) -> f32 {
             f32::from(self.field.read_with(self.cx, |f, _| f.line_height()).expect("the field was drawn"))
+        }
+
+        /// An input method ends the composition by leaving its text as it stands.
+        fn unmark(&mut self) {
+            self.cx.update(|window, cx| self.field.update(cx, |f, cx| f.unmark_text(window, cx)));
+            self.cx.run_until_parked();
         }
 
         /// The middle of the caret, in the window.
@@ -588,8 +677,7 @@ mod tests {
         assert_eq!(r.edits(), 2);
         r.commit("日本");
         assert_eq!(r.edits(), 3);
-        let heard = r.view.read_with(r.cx, |v, _| v.heard.last().cloned());
-        assert_eq!(heard, Some((EditorEvent::Edited, "ab日本".into(), false)), "the handler reads what was committed");
+        assert_eq!(r.last_heard(), Some((EditorEvent::Edited, "ab日本".into(), false)), "what was committed");
     }
 
     /// Some input methods end by leaving the composed text as it stands. That commits it.
@@ -598,13 +686,195 @@ mod tests {
         let mut r = rig(cx);
         r.typed("ab");
         r.mark("にほ");
-        r.cx.update(|window, cx| r.field.update(cx, |f, cx| f.unmark_text(window, cx)));
-        r.cx.run_until_parked();
+        r.unmark();
         assert_eq!(r.text(), "abにほ");
         assert_eq!(r.get(|e, _| e.composing()), None);
         assert_eq!(r.edits(), 3);
-        let heard = r.view.read_with(r.cx, |v, _| v.heard.last().cloned());
-        assert_eq!(heard, Some((EditorEvent::Edited, "abにほ".into(), false)));
+        assert_eq!(r.last_heard(), Some((EditorEvent::Edited, "abにほ".into(), false)));
+    }
+
+    /// The library sends no change for this end nor the next one, and the autosave goes by `Edited`.
+    #[gpui::test]
+    fn a_composition_canceled_over_a_selection_is_an_edit(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("a word b", 2..6);
+        r.mark("に");
+        assert_eq!(r.edits(), 0);
+        r.mark("");
+        assert_eq!(r.text(), "a  b");
+        assert_eq!((r.edits(), r.last_heard()), (1, Some((EditorEvent::Edited, "a  b".into(), false))));
+        // With nothing under it, a cancel changes nothing.
+        r.mark("に");
+        r.mark("");
+        assert_eq!((r.text().as_str(), r.edits()), ("a  b", 1));
+        r.undo();
+        assert_eq!((r.text().as_str(), r.selection()), ("a word b", 2..6), "one step");
+        // An empty mark with nothing composed deletes the selection.
+        r.mark("");
+        assert_eq!((r.text().as_str(), r.last_heard()), ("a  b", Some((EditorEvent::Edited, "a  b".into(), false))));
+    }
+
+    /// The library compares with the text from before the canceled composition, and finds it unchanged.
+    #[gpui::test]
+    fn a_composition_unmarked_back_to_an_older_text_is_an_edit(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("ab", 1..2);
+        r.mark("x");
+        r.mark("");
+        assert_eq!((r.edits(), r.text().as_str()), (1, "a"));
+        r.mark("b");
+        r.unmark();
+        assert_eq!((r.edits(), r.last_heard()), (2, Some((EditorEvent::Edited, "ab".into(), false))));
+        // The same after a drop, which tells nobody of the "b" it took.
+        r.start("ab", 1..2);
+        r.mark("x");
+        r.with(|e, window, cx| e.drop_composition(window, cx));
+        r.mark("b");
+        r.unmark();
+        assert_eq!((r.edits(), r.last_heard()), (1, Some((EditorEvent::Edited, "ab".into(), false))));
+    }
+
+    #[gpui::test]
+    fn dropping_a_composition_over_a_selection_is_silent(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("a word b", 2..6);
+        r.mark("に");
+        r.with(|e, window, cx| e.drop_composition(window, cx));
+        assert_eq!((r.text().as_str(), r.caret(), r.edits()), ("a  b", 2, 0));
+        // `load` too, though the text it replaces was never told.
+        r.start("a word b", 2..6);
+        r.mark("に");
+        r.with(|e, window, cx| e.load("new", window, cx));
+        r.mark("に");
+        r.mark("");
+        assert_eq!((r.text().as_str(), r.edits()), ("new", 0));
+    }
+
+    #[gpui::test]
+    fn a_composition_over_a_selection_commits_in_its_place_as_one_step(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("a word b", 2..6);
+        r.mark("に");
+        r.mark("にほ");
+        assert_eq!((r.whole().as_str(), r.text().as_str()), ("a にほ b", "a  b"));
+        assert_eq!((r.get(|e, _| e.composing()), r.selection()), (Some(2..8), 2..2));
+        r.commit("日本");
+        assert_eq!((r.text().as_str(), r.caret(), r.edits()), ("a 日本 b", 8, 1));
+        r.undo();
+        assert_eq!((r.text().as_str(), r.selection()), ("a word b", 2..6));
+        r.redo();
+        assert_eq!((r.text().as_str(), r.caret()), ("a 日本 b", 8));
+        r.undo();
+        r.undo();
+        assert_eq!(r.passed_on(), 1);
+    }
+
+    #[gpui::test]
+    fn a_committed_composition_is_one_undo_step(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.typed("ab");
+        r.mark("に");
+        r.mark("にほ");
+        r.commit("日本");
+        r.typed("c");
+        for text in ["ab日本", "ab", ""] {
+            r.undo();
+            assert_eq!(r.text(), text);
+        }
+        for text in ["ab", "ab日本", "ab日本c"] {
+            r.redo();
+            assert_eq!(r.text(), text);
+        }
+        assert_eq!(r.last_heard(), Some((EditorEvent::Edited, "ab日本c".into(), false)));
+    }
+
+    /// The library names the mark in UTF-16.
+    #[gpui::test]
+    fn a_composition_after_emoji_is_cut_where_it_stands(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        let before = "日本 👩‍👩‍👧 é ";
+        r.start(&format!("{before}fin"), before.len()..before.len());
+        r.mark("に");
+        r.mark("にほ");
+        assert_eq!(r.text(), format!("{before}fin"));
+        assert_eq!(r.get(|e, _| e.composing()), Some(before.len()..before.len() + 6));
+        assert_eq!(r.caret(), before.len());
+        r.commit("👧");
+        assert_eq!((r.text(), r.caret()), (format!("{before}👧fin"), before.len() + 4));
+    }
+
+    // --- the library's keys while composing
+
+    /// The library's own ⌘] and ⌘[ commit what is composed, and never end the undo step it opened; its Redo records it.
+    #[gpui::test]
+    fn the_librarys_indent_and_redo_do_nothing_while_composing(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        for key in ["secondary-]", "secondary-[", REDO] {
+            r.start("  - ab", 6..6);
+            r.typed("x");
+            r.mark("にほ");
+            press(r.cx, key);
+            assert_eq!((r.whole().as_str(), r.get(|e, _| e.composing())), ("  - abxにほ", Some(7..13)), "{key}");
+            assert_eq!((r.text().as_str(), r.edits()), ("  - abx", 1), "{key}");
+            r.commit("日本");
+            r.typed("y");
+            assert!(r.with(|e, window, cx| e.wrap("*", window, cx)));
+            assert_eq!(r.text(), "  - abx日本y**", "{key}");
+            for text in ["  - abx日本y", "  - abx日本", "  - abx", "  - ab"] {
+                r.undo();
+                assert_eq!(r.text(), text, "{key}: undo goes step by step");
+            }
+        }
+        // Not composing, they are the library's.
+        r.start("- ab", 4..4);
+        press(r.cx, "secondary-]");
+        assert_eq!(r.text(), "  - ab");
+        press(r.cx, "secondary-[");
+        assert_eq!(r.text(), "- ab");
+    }
+
+    /// The library's own Escape commits what is composed and goes on to the panel, which would hide with it.
+    #[gpui::test]
+    fn escape_while_composing_cancels_the_composition_alone(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        let escapes = |r: &mut Rig| r.view.read_with(r.cx, |v, _| v.escapes);
+        r.start("ab", 2..2);
+        r.mark("にほ");
+        press(r.cx, "escape");
+        assert_eq!((r.whole().as_str(), r.get(|e, _| e.is_composing()), r.edits()), ("ab", false, 0));
+        assert_eq!(escapes(&mut r), 0);
+        press(r.cx, "escape");
+        assert_eq!(escapes(&mut r), 1, "the next one is the panel's");
+        r.undo();
+        assert_eq!((r.text().as_str(), r.passed_on()), ("ab", 1), "nothing of it in the undo steps");
+        // Over a selection it is a cancel like the input method's: told.
+        r.start("a word b", 2..6);
+        r.mark("に");
+        press(r.cx, "escape");
+        assert_eq!((r.text().as_str(), r.edits()), ("a  b", 1));
+    }
+
+    /// The library's own Undo leaves what was composed for a Redo to bring back as if typed.
+    #[gpui::test]
+    fn undo_while_composing_takes_back_the_composition_alone(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.typed("ab");
+        r.mark("にほ");
+        r.undo();
+        assert_eq!((r.whole().as_str(), r.get(|e, _| e.is_composing())), ("ab", false), "what was typed stays");
+        r.redo();
+        assert_eq!(r.text(), "ab");
+        r.undo();
+        assert_eq!(r.text(), "");
+        // What was under it comes back.
+        r.start("a word b", 2..6);
+        r.mark("に");
+        r.undo();
+        assert_eq!((r.whole().as_str(), r.selection()), ("a word b", 2..6));
+        assert_eq!(r.edits(), 0, "the text is the one last told");
+        r.redo();
+        assert_eq!(r.text(), "a  b", "without what was composed");
+        assert_eq!(r.last_heard(), Some((EditorEvent::Edited, "a  b".into(), false)));
     }
 
     /// The editor hears of a mark only once the update that made it ends: until then its remembered range is the old
@@ -639,6 +909,14 @@ mod tests {
             (grown, wrapped, field.read(cx).value().to_string())
         });
         assert_eq!(grown, ("ab日本".to_string(), false, "ab日本にほ".to_string()));
+        // And after an edit of the editor's own.
+        r.commit("");
+        let edited = r.cx.update(|window, cx| {
+            editor.update(cx, |e, cx| e.replace(0..1, "xyz", window, cx));
+            field.update(cx, |f, cx| f.replace_and_mark_text_in_range(None, "に", None, window, cx));
+            editor.read(cx).text(cx)
+        });
+        assert_eq!(edited, "xyzb日本");
     }
 
     #[gpui::test]
@@ -738,12 +1016,37 @@ mod tests {
         assert_eq!((r.text().as_str(), r.caret()), ("say #work", 9));
         assert_eq!(r.events()[typed..], [EditorEvent::Edited], "one edit, and no move besides");
         r.undo();
-        assert_eq!(r.text(), "say #wo");
-        press(r.cx, REDO);
-        assert_eq!(r.text(), "say #work");
+        assert_eq!((r.text().as_str(), r.selection()), ("say #wo", 7..7), "the caret back, nothing selected");
+        r.redo();
+        assert_eq!((r.text().as_str(), r.caret()), ("say #work", 9));
         r.typed("!");
         r.undo();
         assert_eq!(r.text(), "say #work", "typing after it is a step of its own");
+    }
+
+    /// The library joins a letter to the typing around it, put in or put in another's place.
+    #[gpui::test]
+    fn a_replacement_of_one_letter_is_a_step_apart_from_the_typing(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.typed("ab");
+        assert!(r.with(|e, window, cx| e.replace(2..2, "c", window, cx)));
+        r.typed("d");
+        assert!(r.with(|e, window, cx| e.replace(3..4, "e", window, cx)));
+        assert_eq!(r.text(), "abce");
+        for text in ["abcd", "abc", "ab", ""] {
+            r.undo();
+            assert_eq!(r.text(), text);
+        }
+    }
+
+    #[gpui::test]
+    fn undo_after_a_replacement_elsewhere_leaves_the_caret_where_it_was(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("one two", 7..7);
+        assert!(r.with(|e, window, cx| e.replace(0..3, "three", window, cx)));
+        assert_eq!((r.text().as_str(), r.selection()), ("three two", 5..5));
+        r.undo();
+        assert_eq!((r.text().as_str(), r.selection()), ("one two", 7..7));
     }
 
     #[gpui::test]
@@ -814,10 +1117,10 @@ mod tests {
         assert_eq!((r.text().as_str(), r.selection()), ("say **hi** now", 6..8));
         r.undo();
         assert_eq!(r.text(), "say hi now");
-        press(r.cx, REDO);
+        r.redo();
         assert_eq!(r.text(), "say **hi** now");
         r.typed("!");
-        assert!(r.text().contains('!'));
+        assert_eq!(r.text(), "say **hi**! now");
     }
 
     /// The Slint app's `bold_button_without_a_selection_inserts_an_empty_pair_and_undoes`: the button's `wrap`.
@@ -852,8 +1155,8 @@ mod tests {
         press(r.cx, "tab");
         assert_eq!((r.text().as_str(), r.caret()), ("  - a\n    - b", 5));
         r.undo();
-        assert_eq!(r.text(), "- a\n  - b", "one step");
-        press(r.cx, REDO);
+        assert_eq!((r.text().as_str(), r.selection()), ("- a\n  - b", 3..3), "one step, nothing selected");
+        r.redo();
         r.with(|e, _, cx| e.field().update(cx, |f, cx| f.set_selected_range(5..5, cx)));
         press(r.cx, "shift-tab");
         assert_eq!((r.text().as_str(), r.caret()), ("- a\n  - b", 3));
@@ -913,7 +1216,7 @@ mod tests {
         r.act(DeleteToRowStart);
         assert_eq!((r.text().as_str(), r.caret()), ("\nsix", 0));
         r.undo();
-        assert_eq!(r.text(), "one\nsix", "one step");
+        assert_eq!((r.text().as_str(), r.selection()), ("one\nsix", 3..3), "one step, nothing selected");
         // Selecting past the other end turns the selection around.
         r.start("abcdef", 2..4);
         r.act(SelectRowStart);
@@ -942,6 +1245,17 @@ mod tests {
         r.cx.simulate_click(past_the_end, Modifiers::none());
         r.act(DeleteToRowStart);
         assert_eq!(r.text(), text[second..]);
+        // There, the row's end is reached: nothing to select, however often.
+        r.start(text, 0..0);
+        r.cx.simulate_click(past_the_end, Modifiers::none());
+        for _ in 0..2 {
+            press(r.cx, SELECT_ROW_END);
+            assert_eq!((r.selection(), r.caret_at().y), (second..second, first.y));
+        }
+        r.start(text, 4..4);
+        r.cx.simulate_click(past_the_end, Modifiers::shift());
+        press(r.cx, SELECT_ROW_END);
+        assert_eq!((r.selection(), r.caret()), (4..second, second));
         // The same offset, reached by a key, is the next row's.
         r.start(text, second..second);
         assert!(!r.get(|e, cx| e.on_first_row(cx)));
