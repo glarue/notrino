@@ -1,10 +1,14 @@
-//! The panel: its GPUI window (`open`) and view, the editor in it (`editor`), the window's growth (`room`), the trace's
-//! frame events, the two seams the shell host drives it through (`ops`), and the native window on this system (`host`).
+//! The panel: its GPUI window (`open`) and view, the editor in it (`editor`) with its spelling, menu and Markdown styles,
+//! the window's growth (`room`), the trace's frame events, the two seams the shell host drives it through (`ops`), and
+//! the native window on this system (`host`).
 pub mod editor;
 pub mod frames;
 pub mod host;
+pub mod menu;
 pub mod ops;
 pub mod room;
+pub mod spelling;
+pub mod styling;
 pub mod view;
 
 use std::cell::RefCell;
@@ -18,7 +22,7 @@ use notrino_app::shell::Input;
 
 use crate::host::PANEL_BASE_H;
 use ops::PanelUi;
-use view::PanelView;
+use view::{PanelDeps, PanelView};
 
 pub const PANEL_W: f32 = 640.0; // placement::COMPACT_W
 pub const CARD_RADIUS: f32 = 12.0;
@@ -53,19 +57,19 @@ pub fn window_options(cx: &App) -> WindowOptions {
     }
 }
 
-/// Opens the panel's window (`window_options`), hidden. `raise` is where the view sends its inputs (`Queue::push`
-/// through `defer_native`). GPUI opens a window on the loop's next turn, so the panel comes back as a task.
+/// Opens the panel's window (`window_options`), hidden, over `deps`. `raise` is where the view sends its inputs
+/// (`Queue::push` through `defer_native`). GPUI opens a window on the loop's next turn, so the panel comes back as a task.
 ///
 /// Its title is the app's name (the smoke checks find the panel by it). The window follows the system's light and dark
 /// for its life.
-pub fn open(cx: &mut App, raise: Rc<dyn Fn(Input)>) -> Task<gpui::Result<Panel>> {
+pub fn open(cx: &mut App, deps: PanelDeps, raise: Rc<dyn Fn(Input)>) -> Task<gpui::Result<Panel>> {
     crate::keys::bind_panel(cx);
     let options = window_options(cx);
     let made = Rc::new(RefCell::new(None));
     let m = made.clone();
     let opening = cx.open_window(options, move |window, cx| {
         window.set_window_title(notrino_app::APP_NAME);
-        let view = cx.new(|cx| PanelView::new(raise, window, cx));
+        let view = cx.new(|cx| PanelView::new(raise, deps, window, cx));
         // The view keeps the observer for its life, which is the window's.
         let follow = crate::theme::follow_system(window);
         view.update(cx, |v, _| v.keep(follow));

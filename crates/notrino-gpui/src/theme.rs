@@ -117,6 +117,8 @@ pub fn install(cx: &mut App, a: &Appearance, system_dark: bool) {
         t.link = color(tokens.blue);
         t.popover = color(tokens.tip_bg);
         t.red = color(tokens.error);
+        // The line under a misspelled word: without the library's highlighter it takes this one.
+        t.danger = color(tokens.error);
     });
     cx.set_global(Chosen(a.clone()));
     cx.set_global(ThemeGlobal { tokens, mode, card_alpha: alpha });
@@ -171,6 +173,7 @@ mod tests {
             assert_eq!(t.link, color(k.blue));
             assert_eq!(t.popover, color(k.tip_bg));
             assert_eq!(t.red, color(k.error));
+            assert_eq!(t.color_tokens().destructive, color(k.error), "a misspelled word's line");
             assert_eq!(t.radius, px(6.));
             assert_eq!(t.font_size, px(15.));
             assert_eq!(t.font_family, ui);

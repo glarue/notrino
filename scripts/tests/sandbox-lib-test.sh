@@ -508,15 +508,19 @@ handcheck_run() {
   fi
   return $ok
 }
-# --behavior rewrites the sandbox settings' window_behavior line (the app here copies its settings and exits at once).
+# The case's app: it copies its settings and its env and exits at once.
+copy_app() {
+  printf '#!/bin/bash\ncp "$HOME/Library/Application Support/Notrino/settings.toml" "%s"\nenv >"%s"\nexit 0\n' \
+    "$CTL/settings.copy" "$CTL/env.copy" >"$CTL/copy-app"
+  chmod +x "$CTL/copy-app"
+  APP_SEAM="$CTL/copy-app"
+}
+# --behavior rewrites the sandbox settings' window_behavior line.
 handcheck_gpui_behavior() {
   local ok=0 st
   new_case handcheck_gpui_behavior
+  copy_app
   st="$CTL/settings.copy"
-  printf '#!/bin/bash\ncp "$HOME/Library/Application Support/Notrino/settings.toml" "%s"\nenv >"%s"\nexit 0\n' \
-    "$st" "$CTL/env.copy" >"$CTL/copy-app"
-  chmod +x "$CTL/copy-app"
-  APP_SEAM="$CTL/copy-app"
   run handcheck.sh gpui --behavior always_on_top
   [ "$RC" -eq 0 ] && none_left && grep -qxF 'window_behavior = "always_on_top"' "$st" &&
     [ "$(grep -c '^window_behavior' "$st")" -eq 1 ] || { echo "always_on_top:"; show; ok=1; }
@@ -534,6 +538,53 @@ handcheck_gpui_behavior() {
   run handcheck.sh gpui --behavior sideways
   [ "$RC" -eq 2 ] && none_left && [ -z "$(calls)" ] || { echo "sideways:"; show; ok=1; }
   run handcheck.sh --behavior
+  [ "$RC" -eq 2 ] && none_left && [ -z "$(calls)" ] || { echo "no value:"; show; ok=1; }
+  return $ok
+}
+# --look goes to the app's env, and only when it is given.
+handcheck_look() {
+  local ok=0 look
+  new_case handcheck_look
+  copy_app
+  for look in plain styled; do
+    run handcheck.sh gpui --look "$look"
+    [ "$RC" -eq 0 ] && none_left && grep -qxF "NOTRINO_MD_LOOK=$look" "$CTL/env.copy" || { echo "$look:"; show; ok=1; }
+    rm -f "$CTL/env.copy"
+  done
+  run handcheck.sh gpui
+  [ "$RC" -eq 0 ] && [ -s "$CTL/env.copy" ] && ! grep -q NOTRINO_MD_LOOK "$CTL/env.copy" || { echo "default:"; show; ok=1; }
+  : >"$CTL/calls.log"
+  for look in bold ""; do
+    run handcheck.sh gpui --look "$look"
+    [ "$RC" -eq 2 ] && none_left && [ -z "$(calls)" ] || { echo "'$look':"; show; ok=1; }
+  done
+  run handcheck.sh --look
+  [ "$RC" -eq 2 ] && none_left && [ -z "$(calls)" ] || { echo "no value:"; show; ok=1; }
+  return $ok
+}
+# --opacity adds [appearance] to the sandbox's settings, after the template's own.
+handcheck_opacity() {
+  local ok=0 st bad
+  new_case handcheck_opacity
+  copy_app
+  st="$CTL/settings.copy"
+  run handcheck.sh gpui --opacity 70 --behavior always_on_top
+  [ "$RC" -eq 0 ] && none_left && [ "$(tail -n 2 "$st")" = '[appearance]
+opacity = 70' ] && [ "$(grep -c '^\[' "$st")" -eq 1 ] || { echo "70:"; show; ok=1; }
+  grep -qxF 'window_behavior = "always_on_top"' "$st" || { echo "--behavior beside it was lost"; ok=1; }
+  [ "$(sed '/^$/,$d' "$st" | grep -v '^\(root\|window_behavior\) = ')" = "$(grep -v '^\(root\|window_behavior\) = ' "$R/scripts/smoke/settings.toml.in")" ] ||
+    { echo "the other settings changed"; ok=1; }
+  run handcheck.sh --opacity 100
+  grep -qxF 'opacity = 100' "$st" || { echo "100:"; show; ok=1; }
+  run handcheck.sh gpui
+  [ "$RC" -eq 0 ] && ! grep -q '^\[\|^opacity' "$st" || { echo "default:"; show; ok=1; }
+  # The setting's own range.
+  : >"$CTL/calls.log"
+  for bad in 20 49 101 070 7x ""; do
+    run handcheck.sh gpui --opacity "$bad"
+    [ "$RC" -eq 2 ] && none_left && [ -z "$(calls)" ] || { echo "'$bad':"; show; ok=1; }
+  done
+  run handcheck.sh --opacity
   [ "$RC" -eq 2 ] && none_left && [ -z "$(calls)" ] || { echo "no value:"; show; ok=1; }
   return $ok
 }
@@ -570,6 +621,8 @@ ps1_settings_match() {
   grep -qF 'Press Ctrl+Alt+Shift+J to open the panel.' "$ps1" || { echo "no Press line"; return 1; }
   grep -qF "[string]\$Behavior = 'hide_on_click_away'" "$ps1" && grep -qF "'--stack', 'gpui'" "$ps1" ||
     { echo "handcheck.ps1 lost -Behavior or the -Bench call"; return 1; }
+  grep -qF "[ValidateSet('styled', 'plain')][string]\$Look" "$ps1" && grep -qF "\$vars['NOTRINO_MD_LOOK'] = \$Look" "$ps1" ||
+    { echo "handcheck.ps1 lost -Look"; return 1; }
   # A $name: inside double quotes reads as a drive-qualified variable (a parse error); -Bench never opts in.
   ! grep -nE '"[^"]*\$[A-Za-z_][A-Za-z0-9_]*:[^"]*"' "$ps1" && grep -qF 'Start-App $sb $false' "$ps1" ||
     { echo "handcheck.ps1 has a \$name: in a string, or -Bench doesn't start the app without the opt-in"; return 1; }
@@ -591,6 +644,8 @@ check "bench_build_replaces: a new bench binary replaces the old one, never rewr
 check "bench_build_gpui: the GPUI bench build is cargo's, moved into place; a failed copy leaves no .new" bench_build_gpui
 check "handcheck_run: the hand check waits, then removes or keeps the sandbox" handcheck_run
 check "handcheck_gpui_behavior: --behavior sets the window behavior; an unknown one is refused" handcheck_gpui_behavior
+check "handcheck_look: --look reaches the app as NOTRINO_MD_LOOK; an unknown one is refused" handcheck_look
+check "handcheck_opacity: --opacity is the panel's opacity in the settings, 50 to 100" handcheck_opacity
 check "handcheck_app_fails: an app that fails is reported and the sandbox removed" handcheck_app_fails
 check "handcheck_interrupt: a TERM stops the app and removes the sandbox" handcheck_interrupt
 check "ps1_settings_match: handcheck.ps1 writes the smoke run's settings" ps1_settings_match

@@ -3,14 +3,17 @@
 use std::ops::Range;
 
 pub mod map;
+pub mod none;
 pub mod para;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
-#[cfg(not(target_os = "macos"))]
-pub mod none;
 
 pub trait SpellChecker: Send {
+    /// Whether it checks anything: `NoSpell` doesn't, so the app offers no spelling at all.
+    fn available(&self) -> bool {
+        true
+    }
     /// Byte ranges of the misspelled words in `text`, in order.
     fn misspelled(&self, text: &str) -> Vec<Range<usize>>;
     /// Up to five suggestions for the word at `word` (a byte range into `text`).

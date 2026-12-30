@@ -24,6 +24,7 @@ use crate::host::ShellHost;
 use crate::panel::host::windows::{stale, Activation};
 use crate::panel::host::PanelHost;
 use crate::panel::ops::{NullPanel, PanelOps, PanelUi};
+use crate::panel::view::PanelDeps;
 use crate::panel::{self, Panel, PanelUiHandle};
 use crate::settings::MotionGlobal;
 use crate::theme::ThemeGlobal;
@@ -120,10 +121,11 @@ fn launch(st: Arc<AppState>, cx: &mut App) {
         let p = p.clone();
         dispatch::defer_native(move || send(&p, i));
     });
+    let deps = PanelDeps::new(st.clone(), notrino_core::Settings::default_path(), notrino_app::spell::system());
     // GPUI opens the window on the loop's next turn; its native host and the rest follow once it exists. Without a
     // panel (or a native host for it) the rest is built all the same, over no window, so the menu-bar icon and Quit
     // still work.
-    let opening = panel::open(cx, raise);
+    let opening = panel::open(cx, deps, raise);
     let behavior = settings.window_behavior;
     cx.spawn(async move |cx: &mut AsyncApp| {
         let opened = opening.await;

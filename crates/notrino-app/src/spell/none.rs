@@ -6,6 +6,9 @@ use super::SpellChecker;
 pub struct NoSpell;
 
 impl SpellChecker for NoSpell {
+    fn available(&self) -> bool {
+        false
+    }
     fn misspelled(&self, _: &str) -> Vec<Range<usize>> {
         Vec::new()
     }

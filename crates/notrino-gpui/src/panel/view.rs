@@ -1,20 +1,27 @@
 //! The panel's view: the card at the window's bottom, with the editor and the footer. Its inputs go to the shell through
 //! `raise`. The card is as tall as `Room` lets it be, and the view tells the room what its text wants.
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{canvas, div, prelude::*, px, App, Context, Div, Entity, FocusHandle, Focusable, Role, Subscription, Window};
+use notrino_app::appstate::AppState;
 use notrino_app::placement::Rect;
+use notrino_app::settings::store::{Apply, SettingsStore};
 use notrino_app::shell::Input;
+use notrino_app::spell::SpellChecker;
 use notrino_app::theme::tokens::Tokens;
+use notrino_core::Settings;
 
 use super::editor::{Editor, EditorEvent};
 use super::frames::{self, Frames};
 use super::ops::{NullPanel, PanelOps};
 use super::room::{Room, CHROME_H, EDITOR_MAX, EDITOR_MIN, FOOTER_H, PAD, PAD_TOP};
+use super::spelling::Speller;
 use super::{CARD_RADIUS, PANEL_W};
 use crate::fonts::Fonts;
-use crate::keys::{self, Dismiss, QuitApp};
-use crate::settings::MotionGlobal;
+use crate::keys::{self, Dismiss, QuitApp, ToggleSpelling};
+use crate::settings::{MotionGlobal, SettingsGlobal};
 use crate::theme::{color, ThemeGlobal, FONT_PX, RADIUS_PX};
 use crate::Named;
 
@@ -23,9 +30,32 @@ const BORDER: f32 = 1.0;
 /// Above the footer's buttons.
 const FOOTER_GAP: f32 = 6.0;
 
+/// What the panel has of the app. Made at launch: the settings store takes a settings file changed later for a hand
+/// edit, which it keeps.
+pub struct PanelDeps {
+    st: Arc<AppState>,
+    settings: SettingsStore,
+    speller: Rc<Speller>,
+}
+
+impl PanelDeps {
+    /// `settings_path` is where `st`'s settings came from and go. Spelling is on when they say so.
+    pub fn new(st: Arc<AppState>, settings_path: PathBuf, checker: Box<dyn SpellChecker>) -> PanelDeps {
+        /// The panel hands a change on itself.
+        struct Panel;
+        impl Apply for Panel {
+            fn apply(&self, _: &str, _: &Settings) {}
+        }
+        let now = st.settings.get();
+        let speller = Speller::new(checker, now.spell_check);
+        PanelDeps { settings: SettingsStore::new(now, settings_path, Box::new(Panel)), st, speller }
+    }
+}
+
 pub struct PanelView {
     /// Where the view's inputs go: the shell's queue.
     raise: Rc<dyn Fn(Input)>,
+    deps: PanelDeps,
     editor: Entity<Editor>,
     /// The card's own focus: with the keyboard in nothing the card holds, its keys (Esc, Quit) still work.
     focus: FocusHandle,
@@ -35,11 +65,14 @@ pub struct PanelView {
 }
 
 impl PanelView {
-    pub fn new(raise: Rc<dyn Fn(Input)>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(raise: Rc<dyn Fn(Input)>, deps: PanelDeps, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let pause = cx.global::<MotionGlobal>().0.editor.undo_pause();
         let placeholder = format!("Type a thought · {} saves · {} recent", keys::label("cmd-enter"), keys::label("alt-up"));
-        let editor = cx.new(|cx| Editor::new(pause, placeholder.into(), window, cx));
+        let speller = deps.speller.clone();
+        let editor = cx.new(|cx| Editor::new(pause, placeholder.into(), speller.clone(), window, cx));
         let field = editor.read(cx).field().clone();
+        // The system's checker takes its time over the first word it is asked for: not at the first key.
+        cx.foreground_executor().spawn(async move { speller.warm_up() }).detach();
         let _subscriptions = vec![
             cx.subscribe_in(&editor, window, Self::on_editor),
             // Before the next frame, so that the window may have grown by then. Not on `Edited`, which leaves out what is
@@ -51,9 +84,13 @@ impl PanelView {
                 this.note_focus(window, cx);
             }),
             cx.observe_global::<ThemeGlobal>(|_, cx| cx.notify()),
+            cx.observe_global::<SettingsGlobal>(|this, cx| {
+                let on = cx.global::<SettingsGlobal>().0.spell_check;
+                this.editor.update(cx, |e, cx| e.set_spelling(on, cx));
+            }),
         ];
         let room = Self::room_over(Rc::new(NullPanel::default()), window, cx);
-        PanelView { raise, editor, focus: cx.focus_handle(), room, frames: Rc::default(), _subscriptions }
+        PanelView { raise, deps, editor, focus: cx.focus_handle(), room, frames: Rc::default(), _subscriptions }
     }
 
     /// The panel's native window, which grows and shrinks with the card.
@@ -66,6 +103,21 @@ impl PanelView {
         let room = Room::new(ops, Rc::new(move |cx: &mut App| cx.notify(me)));
         room.draw_in(window.window_handle());
         room
+    }
+
+    #[cfg(test)]
+    pub(super) fn editor(&self) -> &Entity<Editor> {
+        &self.editor
+    }
+
+    #[cfg(test)]
+    pub(super) fn speller(&self) -> &Speller {
+        &self.deps.speller
+    }
+
+    #[cfg(test)]
+    pub(super) fn state(&self) -> &AppState {
+        &self.deps.st
     }
 
     /// Kept for the view's life (the window's): `panel::open` keeps the system light/dark observer here.
@@ -122,6 +174,21 @@ impl PanelView {
     fn quit(&mut self, _: &QuitApp, _: &mut Window, _: &mut Context<Self>) {
         (self.raise)(Input::Quit);
     }
+
+    /// Check Spelling, picked from the menu: the setting changes, is saved, and comes back to the editor as any change of
+    /// the settings does.
+    fn toggle_spelling(&mut self, _: &ToggleSpelling, _: &mut Window, cx: &mut Context<Self>) {
+        let on = !self.deps.speller.is_on();
+        if let Err(e) = self.deps.settings.set("spell_check", if on { "true" } else { "false" }) {
+            log::warn!("Check Spelling didn't change: {e:?}");
+            return;
+        }
+        let now = self.deps.settings.settings();
+        self.deps.st.set_settings(now.clone());
+        crate::settings::set(cx, now);
+        // Logged when it fails; the next change tries again.
+        let _ = self.deps.settings.flush();
+    }
 }
 
 /// The card, empty: its color, corners and outline (on Windows the panel's only edge). `k` is as see-through as the
@@ -170,6 +237,7 @@ impl Render for PanelView {
             .on_any_mouse_down(|_, window, _| window.prevent_default())
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::quit))
+            .on_action(cx.listener(Self::toggle_spelling))
             .flex_none()
             .w(px(PANEL_W))
             .h(px(card_h as f32))
@@ -190,7 +258,7 @@ impl Render for PanelView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::dispatch::run_deferred;
     use crate::panel::ops::FakePanel;
@@ -198,11 +266,22 @@ mod tests {
     use gpui::{Bounds, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext};
     use gpui_component::input::TextareaState;
     use notrino_app::motion::config::{EditorCfg, MotionConfig};
+    use notrino_app::spell::none::NoSpell;
     use notrino_app::trace;
     use std::cell::{Cell, RefCell};
     use std::time::Duration;
 
     type Raised = Rc<RefCell<Vec<Input>>>;
+
+    /// An app state with `settings` over an empty notes folder, and its settings file beside the folder.
+    pub(crate) fn deps(settings: Settings, checker: Box<dyn SpellChecker>) -> (tempfile::TempDir, PanelDeps) {
+        let dir = tempfile::tempdir().expect("a temporary folder");
+        let root = dir.path().join("notes");
+        std::fs::create_dir(&root).expect("a notes folder");
+        let st = AppState::open(Settings { root, ..settings }).expect("the app state");
+        let file = dir.path().join("settings.toml");
+        (dir, PanelDeps::new(Arc::new(st), file, checker))
+    }
 
     const CARD: Rect = Rect { x: 100, y: 500, w: 640, h: 240 };
     const WORK: Rect = Rect { x: 0, y: 25, w: 1440, h: 875 };
@@ -219,10 +298,16 @@ mod tests {
     fn panel_with(cx: &mut TestAppContext, motion: MotionConfig) -> (Entity<PanelView>, &mut VisualTestContext, Raised) {
         let raised = Raised::default();
         let r = raised.clone();
+        let (dir, deps) = deps(Default::default(), Box::new(NoSpell));
         let (view, cx) = testrig::open(cx, move |window, cx| {
             cx.set_global(MotionGlobal(motion));
             keys::bind_panel(cx);
-            PanelView::new(Rc::new(move |i| r.borrow_mut().push(i)), window, cx)
+            let raise = move |i| {
+                // The notes folder stays for as long as the view.
+                let _ = &dir;
+                r.borrow_mut().push(i)
+            };
+            PanelView::new(Rc::new(raise), deps, window, cx)
         });
         (view, cx, raised)
     }
@@ -493,6 +578,88 @@ mod tests {
         assert_eq!(ops.at.get(), CARD);
     }
 
+    /// Bold is wider: a line can wrap as its last mark is typed, with no letter more in it. The card follows in that same
+    /// step, the caret is drawn where the text is, and a click finds the letter under it. In the Mac's own fonts, as the
+    /// app draws; the test platform's letters all have one width.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn the_card_grows_as_a_line_turns_bold_and_the_caret_stays_on_its_letter(cx: &mut TestAppContext) {
+        let ts = std::sync::Arc::new(gpui_platform_apple::AppleTextSystem::new());
+        *cx = TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, ts);
+        let (view, ops, cx) = panel_in_a_window(cx);
+        let f = field(&view, cx);
+        let rows = |cx: &mut VisualTestContext| f.read_with(cx, |f, _| f.display_map().display_row_count());
+        type_text(cx, &"line\n".repeat(10));
+        // The longest line that is one row in the regular weight.
+        let mut words = String::from("**");
+        type_text(cx, "**");
+        settle(cx);
+        while rows(cx) == 11 {
+            type_text(cx, "m");
+            words.push('m');
+            settle(cx);
+        }
+        keys(cx, "backspace backspace backspace");
+        words.truncate(words.len() - 3);
+        settle(cx);
+        assert_eq!((rows(cx), ops.at.get().h), (11, CHROME_H + TEXT_INSETS + 11 * ROW));
+        type_text(cx, "**");
+        settle(cx);
+        assert_eq!(rows(cx), 12, "the bold line wraps");
+        assert_eq!(ops.at.get().h, CHROME_H + TEXT_INSETS + 12 * ROW, "and the card has its row");
+        // The caret, letter by letter through the bold line: always further on, and each found again under a click.
+        let start = 10 * 5;
+        let end = start + words.len() + 2;
+        let mut last = (0., 0.);
+        for at in start..=end {
+            f.update(cx, |f, cx| f.set_selected_range(at..at, cx));
+            cx.run_until_parked();
+            let caret = view.read_with(cx, |v, cx| v.editor.read(cx).caret_bounds(cx)).expect("the caret was drawn");
+            let here = (f32::from(caret.top()), f32::from(caret.left()));
+            assert!(here > last, "{at}: {here:?} after {last:?}");
+            last = here;
+            // A click left of a row's last letter's middle lands after it: GPUI's, in any weight.
+            let last_of_row = f.read_with(cx, |f, _| {
+                let row = |at| f.display_map().offset_to_display_row(at, false);
+                row(at + 1) > row(at)
+            });
+            if at + 1 < end && !last_of_row {
+                let found = f.read_with(cx, |f, _| f.index_for_mouse_position(caret.center()).0);
+                assert_eq!(found, at);
+            }
+        }
+        // Undone, it is one row again, and so is the card.
+        keys(cx, "secondary-z");
+        settle(cx);
+        assert_eq!((rows(cx), ops.at.get().h), (11, CHROME_H + TEXT_INSETS + 11 * ROW));
+    }
+
+    /// The same with the box at its tallest: the caret, on a row the line didn't have before, is still in sight.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_line_that_turns_bold_at_the_cap_keeps_its_caret_in_sight(cx: &mut TestAppContext) {
+        let ts = std::sync::Arc::new(gpui_platform_apple::AppleTextSystem::new());
+        *cx = TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, ts);
+        let (view, _, cx) = panel_in_a_window(cx);
+        let f = field(&view, cx);
+        let rows = |cx: &mut VisualTestContext| f.read_with(cx, |f, _| f.display_map().display_row_count());
+        type_text(cx, &"line\n".repeat(20));
+        type_text(cx, "**");
+        while rows(cx) == 21 {
+            type_text(cx, "m");
+        }
+        keys(cx, "backspace backspace backspace");
+        settle(cx);
+        assert_eq!(rows(cx), 21);
+        type_text(cx, "**");
+        settle(cx);
+        assert_eq!(rows(cx), 22, "the bold line wraps");
+        let caret = view.read_with(cx, |v, cx| v.editor.read(cx).caret_bounds(cx)).expect("the caret was drawn");
+        let bottom = cx.update(|window, _| window.viewport_size().height) - px((PAD + FOOTER_H) as f32);
+        assert!(caret.bottom() <= bottom, "{caret:?} below {bottom:?}");
+        assert!(caret.top() >= bottom - px(EDITOR_MAX as f32));
+    }
+
     /// Text an input method is composing takes its rows too.
     #[gpui::test]
     fn the_card_grows_with_text_being_composed(cx: &mut TestAppContext) {
@@ -512,7 +679,7 @@ mod tests {
         let long = "word ".repeat(300);
         cx.update(|window, cx| {
             view.update(cx, |v, cx| {
-                v.editor = cx.new(|cx| Editor::new(Duration::ZERO, "".into(), window, cx));
+                v.editor = cx.new(|cx| Editor::new(Duration::ZERO, "".into(), Speller::new(Box::new(NoSpell), false), window, cx));
                 v.set_ops(o, window, cx);
                 v.room.shown(CARD, WORK);
                 v.editor.update(cx, |e, cx| e.load(&long, window, cx));

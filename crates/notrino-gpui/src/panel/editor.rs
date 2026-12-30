@@ -2,21 +2,26 @@
 //! comes from. The field's value holds what an input method is still composing (Japanese, a dead key); `Editor` hands
 //! out the committed text only, so a half-composed word is never saved. Around the field it adds what the library
 //! lacks: the row keys, a list item's Tab, bold and italic, a single cursor, and keys that commit nothing while an
-//! input method composes.
+//! input method composes. It tells the speller and the styler what the field holds.
 use std::ops::Range;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{div, prelude::*, px, relative, Action, App, Bounds, Context, Entity, EntityInputHandler as _, EventEmitter};
-use gpui::{MouseButton, MouseDownEvent, Pixels, SharedString, Subscription, Window};
-use gpui_component::input::{Backspace, Escape, Indent, IndentInline, InputEvent, Outdent, OutdentInline, Redo, Rope};
-use gpui_component::input::{RopeExt as _, Textarea, TextareaState, Undo};
+use gpui::{MouseButton, MouseDownEvent, Pixels, Point, SharedString, Subscription, Window};
+use gpui_component::input::{Backspace, Copy, CorrectSpelling, Cut, Escape, Indent, IndentInline, Outdent, OutdentInline};
+use gpui_component::input::{InputEvent, Misspelling, Rope, RopeExt as _, Textarea, TextareaState};
+use gpui_component::input::{Paste, Redo, SelectAll, Undo};
 use gpui_component::Size;
 use notrino_app::panel::textkeys::{indent_item, row_span};
 
+use super::menu;
+use super::spelling::{self, Hook, Speller};
+use super::styling::{self, Look, Styler};
 use crate::fonts::Fonts;
-use crate::keys::{Bold, DeleteToRowStart, ItemIndent, ItemOutdent, Italic, NoKey};
+use crate::keys::{Bold, DeleteToRowStart, IgnoreSpelling, ItemIndent, ItemOutdent, Italic, NoKey, ToggleLook};
 use crate::keys::{RowEnd, RowStart, SelectRowEnd, SelectRowStart};
-use crate::theme::FONT_PX;
+use crate::theme::{ThemeGlobal, FONT_PX};
 
 /// A row's height, in font sizes: 21 px on every system, whatever its font asks for (GPUI draws rows in whole px). It is
 /// the Slint editor's on the Mac: 1.17 times the 1.178 of the Mac's system font, 20.67 px.
@@ -54,21 +59,40 @@ pub struct Editor {
     seen: Seen,
     /// The committed text at the last `Edited`, or as `clear`, `load` or `drop_composition` left it.
     told: Rope,
+    speller: Rc<Speller>,
+    styler: Styler,
+    md_look: Look,
+    /// The text has changed since the styles were set: they moved with it, and those of what went are gone.
+    unstyled: bool,
+    /// Where the right button was last pressed, in the window.
+    right_click: Point<Pixels>,
     height: Pixels,
     /// What `content_h` answers, whatever the text.
     #[cfg(test)]
     pub(super) pinned_h: Option<f32>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl EventEmitter<EditorEvent> for Editor {}
 
 impl Editor {
     /// A blank editor, one row tall until `set_height`. Typing after a pause of `undo_pause` starts a new undo step.
-    pub fn new(undo_pause: Duration, placeholder: SharedString, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `speller` is this editor's own: it follows what the field holds.
+    pub fn new(
+        undo_pause: Duration,
+        placeholder: SharedString,
+        speller: Rc<Speller>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let hook = Hook(speller.clone());
         // No `auto_grow`: it would turn the field's Tab off, and the card sets the height.
         let field = cx.new(|cx| {
-            TextareaState::new(window, cx).undo_group_interval(undo_pause).scroll_bounce(false).placeholder(placeholder)
+            TextareaState::new(window, cx)
+                .undo_group_interval(undo_pause)
+                .scroll_bounce(false)
+                .placeholder(placeholder)
+                .spell_checker(hook)
         });
         let _subscriptions = [
             cx.observe_in(&field, window, |this, _, window, cx| this.note(window, cx)),
@@ -78,11 +102,20 @@ impl Editor {
                 InputEvent::Blur => cx.emit(EditorEvent::Blurred),
                 InputEvent::PressEnter { .. } => {}
             }),
+            cx.observe_global_in::<ThemeGlobal>(window, |this, window, cx| {
+                this.note(window, cx);
+                this.restyle(false, window, cx);
+            }),
         ];
         Editor {
             field,
             seen: Seen::default(),
             told: Rope::default(),
+            speller,
+            styler: Styler::default(),
+            md_look: styling::look_at_launch(),
+            unstyled: false,
+            right_click: Point::default(),
             height: px((FONT_PX * LINE_HEIGHT).round() + 2. * INSET_Y),
             #[cfg(test)]
             pinned_h: None,
@@ -90,19 +123,25 @@ impl Editor {
         }
     }
 
-    /// Reads the field again. True when the caret or the selection isn't where it was.
+    /// Reads the field again, and tells the speller. True when the caret or the selection isn't where it was.
     fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let now = self.field.update(cx, |f, cx| {
             let mut text = f.text().clone();
-            let Some(marked) = f.marked_text_range(window, cx) else {
+            let marked = f.marked_text_range(window, cx).map(|marked| {
+                text.offset_utf16_to_offset(marked.start)..text.offset_utf16_to_offset(marked.end)
+            });
+            if self.speller.set_hold(&text, marked.clone()) {
+                ask_again(f, &self.speller, cx);
+            }
+            let Some(marked) = marked else {
                 return Seen { marked: None, text, selection: f.selected_range(), caret: f.cursor() };
             };
-            let marked = text.offset_utf16_to_offset(marked.start)..text.offset_utf16_to_offset(marked.end);
             text.replace(marked.clone(), "");
             let caret = marked.start;
             Seen { marked: Some(marked), text, selection: caret..caret, caret }
         });
         let moved = (&now.selection, now.caret) != (&self.seen.selection, self.seen.caret);
+        self.unstyled |= now.text != self.seen.text;
         self.seen = now;
         moved
     }
@@ -113,12 +152,67 @@ impl Editor {
     /// replaced; unmarked, the library compares with a text from before an earlier cancel.
     fn note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let moved = self.look(window, cx);
+        match self.composing() {
+            Some(marked) => self.drop_styles_in(marked, cx),
+            None if self.unstyled => self.restyle(true, window, cx),
+            None => {}
+        }
         if !self.is_composing() && self.seen.text != self.told {
             self.told = self.seen.text.clone();
             self.reveal_caret(cx);
             cx.emit(EditorEvent::Edited);
         } else if moved {
             cx.emit(EditorEvent::Moved);
+        }
+    }
+
+    /// Sets the field's styles for the text last seen. A line being composed keeps the ones it has until the composition
+    /// ends: in another weight the text around the caret would jump. `reveal`: with the caret in sight.
+    ///
+    /// Bold is wider and italic narrower, so a line may wrap elsewhere, which the library finds out only as it draws.
+    /// Then a frame is drawn at once, not to be shown: the card asks for its height after each frame, and is as tall as
+    /// the text when the next one comes; and only then can the caret's row be told.
+    fn restyle(&mut self, reveal: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.unstyled = self.is_composing();
+        let mut styles = Vec::new();
+        if self.md_look == Look::Styled {
+            let (text, hold) = (self.field.read(cx).text().to_string(), self.composing());
+            styles = self.styler.decorations(&text, hold.clone(), cx.global::<ThemeGlobal>());
+            if let Some(hold) = hold {
+                let held = styling::lines_of(&text, &hold);
+                let old = self.field.read(cx).decorations().iter();
+                styles.extend(old.filter(|d| d.range.start < held.end && held.start < d.range.end).cloned());
+                styles.sort_by_key(|d| d.range.start);
+            }
+        }
+        let rewraps = styling::fonts(self.field.read(cx).decorations()) != styling::fonts(&styles);
+        self.field.update(cx, |f, cx| f.set_decorations(styles, cx));
+        if rewraps {
+            let me = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                window.draw(cx).clear(cx);
+                if reveal {
+                    let _ = me.update(cx, |e, cx| e.reveal_caret(cx));
+                }
+            });
+        }
+    }
+
+    /// What is composed over a selection gets every style that was in it from the library, one over the other. Their text
+    /// is gone. One that reaches past `marked` is around the composition, and stays.
+    fn drop_styles_in(&self, marked: Range<usize>, cx: &mut Context<Self>) {
+        self.field.update(cx, |f, cx| {
+            let around = |r: &Range<usize>| r.start < marked.start || marked.end < r.end;
+            let styles = f.decorations().iter().filter(|d| around(&d.range)).cloned().collect();
+            f.set_decorations(styles, cx);
+        });
+    }
+
+    /// Turns spelling on or off: the words are checked, or their lines gone, at the next frame.
+    pub fn set_spelling(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.speller.is_on() != on {
+            self.speller.set_on(on);
+            self.field.update(cx, |f, cx| ask_again(f, &self.speller, cx));
         }
     }
 
@@ -313,6 +407,11 @@ impl Editor {
         self.field.update(cx, |f, cx| f.focus(window, cx));
     }
 
+    #[cfg(test)]
+    pub(super) fn styler(&self) -> &Styler {
+        &self.styler
+    }
+
     /// The field itself, for what is drawn in it and for focus. Its value holds what is being composed: read `text`.
     pub fn field(&self) -> &Entity<TextareaState> {
         &self.field
@@ -388,7 +487,9 @@ impl Editor {
     }
 
     /// While composing, the library's ⌘] and ⌘[ commit the half-composed text and never end the undo step it opened,
-    /// and its Redo records that text as a step: they do nothing then.
+    /// and its Redo records that text as a step. Cut and Copy take what the input method has selected of it, and Paste
+    /// replaces it, while the input method still has it and puts it in again. A selection made meanwhile is lost at the
+    /// next letter. They do nothing then.
     fn hold_while_composing(&mut self, cx: &mut Context<Self>) {
         if self.field_composes(cx) {
             cx.stop_propagation();
@@ -417,8 +518,62 @@ impl Editor {
         }
     }
 
-    /// A click with Alt held would add a cursor, and a drag from it a block of them: it only places the caret.
-    fn alt_click(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// The editor's right-click menu, as the field's last right-click opens it.
+    pub fn menu(&self, cx: &App) -> Vec<menu::Item> {
+        spelling::menu_items(self.word_clicked(cx).as_ref(), &self.speller, false)
+    }
+
+    /// The misspelled word the last right-click was on. The library also takes a click in the space after a line for one
+    /// on its last word. None while composing, when no guess can take its place.
+    fn word_clicked(&self, cx: &App) -> Option<Misspelling> {
+        let f = self.field.read(cx);
+        let word = f.context_menu_misspelling(cx).filter(|_| !f.is_composing())?;
+        let line = f.line_height()?;
+        let at = f.range_to_bounds(&word.range)?;
+        // A word that wraps has no one box.
+        (at.size.height > line || at.contains(&self.right_click)).then_some(word)
+    }
+
+    /// The misspelled word the menu was opened on, for what was picked there; without a menu, the one at the caret.
+    fn word_meant(&self, cx: &App) -> Option<(Range<usize>, String)> {
+        let text = self.text(cx);
+        let at = self.field.read(cx).context_menu_offset().unwrap_or(self.caret(cx));
+        let word = self.speller.check(&text).into_iter().find(|w| w.start <= at && at <= w.end)?;
+        Some((word.clone(), text[word].to_string()))
+    }
+
+    /// A guess was picked. The library's own replaces what is being composed, and its undo leaves the word selected.
+    fn correct(&mut self, guess: &CorrectSpelling, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        if self.field_composes(cx) {
+            return;
+        }
+        if let Some((range, _)) = self.word_meant(cx) {
+            self.replace(range, &guess.replacement, window, cx);
+        }
+    }
+
+    fn ignore_spelling(&mut self, _: &IgnoreSpelling, _: &mut Window, cx: &mut Context<Self>) {
+        if self.field_composes(cx) {
+            return;
+        }
+        if let Some((_, word)) = self.word_meant(cx) {
+            self.speller.ignore(&word);
+            self.field.update(cx, |f, cx| ask_again(f, &self.speller, cx));
+        }
+    }
+
+    fn toggle_look(&mut self, _: &ToggleLook, window: &mut Window, cx: &mut Context<Self>) {
+        self.md_look = if self.md_look == Look::Styled { Look::Plain } else { Look::Styled };
+        self.restyle(false, window, cx);
+    }
+
+    /// Every press in the editor, before the field sees it. One with Alt held would add a cursor, and a drag from it a
+    /// block of them: it only places the caret.
+    fn pressed(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.button == MouseButton::Right {
+            self.right_click = ev.position;
+        }
         if ev.button != MouseButton::Left || !ev.modifiers.alt {
             return;
         }
@@ -435,19 +590,31 @@ fn end_undo_step(f: &mut TextareaState, cx: &mut Context<TextareaState>) {
     f.set_selected_range_with_direction(f.selected_range(), f.is_selection_reversed(), cx);
 }
 
+/// The library asks for a text's misspelled words once and keeps the answer. Given its checker anew, it asks again.
+fn ask_again(f: &mut TextareaState, speller: &Rc<Speller>, cx: &mut Context<TextareaState>) {
+    f.set_spell_checker(Some(Rc::new(Hook(speller.clone()))), cx);
+}
+
 impl Render for Editor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let field = Size::default();
         let (past_x, past_y) = (field.input_px() - px(INSET_X), field.input_py() - px(INSET_Y));
+        // Weak: the field keeps the menu's builder.
+        let me = cx.weak_entity();
         div()
             .relative()
             .w_full()
             .h(self.height)
             .overflow_hidden()
-            .capture_any_mouse_down(cx.listener(Self::alt_click))
+            .capture_any_mouse_down(cx.listener(Self::pressed))
             .capture_action(cx.listener(|e, _: &Indent, _, cx| e.hold_while_composing(cx)))
             .capture_action(cx.listener(|e, _: &Outdent, _, cx| e.hold_while_composing(cx)))
             .capture_action(cx.listener(|e, _: &Redo, _, cx| e.hold_while_composing(cx)))
+            .capture_action(cx.listener(|e, _: &Cut, _, cx| e.hold_while_composing(cx)))
+            .capture_action(cx.listener(|e, _: &Copy, _, cx| e.hold_while_composing(cx)))
+            .capture_action(cx.listener(|e, _: &Paste, _, cx| e.hold_while_composing(cx)))
+            .capture_action(cx.listener(|e, _: &SelectAll, _, cx| e.hold_while_composing(cx)))
+            .capture_action(cx.listener(Self::correct))
             .capture_action(cx.listener(Self::escape))
             .capture_action(cx.listener(Self::undo))
             .on_action(cx.listener(|e, _: &RowStart, _, cx| e.go_to_row_edge(false, false, cx)))
@@ -463,6 +630,8 @@ impl Render for Editor {
             .on_action(cx.listener(|e, _: &Italic, window, cx| {
                 e.wrap("*", window, cx);
             }))
+            .on_action(cx.listener(Self::ignore_spelling))
+            .on_action(cx.listener(Self::toggle_look))
             .on_action(|_: &NoKey, _, _| {})
             .child(
                 div().absolute().left(-past_x).right_0().top(-past_y).bottom(-past_y).child(
@@ -472,6 +641,10 @@ impl Render for Editor {
                         // The Slint app's editor has no name, and the smoke driver finds it by that; the library would
                         // name it by its placeholder.
                         .aria_label("")
+                        .context_menu(move |menu, _, cx| match me.upgrade() {
+                            Some(editor) => menu::build(editor.read(cx).menu(cx), menu),
+                            None => menu,
+                        })
                         .font_family(cx.global::<Fonts>().ui.clone())
                         .text_size(px(FONT_PX))
                         .line_height(relative(LINE_HEIGHT)),
@@ -485,8 +658,10 @@ mod tests {
     use super::*;
     use crate::keys::{self, Bold, DeleteToRowStart, Italic, RowEnd, RowStart, SelectRowEnd, SelectRowStart};
     use crate::testrig::{by_role, commit_text, keys as press, mark_text, open, type_text};
-    use gpui::{point, Modifiers, Point, TestAppContext, VisualTestContext};
-    use gpui_component::input::{Paste, SelectAll};
+    use gpui::{point, Modifiers, TestAppContext, VisualTestContext};
+    use gpui_component::input::LearnSpelling;
+
+    use crate::panel::spelling::tests::Fake;
 
     const MAC: bool = cfg!(target_os = "macos");
     const ADD_CURSOR: &str = if MAC { "cmd-alt-down" } else { "ctrl-alt-down" };
@@ -533,7 +708,8 @@ mod tests {
     fn rig_wide(cx: &mut TestAppContext, width: Pixels) -> Rig<'_> {
         let (view, cx) = open(cx, |window, cx| {
             keys::bind_editor(cx);
-            let editor = cx.new(|cx| Editor::new(Duration::from_secs(1), "Type a thought".into(), window, cx));
+            let speller = Speller::new(Box::new(Fake::default()), true);
+            let editor = cx.new(|cx| Editor::new(Duration::from_secs(1), "Type a thought".into(), speller, window, cx));
             let _hear = cx.subscribe(&editor, |this: &mut Fixture, editor, ev: &EditorEvent, cx| {
                 let e = editor.read(cx);
                 this.heard.push((*ev, e.text(cx), e.is_composing()));
@@ -848,6 +1024,56 @@ mod tests {
         assert_eq!(r.text(), "  - ab");
         press(r.cx, "secondary-[");
         assert_eq!(r.text(), "- ab");
+    }
+
+    /// Nothing the menu does reaches what is being composed: the input method still has it, and puts it in again.
+    #[gpui::test]
+    fn the_menus_rows_do_nothing_while_composing(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted".into()));
+        // Composed over "teh" itself, and beside it on its line and on another.
+        for (text, at, word) in [("a teh b", 2..5, 2), ("teh ", 4..4, 1), ("teh\nb ", 6..6, 1)] {
+            r.start(text, at.clone());
+            r.mark("teh");
+            let marked = r.get(|e, _| e.composing());
+            r.act(CorrectSpelling { replacement: "the".into() });
+            // As the menu does, with the word clicked.
+            let there = r.field.read_with(r.cx, |f, _| f.range_to_bounds(&(word..word))).expect("drawn").center();
+            crate::panel::spelling::tests::right_click(r.cx, there);
+            r.with(|e, window, cx| e.focus(window, cx));
+            if r.get(|e, _| e.is_composing()) {
+                assert_eq!(menu::labels(&r.get(|e, cx| e.menu(cx)))[0].as_deref(), Some("Cut"), "no guess to pick");
+            }
+            // An input method selects the part it is converting.
+            r.cx.update(|window, cx| {
+                r.field.update(cx, |f, cx| f.replace_and_mark_text_in_range(None, "teh", Some(0..3), window, cx))
+            });
+            r.cx.run_until_parked();
+            let now = |r: &mut Rig| r.field.read_with(r.cx, |f, _| (f.value().to_string(), f.selected_range()));
+            let was = now(&mut r);
+            r.act(CorrectSpelling { replacement: "the".into() });
+            r.act(IgnoreSpelling);
+            r.act(LearnSpelling);
+            r.act(SelectAll);
+            r.act(Copy);
+            r.act(Cut);
+            r.act(Paste);
+            assert_eq!((now(&mut r), r.get(|e, _| e.composing())), (was, marked), "{text:?}");
+            assert_eq!(r.edits(), 0);
+            r.commit("日本");
+            r.typed("c");
+            let expected = if text == "a teh b" { "a 日本c b".to_string() } else { format!("{text}日本c") };
+            assert_eq!(r.text(), expected);
+            r.undo();
+            r.undo();
+            assert_eq!(r.text(), text, "undo goes step by step");
+        }
+        let clip = r.cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(clip.as_deref(), Some("pasted"), "nothing composed was copied");
+        // Not composing, they are the library's.
+        r.start("one", 0..3);
+        r.act(Paste);
+        assert_eq!(r.text(), "pasted");
     }
 
     /// The library's own Escape commits what is composed and goes on to the panel, which would hide with it.
