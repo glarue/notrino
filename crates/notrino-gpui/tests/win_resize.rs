@@ -300,14 +300,39 @@ mod win {
         Bare,
     }
 
-    /// Hides the panel, gives its card the other color while it is hidden and shows it, `times` over. How many shows had
-    /// the last one's color on the screen at any time. The message loop doesn't run again before the screen has had three
-    /// frames to show what the window came up with: for the host, that must be the new card already.
+    /// Waits until the screen shows `want`, the message loop running meanwhile: 2 s and more, so a runner that stalls
+    /// fails nothing.
+    async fn until(eye: &Eye, want: Look, what: &str, cx: &AsyncApp) {
+        for _ in 0..200 {
+            if eye.look(true) == want {
+                return;
+            }
+            sleep(10, cx).await;
+        }
+        panic!("{what}: the screen shows {}, not {}", eye.look(true).iter().collect::<String>(), want.iter().collect::<String>());
+    }
+
+    /// From when this returns, every look of the reader counts for show `i` (0: for none).
+    async fn count_for(i: usize, step: &AtomicUsize, looked: &AtomicUsize, cx: &AsyncApp) {
+        step.store(i, Ordering::SeqCst);
+        for n in 0..1000 {
+            if looked.load(Ordering::SeqCst) == i {
+                return;
+            }
+            sleep(3 + (i as u64 * 5 + n) % 14, cx).await;
+        }
+        panic!("the reader has stopped looking");
+    }
+
+    /// Hides the panel, gives its card the other color while it is hidden and shows it, `times` over; every other pair of
+    /// the host's shows comes after a grown panel. How many shows had anything of the last one on the screen, at any
+    /// look. The host's must get the new card up before the message loop runs again: GPUI can only have drawn it inside
+    /// the show. How soon doesn't matter.
     async fn shows(showing: Showing, times: usize, hwnd: HWND, host: &PanelHost, view: &Entity<Card>, cx: &mut AsyncApp) -> usize {
         let at = rect(true, false);
         // The card of show `i`, and so of every other one.
         let card = |i: usize| if i % 2 == 1 { 'R' } else { 'G' };
-        // The show under way, and the one the reader's last look was in.
+        // The show that looks count for, and the one the reader's last look did.
         let (step, looked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let stop = Arc::new(AtomicBool::new(false));
         let reader = std::thread::spawn({
@@ -323,51 +348,64 @@ mod win {
             }
         });
         let eye = Eye::open();
-        let mut late = 0;
+        let mut mine = Vec::new();
+        let mut slowest = Duration::ZERO;
         for i in 1..=times {
+            count_for(0, &step, &looked, cx).await;
+            if showing == Showing::Host && i % 4 >= 2 {
+                host.resize(rect(true, true));
+                draw(view, true, true, cx);
+                until(&eye, ['B', card(i - 1), card(i - 1)], "the panel grown before a hide", cx).await;
+            }
             host.hide();
-            let mut waits = 0;
-            while eye.look(true) != ['-'; 3] {
-                waits += 1;
-                assert!(waits < 200, "the panel is still on the screen");
-                sleep(10, cx).await;
-            }
-            // The last show's color is gone from the screen, and every look from here on counts for this show.
-            step.store(i, Ordering::SeqCst);
-            while looked.load(Ordering::SeqCst) != i {
-                sleep(3 + (i as u64 * 5) % 14, cx).await;
-            }
+            until(&eye, ['-'; 3], "the panel hidden", cx).await;
+            // The last show is gone from the screen.
+            count_for(i, &step, &looked, cx).await;
             view.update(cx, |v, cx| {
-                v.red = card(i) == 'R';
+                (v.red, v.grown) = (card(i) == 'R', false);
                 cx.notify();
             });
-            match showing {
-                Showing::Host => host.show_at(at),
-                // SAFETY: this thread's live window, outside any GPUI update.
-                Showing::Bare => unsafe {
-                    SetWindowPos(hwnd, HWND_TOP, at.x, at.y, at.w, at.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                },
-            }
-            for _ in 0..3 {
-                // SAFETY: waits for DWM's next frame, nothing more.
-                unsafe { DwmFlush() };
-            }
             let new = ['-', card(i), card(i)];
-            late += usize::from(eye.look(true) != new);
-            sleep(60, cx).await;
-            assert_eq!(eye.look(true), new, "{showing:?}, show {i}: the new card in the end");
+            match showing {
+                Showing::Host => {
+                    let t0 = Instant::now();
+                    host.show_at(at);
+                    // No `await` here: the message loop, and with it GPUI's next frame, waits for the new card.
+                    loop {
+                        let look = eye.look(true);
+                        mine.push((i, look));
+                        if look == new {
+                            break;
+                        }
+                        assert!(t0.elapsed() < Duration::from_secs(1), "show {i}: the new card wasn't drawn inside the show: {look:?}");
+                    }
+                    slowest = slowest.max(t0.elapsed());
+                }
+                Showing::Bare => {
+                    // SAFETY: this thread's live window, outside any GPUI update; then waits for DWM's next frames.
+                    unsafe {
+                        SetWindowPos(hwnd, HWND_TOP, at.x, at.y, at.w, at.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                        for _ in 0..3 {
+                            DwmFlush();
+                        }
+                    }
+                    mine.push((i, eye.look(true)));
+                    until(&eye, new, "the new card at GPUI's next frame", cx).await;
+                }
+            }
+            sleep(30, cx).await;
         }
         stop.store(true, Ordering::SeqCst);
         let looks = reader.join().expect("the reader");
-        let old: BTreeSet<usize> = looks.iter().filter(|(i, l)| *i > 0 && l.contains(&card(i - 1))).map(|(i, _)| *i).collect();
+        // The last show's card, or its band.
+        let last = |i: usize, l: &Look| i > 0 && (l.contains(&card(i - 1)) || l.contains(&'B'));
+        let old: BTreeSet<usize> = looks.iter().chain(&mine).filter(|(i, l)| last(*i, l)).map(|(i, _)| *i).collect();
         println!(
-            "win_resize shown by {showing:?}: {} of {times} shows had the last one's card; {late} were without the new one after three frames; {} looks",
+            "win_resize shown by {showing:?}: {} of {times} shows had the last one on the screen; {} looks; the new card up within {:.0} ms (the host's)",
             old.len(),
-            looks.len(),
+            looks.len() + mine.len(),
+            slowest.as_secs_f64() * 1000.0,
         );
-        if showing == Showing::Host {
-            assert_eq!(late, 0, "drawn as the window appears, not at GPUI's next frame");
-        }
         old.len()
     }
 
@@ -426,6 +464,10 @@ mod win {
                 is_resizable: false,
                 is_minimizable: false,
                 window_background: WindowBackgroundAppearance::Transparent,
+                // As the panel's (`panel::window_options`): no frame is refused.
+                inactive_frame_interval: None,
+                low_power_frame_interval: None,
+                thermal_frame_interval: None,
                 ..Default::default()
             };
             let made = Rc::new(RefCell::new(None));
@@ -466,12 +508,13 @@ mod win {
                 draw(&view, true, false, cx);
                 sleep(300, cx).await;
                 let old = shows(Showing::Host, 60, hwnd, &host, &view, cx).await;
-                // The way that shows the last picture, which the reader must see.
+                // The way that shows the last picture, which must be seen. It stays for three frames, so a look can miss it
+                // only when the runner stalls: more than half is plenty.
                 let shown = shows(Showing::Bare, 12, hwnd, &host, &view, cx).await;
-                assert!(shown > 6, "the bug is there, and only {shown} of 12 shows had it: the reader is blind");
+                assert!(shown > 6, "the bug is there, and only {shown} of 12 shows had it: the looks are blind");
 
                 assert_eq!(wrong, 0, "resizes with a wrong frame");
-                assert_eq!(old, 0, "shows that began with the last one's card");
+                assert_eq!(old, 0, "shows that began with the last one's picture");
                 host.hide();
                 new_device(cx).await;
                 println!("win_resize: ok");
