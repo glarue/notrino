@@ -184,7 +184,7 @@ impl Render for PanelView {
             .child(self.editor.clone())
             .child(footer)
             .child(after.absolute().size_0());
-        // The window is larger than the card while something has room above it, and for a frame as the card shrinks.
+        // The window is larger than the card while something has room above it, and on Windows as the card shrinks.
         div().size_full().flex().flex_col().justify_end().child(card)
     }
 }
@@ -433,6 +433,32 @@ mod tests {
             settle(cx);
             assert_eq!(ops.at.get(), Rect { y: 740 - h, h, ..CARD }, "text {text_h} px tall");
         }
+    }
+
+    /// Where a resize draws at once (the Mac), its picture is right already: a card as tall as the window, growing and
+    /// shrinking. The fake window draws as AppKit has GPUI do, inside the resize.
+    #[gpui::test]
+    fn what_a_resize_draws_is_a_card_as_tall_as_the_window(cx: &mut TestAppContext) {
+        let (view, ops, cx) = panel_in_a_window(cx);
+        ops.draws.set(true);
+        let drawn = Rc::new(RefCell::new(Vec::new()));
+        let (d, o) = (drawn.clone(), Rc::downgrade(&ops));
+        let (f, window) = (field(&view, cx), cx.update(|window, _| window.window_handle()));
+        let app = RefCell::new(cx.update(|_, cx| cx.to_async()));
+        *ops.on_resize.borrow_mut() = Some(Box::new(move || {
+            let mut app = app.borrow_mut();
+            window.update(&mut *app, |_, window, cx| window.draw(cx).clear(cx)).expect("the window");
+            let text = f.read_with(&*app, |f, _| f.text_bounds()).expect("drawn").size.height;
+            let window_h = o.upgrade().expect("the fake").at.get().h;
+            d.borrow_mut().push((window_h, f32::from(text) as i32));
+        }));
+        type_text(cx, &"line\n".repeat(8));
+        cx.run_until_parked();
+        run_deferred();
+        keys(cx, "secondary-a backspace");
+        run_deferred();
+        let grown = CHROME_H + TEXT_INSETS + 9 * ROW;
+        assert_eq!(*drawn.borrow(), [(grown, 9 * ROW), (240, 240 - CHROME_H - TEXT_INSETS)]);
     }
 
     /// Real rows. The box holds as many as the Slint app's, whose rows are 20.67 px: seven whole ones at rest and

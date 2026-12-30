@@ -43,9 +43,12 @@ pub fn window_options(cx: &App) -> WindowOptions {
         is_resizable: false,
         is_minimizable: false,
         window_background: WindowBackgroundAppearance::Transparent,
-        // GPUI draws an inactive window at most 30 times a second by default, and the panel stays up beside the app
-        // you click into.
+        // GPUI spaces out the frames of an inactive window, in Low Power Mode and on a hot machine. The panel stays up
+        // beside the app you click into; and a frame refused right after a key's would be the one a resize or a show
+        // draws at once, leaving the old picture in the new window. The panel draws only when something changes.
         inactive_frame_interval: None,
+        low_power_frame_interval: None,
+        thermal_frame_interval: None,
         ..Default::default()
     }
 }
@@ -128,6 +131,7 @@ mod tests {
     fn the_panel_window_is_never_slowed_while_inactive(cx: &mut TestAppContext) {
         let o = cx.update(|cx| window_options(cx));
         assert_eq!(o.inactive_frame_interval, None);
+        assert_eq!((o.low_power_frame_interval, o.thermal_frame_interval), (None, None), "nor to save power, nor by heat");
         assert_eq!(o.kind, WindowKind::PopUp);
         assert_eq!((o.focus, o.show, o.is_movable), (false, false, false));
     }

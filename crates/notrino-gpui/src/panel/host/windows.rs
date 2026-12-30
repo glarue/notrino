@@ -79,6 +79,26 @@ pub fn units_on(r: [i32; 4], m: &Monitor) -> Rect {
     Rect { x: origin.x + u(left - m.full[0]), y: origin.y + u(top - m.full[1]), w: u(right - left), h: u(bottom - top) }
 }
 
+/// `px_on`, for a window that is at `now` (px: left, top, right, bottom) and changes its frame: when `frame` leaves the
+/// bottom edge where it is, that edge keeps its pixel. A top and a height rounded apart would move it by one at 125, 150
+/// and 175 %, and all the panel shows with it. Two frames whose bottoms are a unit apart count as the same here.
+pub fn px_from(now: [i32; 4], frame: Rect, m: &Monitor) -> [i32; 4] {
+    let [x, y, w, h] = px_on(frame, m);
+    let at = units_on(now, m);
+    let stays = near(at.y + at.h, frame.y + frame.h);
+    [x, if stays { now[3] - h } else { y }, w, h]
+}
+
+/// Within the unit that rounding takes.
+fn near(a: i32, b: i32) -> bool {
+    (a - b).abs() <= 1
+}
+
+/// Whether a window that reads back as `applied` took the frame `asked` of it, give or take what `px_from` rounds.
+pub fn took(applied: Rect, asked: Rect) -> bool {
+    (applied.x, applied.w, applied.h) == (asked.x, asked.w, asked.h) && near(applied.y, asked.y)
+}
+
 /// The displays (`display_of`) and the cursor (`point_units`) from one cursor reading, `cursor_px` in physical pixels:
 /// the monitor that holds it first (`cursor_first`), so the display a show is placed on is the one the cursor's units
 /// were taken on. Without a reading, the monitors as they came and no cursor.
@@ -176,10 +196,11 @@ mod native {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindow,
         SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_NOTOPMOST, HWND_TOP,
-        HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+        HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA,
     };
 
-    use super::{ex_style, monitor_for, popup_style, px_on, screens_at, units_on, FocusBook, BASE_DPI, WS_EX_TOPMOST};
+    use super::{ex_style, monitor_for, popup_style, px_from, px_on, screens_at, took, units_on};
+    use super::{FocusBook, BASE_DPI, WS_EX_TOPMOST};
     use crate::panel::ops::PanelOps;
 
     /// The panel's window, and which window gets the foreground back. The book is never borrowed across a Win32 call
@@ -376,10 +397,29 @@ mod native {
             Monitor { id: String::new(), full: edges(info.rcMonitor), work: edges(info.rcWork), dpi }
         }
 
-        /// Logs what Windows applied for `asked`: at debug when it is `asked`, as a warning when it isn't.
+        /// Moves and sizes the window to [x, y, w, h] in px, at the front of its band, not activated. A move onto a
+        /// monitor of another DPI changes the window's DPI, and GPUI then takes Windows' suggested rect
+        /// (`WM_DPICHANGED`, scaled from the old size): the rect is applied again, now at the new DPI.
+        fn place(&self, at: [i32; 4]) {
+            let [x, y, w, h] = at;
+            for _ in 0..2 {
+                // SAFETY: GPUI's live window, on its thread, outside any GPUI update.
+                unsafe { SetWindowPos(self.hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE) };
+                if self.is_at(at) {
+                    return;
+                }
+                dlog!("{:?} px after the move to {at:?}", window_rect(self.hwnd));
+            }
+        }
+
+        fn is_at(&self, [x, y, w, h]: [i32; 4]) -> bool {
+            window_rect(self.hwnd) == [x, y, x + w, y + h]
+        }
+
+        /// Logs what Windows applied for `asked`: at debug when it took it (`took`), as a warning when it didn't.
         fn check(&self, what: &str, asked: Rect) {
             let applied = self.frame();
-            if applied == asked {
+            if took(applied, asked) {
                 dlog!("{what} asked {asked:?}, applied {applied:?}");
             } else {
                 log::warn!("panel: {what} asked for {asked:?}, Windows applied {applied:?} ({:?} px)", window_rect(self.hwnd));
@@ -388,21 +428,21 @@ mod native {
     }
 
     impl PanelOps for PanelHost {
-        /// On the monitor that holds the frame's center (`monitor_for`): one `SetWindowPos` that moves, sizes and shows
-        /// the window at the front of its band without activating it. A move onto a monitor of another DPI changes the
-        /// window's DPI, and GPUI then takes Windows' suggested rect (`WM_DPICHANGED`, scaled from the old size): the
-        /// rect is applied again, now at the new DPI; a window DPI that still isn't the monitor's is logged. Then the
-        /// keyboard (the window that had the foreground is remembered first).
+        /// On the monitor that holds the frame's center (`monitor_for`): moved and sized while still hidden (`place`),
+        /// then shown, not activated. `ShowWindow` sends `WM_SHOWWINDOW` before the window appears, and GPUI draws the
+        /// new show in it: a hidden window is painted by nothing else, and would come up with the last show's picture.
+        /// (`SetWindowPos` shows a window without that message.) A window DPI that still isn't the monitor's is logged.
+        /// Then the keyboard (the window that had the foreground is remembered first).
         fn show_at(&self, frame: Rect) {
             self.remember_front();
             let m = monitor_for(frame, notrino_app::platform::windows::monitors()).unwrap_or_else(|| self.no_monitor());
-            let [x, y, w, h] = px_on(frame, &m);
+            let at = px_on(frame, &m);
+            self.place(at);
             // SAFETY: GPUI's live window, on its thread, outside any GPUI update.
-            unsafe { SetWindowPos(self.hwnd, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW) };
-            if window_rect(self.hwnd) != [x, y, x + w, y + h] {
-                dlog!("show_at: {:?} px after the move, applying [{x}, {y}, {w}, {h}] again", window_rect(self.hwnd));
-                // SAFETY: as above.
-                unsafe { SetWindowPos(self.hwnd, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER) };
+            unsafe { ShowWindow(self.hwnd, SW_SHOWNA) };
+            // Windows may have kept the DPI change for the show.
+            if !self.is_at(at) {
+                self.place(at);
             }
             // A missed `WM_DPICHANGED` leaves GPUI at the old scale while the units still match (`check`): said here.
             // SAFETY: a plain query.
@@ -441,14 +481,23 @@ mod native {
             units_on(window_rect(self.hwnd), &self.monitor())
         }
 
-        /// One `SetWindowPos` with the new position and size together, on the monitor the window is on. GPUI's window
-        /// procedure takes the size inside it (`WM_SIZE`: its renderer and viewport) and draws at its next frame; until
-        /// then the old picture stays at the bottom edge (`hold_bottom`).
+        /// One `SetWindowPos` with the new position and size together, on the monitor the window is on, the bottom edge
+        /// on its pixel (`px_from`). GPUI's window procedure takes the size inside it (`WM_SIZE`: its renderer and
+        /// viewport) and draws at its next frame; until then the old picture stays at the bottom edge (`hold_bottom`).
         fn resize(&self, frame: Rect) {
-            let [x, y, w, h] = px_on(frame, &self.monitor());
+            let [x, y, w, h] = px_from(window_rect(self.hwnd), frame, &self.monitor());
             // SAFETY: GPUI's live window, on its thread, outside any GPUI update.
             unsafe { SetWindowPos(self.hwnd, null_mut(), x, y, w, h, SWP_NOACTIVATE | SWP_NOZORDER) };
             self.check("resize", frame);
+        }
+
+        fn resize_draws(&self) -> bool {
+            false
+        }
+
+        /// Windows shows a window's rect and its picture separately: nothing puts them in one frame.
+        fn together(&self, f: &mut dyn FnMut()) {
+            f();
         }
 
         fn is_key(&self) -> bool {
@@ -482,6 +531,9 @@ mod native {
 
         /// Nothing to frame: no blur.
         fn set_card_rect(&self, _: f64, _: f64, _: f64) {}
+
+        /// No shadow (pick 14).
+        fn update_shadow(&self) {}
     }
 }
 
@@ -547,6 +599,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The card's own heights, a row at a time and back, at the scales where a top and a height round apart.
+    #[test]
+    fn the_bottom_edge_keeps_its_pixel_as_the_panel_grows_and_shrinks() {
+        let up = [240, 249, 270, 291, 312, 333, 354, 375, 393];
+        let heights = || up.iter().chain(up.iter().rev()).chain(&[393, 240, 315, 240]).copied();
+        for dpi in [96, 120, 144, 168, 192] {
+            for full in [[0, 0, 3840, 2160], [1921, 0, 5761, 2160], [-2881, -7, 1, 1613]] {
+                let m = Monitor { id: String::new(), full, work: full, dpi };
+                let o = display_of(&m).full;
+                for bottom in 733..=748 {
+                    let at = |h: i32| Rect { x: o.x + 101, y: o.y + bottom - h, w: 640, h };
+                    let edges = |[x, y, w, h]: [i32; 4]| [x, y, x + w, y + h];
+                    let mut now = edges(px_on(at(240), &m));
+                    let (left, right, edge) = (now[0], now[2], now[3]);
+                    for h in heights() {
+                        now = edges(px_from(now, at(h), &m));
+                        assert_eq!((now[0], now[2], now[3]), (left, right, edge), "{h} high to {bottom}, dpi {dpi}, monitor {full:?}");
+                        assert_eq!(now[3] - now[1], to_px(at(h), dpi)[3]);
+                        assert!(took(units_on(now, &m), at(h)), "{:?} for {:?}", units_on(now, &m), at(h));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_that_moves_the_bottom_edge_goes_where_it_says() {
+        let m = at_150();
+        let now = [2071, 60, 3031, 420];
+        assert_eq!(units_on(now, &m), Rect { x: 1380, y: 40, w: 640, h: 240 });
+        for frame in [Rect { x: 1380, y: 40, w: 640, h: 440 }, Rect { x: 1400, y: 90, w: 640, h: 240 }] {
+            assert_eq!(px_from(now, frame, &m), px_on(frame, &m));
+        }
+        assert!(!took(Rect { x: 0, y: 0, w: 640, h: 240 }, Rect { x: 0, y: 2, w: 640, h: 240 }));
+        assert!(!took(Rect { x: 0, y: 0, w: 640, h: 240 }, Rect { x: 0, y: 0, w: 640, h: 241 }));
     }
 
     /// The mouse moved to another monitor between the placement and the show: the panel still goes where it was placed.

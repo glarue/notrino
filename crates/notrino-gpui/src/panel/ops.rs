@@ -14,9 +14,14 @@ pub trait PanelOps {
     fn raise(&self);
     fn hide(&self);
     fn frame(&self) -> Rect;
-    /// One frame change while shown. The content is drawn at the new size in the same presented frame; on Windows it may
-    /// come a frame later, and until then the old content stays in its place above the window's bottom edge.
+    /// One frame change while shown; `frame` may be where the window is already. Where `resize_draws`, the content is
+    /// drawn and shown with it. Elsewhere (Windows) it is drawn at GPUI's next frame, and until then the old picture
+    /// stays in its place above the window's bottom edge.
     fn resize(&self, frame: Rect);
+    /// Whether `resize` has GPUI draw what has changed before it returns.
+    fn resize_draws(&self) -> bool;
+    /// Runs `f`. What it does to the window shows in one frame, where the system can do that.
+    fn together(&self, f: &mut dyn FnMut());
     fn is_key(&self) -> bool;
     fn set_behavior(&self, b: notrino_core::WindowBehavior);
     fn set_dock(&self, p: DockPolicy);
@@ -26,6 +31,8 @@ pub trait PanelOps {
     fn set_backdrop(&self, b: Backdrop);
     /// The card inside the window: its top, height and width (the blur is cut to it).
     fn set_card_rect(&self, top: f64, h: f64, w: f64);
+    /// The window's shadow follows what is drawn in it now.
+    fn update_shadow(&self);
 }
 
 /// No window: every call does nothing, `frame` is the last frame shown or resized to, `is_key` is false. Linux, tests,
@@ -47,6 +54,12 @@ impl PanelOps for NullPanel {
     fn resize(&self, frame: Rect) {
         self.last.set(Some(frame));
     }
+    fn resize_draws(&self) -> bool {
+        false
+    }
+    fn together(&self, f: &mut dyn FnMut()) {
+        f();
+    }
     fn is_key(&self) -> bool {
         false
     }
@@ -58,6 +71,7 @@ impl PanelOps for NullPanel {
     }
     fn set_backdrop(&self, _: Backdrop) {}
     fn set_card_rect(&self, _: f64, _: f64, _: f64) {}
+    fn update_shadow(&self) {}
 }
 
 /// What the shell host asks of the panel's GPUI side. Every call is made outside a GPUI update.
@@ -82,6 +96,14 @@ pub struct FakePanel {
     pub at: Cell<Rect>,
     /// What `PanelUi::release` answers.
     pub lets_go: Cell<bool>,
+    /// What `resize_draws` answers, and what stands in for the drawing: it runs at the end of every `resize`.
+    pub draws: Cell<bool>,
+    pub on_resize: std::cell::RefCell<Option<Box<dyn Fn()>>>,
+    /// Inside `together`, and how many calls to the window's frame or the blur's were made outside it.
+    together: Cell<bool>,
+    pub apart: Cell<usize>,
+    /// How many calls had been logged at each `update_shadow`. Not logged itself.
+    pub shadows: std::cell::RefCell<Vec<usize>>,
 }
 
 #[cfg(test)]
@@ -92,7 +114,17 @@ impl FakePanel {
             key: Cell::new(false),
             at: Cell::new(Rect { x: 0, y: 0, w: 0, h: 0 }),
             lets_go: Cell::new(true),
+            draws: Cell::new(false),
+            on_resize: Default::default(),
+            together: Cell::new(false),
+            apart: Cell::new(0),
+            shadows: Default::default(),
         })
+    }
+    fn note_apart(&self) {
+        if !self.together.get() {
+            self.apart.set(self.apart.get() + 1);
+        }
     }
     fn log(&self, s: String) {
         self.calls.borrow_mut().push(s);
@@ -123,8 +155,20 @@ impl PanelOps for FakePanel {
         self.at.get()
     }
     fn resize(&self, frame: Rect) {
+        self.note_apart();
         self.at.set(frame);
         self.log(format!("resize {}", rect(frame)));
+        if let Some(f) = &*self.on_resize.borrow() {
+            f();
+        }
+    }
+    fn resize_draws(&self) -> bool {
+        self.draws.get()
+    }
+    fn together(&self, f: &mut dyn FnMut()) {
+        self.together.set(true);
+        f();
+        self.together.set(false);
     }
     fn is_key(&self) -> bool {
         self.key.get()
@@ -146,7 +190,11 @@ impl PanelOps for FakePanel {
         self.log(format!("set_backdrop {b:?}"));
     }
     fn set_card_rect(&self, top: f64, h: f64, w: f64) {
+        self.note_apart();
         self.log(format!("set_card_rect {top},{h},{w}"));
+    }
+    fn update_shadow(&self) {
+        self.shadows.borrow_mut().push(self.calls.borrow().len());
     }
 }
 

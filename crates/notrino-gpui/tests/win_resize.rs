@@ -1,4 +1,5 @@
-//! What the screen shows while the panel's window grows and shrinks on Windows, read back from the screen itself.
+//! What the screen shows while the panel's window grows and shrinks on Windows, and as it is shown, read back from the
+//! screen itself.
 //!
 //! Windows shows a window's new rect and its new picture separately. As released, GPUI pins the picture to the window's
 //! top-left corner; the panel grows upward, so a frame composed between the two shows the old picture 200 px out of
@@ -9,10 +10,11 @@
 //! A real GPUI window with the panel's native host, over a magenta window: a green card, and a blue band beside it while
 //! grown. A thread reads one column of the screen over and over and counts the resizes that showed anything but the card
 //! in its place, with or without the band: none may. One run holds the picture to the wrong edge and must show plenty:
-//! the reader sees the bug when it is there. At the end, GPUI's renderer alone on a window that gets a new graphics device.
+//! the reader sees the bug when it is there. Then the same window hidden and shown again with another card (`shows`): no
+//! show may begin with the last one's. At the end, GPUI's renderer alone on a window that gets a new graphics device.
 //! Its own `main`: GPUI's loop wants the process's main thread.
 //!
-//! It covers part of the screen for two minutes, so it runs only when asked: `NOTRINO_SCREEN_TESTS=1` (CI sets it).
+//! It covers part of the screen for a little over two minutes, so it runs only when asked: `NOTRINO_SCREEN_TESTS=1` (CI sets it).
 #[cfg(not(windows))]
 fn main() {
     println!("win_resize: Windows only, nothing to do here");
@@ -49,7 +51,7 @@ mod win {
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, WINDOW_EX_STYLE, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+        HWND_TOP, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOW_EX_STYLE, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_POPUP,
     };
 
@@ -73,6 +75,8 @@ mod win {
         grown: bool,
         /// The window grows at its top (the panel), the band above the card; else at its bottom, the band below.
         up: bool,
+        /// Red in place of green: every other show's (`shows`).
+        red: bool,
     }
 
     impl Render for Card {
@@ -84,7 +88,7 @@ mod win {
                 .flex_col()
                 .when(self.up, |d| d.justify_end())
                 .when(self.grown && self.up, |d| d.child(band()))
-                .child(div().flex_none().h(px(BASE as f32)).w_full().bg(rgb(0x00ff00)))
+                .child(div().flex_none().h(px(BASE as f32)).w_full().bg(rgb(if self.red { 0xff0000 } else { 0x00ff00 })))
                 .when(self.grown && !self.up, |d| d.child(band()))
         }
     }
@@ -128,6 +132,7 @@ mod win {
             0x00ff_00ff => '-', // the backdrop: nothing of the panel there
             0x0000_00ff => 'B',
             0x0000_ff00 => 'G',
+            0x00ff_0000 => 'R', // the other show's card
             0x00ff_ffff => 'W', // `new_device`'s picture
             _ => '?',
         }
@@ -286,6 +291,86 @@ mod win {
         wrong.len()
     }
 
+    /// How a hidden panel is shown.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Showing {
+        /// By its host.
+        Host,
+        /// By one `SetWindowPos`, as the host did it at first: GPUI isn't told that the window appears.
+        Bare,
+    }
+
+    /// Hides the panel, gives its card the other color while it is hidden and shows it, `times` over. How many shows had
+    /// the last one's color on the screen at any time. The message loop doesn't run again before the screen has had three
+    /// frames to show what the window came up with: for the host, that must be the new card already.
+    async fn shows(showing: Showing, times: usize, hwnd: HWND, host: &PanelHost, view: &Entity<Card>, cx: &mut AsyncApp) -> usize {
+        let at = rect(true, false);
+        // The card of show `i`, and so of every other one.
+        let card = |i: usize| if i % 2 == 1 { 'R' } else { 'G' };
+        // The show under way, and the one the reader's last look was in.
+        let (step, looked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = std::thread::spawn({
+            let (step, looked, stop) = (step.clone(), looked.clone(), stop.clone());
+            move || {
+                let (eye, mut looks) = (Eye::open(), Vec::new());
+                while !stop.load(Ordering::SeqCst) {
+                    let at = step.load(Ordering::SeqCst);
+                    looks.push((at, eye.look(true)));
+                    looked.store(at, Ordering::SeqCst);
+                }
+                looks
+            }
+        });
+        let eye = Eye::open();
+        let mut late = 0;
+        for i in 1..=times {
+            host.hide();
+            let mut waits = 0;
+            while eye.look(true) != ['-'; 3] {
+                waits += 1;
+                assert!(waits < 200, "the panel is still on the screen");
+                sleep(10, cx).await;
+            }
+            // The last show's color is gone from the screen, and every look from here on counts for this show.
+            step.store(i, Ordering::SeqCst);
+            while looked.load(Ordering::SeqCst) != i {
+                sleep(3 + (i as u64 * 5) % 14, cx).await;
+            }
+            view.update(cx, |v, cx| {
+                v.red = card(i) == 'R';
+                cx.notify();
+            });
+            match showing {
+                Showing::Host => host.show_at(at),
+                // SAFETY: this thread's live window, outside any GPUI update.
+                Showing::Bare => unsafe {
+                    SetWindowPos(hwnd, HWND_TOP, at.x, at.y, at.w, at.h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                },
+            }
+            for _ in 0..3 {
+                // SAFETY: waits for DWM's next frame, nothing more.
+                unsafe { DwmFlush() };
+            }
+            let new = ['-', card(i), card(i)];
+            late += usize::from(eye.look(true) != new);
+            sleep(60, cx).await;
+            assert_eq!(eye.look(true), new, "{showing:?}, show {i}: the new card in the end");
+        }
+        stop.store(true, Ordering::SeqCst);
+        let looks = reader.join().expect("the reader");
+        let old: BTreeSet<usize> = looks.iter().filter(|(i, l)| *i > 0 && l.contains(&card(i - 1))).map(|(i, _)| *i).collect();
+        println!(
+            "win_resize shown by {showing:?}: {} of {times} shows had the last one's card; {late} were without the new one after three frames; {} looks",
+            old.len(),
+            looks.len(),
+        );
+        if showing == Showing::Host {
+            assert_eq!(late, 0, "drawn as the window appears, not at GPUI's next frame");
+        }
+        old.len()
+    }
+
     /// A window on a new graphics device, given to it as GPUI does when Windows takes the old one away: by the renderer's
     /// `recover_renderer`. The picture comes back, held to the edge it was held to. On a bare window with GPUI's renderer:
     /// a running GPUI can't be told to lose its device. (GPUI's own retries, when this fails, aren't covered.)
@@ -346,7 +431,7 @@ mod win {
             let made = Rc::new(RefCell::new(None));
             let m = made.clone();
             let opening = cx.open_window(options, move |_, cx| {
-                let view = cx.new(|_| Card { grown: false, up: true });
+                let view = cx.new(|_| Card { grown: false, up: true, red: false });
                 *m.borrow_mut() = Some(view.clone());
                 view
             });
@@ -376,7 +461,17 @@ mod win {
                 // ... and the right one for a window that grows at its bottom.
                 wrong += measure(run("held to its top", false, Picture::Late, 120), &host, &view, cx).await;
 
+                hold_edge(hwnd as isize, Edge::Bottom).expect("a window with a picture");
+                host.resize(rect(true, false));
+                draw(&view, true, false, cx);
+                sleep(300, cx).await;
+                let old = shows(Showing::Host, 60, hwnd, &host, &view, cx).await;
+                // The way that shows the last picture, which the reader must see.
+                let shown = shows(Showing::Bare, 12, hwnd, &host, &view, cx).await;
+                assert!(shown > 6, "the bug is there, and only {shown} of 12 shows had it: the reader is blind");
+
                 assert_eq!(wrong, 0, "resizes with a wrong frame");
+                assert_eq!(old, 0, "shows that began with the last one's card");
                 host.hide();
                 new_device(cx).await;
                 println!("win_resize: ok");

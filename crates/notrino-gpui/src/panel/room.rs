@@ -2,14 +2,14 @@
 //! while something claims room above it. Its bottom edge never moves; the top does. `Room` is the only caller of
 //! `PanelOps::resize`.
 //!
-//! The window goes first when it grows and last when it shrinks, so no frame draws a card larger than its window.
-//! `State::sizer` says where the window should be, `State::window` where it is, `State::card_h` what the card may draw
-//! meanwhile. The window's calls run through `defer_native`, and each looks at what is left to do when it runs: a
-//! change that came in between needs no undoing.
+//! The card, the window and the blur change in one step, on the Mac in one frame of the screen. Windows shows a window's
+//! rect and its picture separately: there the card is drawn smaller first and the window follows. `State::sizer` says
+//! where the window should be, `State::window` where it is, `State::card_h` what the card may draw meanwhile. A step runs
+//! through `defer_native` and looks at what is left to do when it runs: a change that came in between needs no undoing.
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
-use gpui::{AnyWindowHandle, App};
+use gpui::{AnyWindowHandle, App, AsyncApp};
 use notrino_app::placement::{self, Rect};
 use notrino_app::sizer::{Claim, Span, WindowSizer};
 
@@ -39,6 +39,8 @@ struct State {
     /// Where the window is.
     window: Span,
     card_h: i32,
+    /// The card's top in the window and its height, as the blur has them.
+    blur: (i32, i32),
 }
 
 impl State {
@@ -46,7 +48,8 @@ impl State {
     fn new(card: Rect, ceiling: i32) -> State {
         let rest = Span { top: card.y, bottom: card.y + card.h };
         let sizer = WindowSizer::new(rest);
-        State { x: card.x, w: card.w, ceiling, sizer, claims: Vec::new(), window: rest, card_h: card.h }
+        let (window, card_h, blur) = (rest, card.h, (0, card.h));
+        State { x: card.x, w: card.w, ceiling, sizer, claims: Vec::new(), window, card_h, blur }
     }
 
     /// The claims, taken again above where the card is now.
@@ -63,7 +66,7 @@ pub struct Room {
     ops: Rc<dyn PanelOps>,
     changed: Rc<dyn Fn(&mut App)>,
     me: Weak<Room>,
-    /// Whose next frame a shrink waits for.
+    /// Whose next frame a shrink waits for, where it has to.
     draws_in: Cell<Option<AnyWindowHandle>>,
     s: RefCell<State>,
 }
@@ -82,7 +85,7 @@ impl Room {
         })
     }
 
-    /// The window the card is drawn in: a shrink waits for its next frame. Without one it waits for nothing.
+    /// The window the card is drawn in: a shrink may have to wait for its next frame. Without one it waits for nothing.
     pub fn draw_in(&self, window: AnyWindowHandle) {
         self.draws_in.set(Some(window));
     }
@@ -141,11 +144,12 @@ impl Room {
         s.sizer.rest().top - s.ceiling
     }
 
-    /// Changes where the window should be, and sees to it: a larger one at once, a smaller one after the frame that draws
-    /// the card smaller. Which it is goes by where the window is now; `sizer::Change` goes by where it last should have
+    /// Changes where the window should be, and sees to it in one deferred step (`step`). One exception: a smaller window
+    /// whose resize draws nothing waits for the frame that draws the card smaller, or the old picture would show without
+    /// its top. Which way it goes depends on where the window is now; `sizer::Change` goes by where it last should have
     /// been, and the step to there may still be waiting.
     fn change(&self, cx: &mut App, f: impl FnOnce(&mut State)) {
-        let grows = {
+        let content_first = {
             let mut s = self.s.borrow_mut();
             let asked = (s.sizer.frame(), s.sizer.rest());
             f(&mut s);
@@ -154,61 +158,63 @@ impl Room {
             if (s.sizer.frame(), s.sizer.rest()) == asked {
                 return;
             }
-            let (grows, rest_h) = (s.sizer.frame().top < s.window.top, s.sizer.rest().h());
-            // Without growing, the window has the room already.
-            s.card_h = if grows { s.card_h.min(rest_h) } else { rest_h };
-            grows
+            let content_first = s.sizer.frame().top >= s.window.top && !self.ops.resize_draws();
+            if content_first {
+                // The window has the room already.
+                s.card_h = s.sizer.rest().h();
+            }
+            content_first
         };
-        let me = self.me.clone();
-        if grows {
-            let app = cx.to_async();
-            defer_native(move || {
-                let Some(room) = me.upgrade() else { return };
-                if room.resize(true) {
-                    room.fill();
-                    app.update(|cx| (room.changed)(cx));
-                }
-            });
-            return;
-        }
-        (self.changed)(cx);
-        let shrink = move || {
+        let (me, app) = (self.me.clone(), cx.to_async());
+        let step = move |drawn: bool| {
             if let Some(room) = me.upgrade() {
-                room.resize(false);
+                room.step(drawn, &app);
             }
         };
-        let Some(window) = self.draws_in.get() else { return defer_native(shrink) };
+        if !content_first {
+            let drawn = self.ops.resize_draws();
+            return defer_native(move || step(drawn));
+        }
+        (self.changed)(cx);
+        let Some(window) = self.draws_in.get() else { return defer_native(move || step(true)) };
         // Deferred: this may be inside the window's own update, where it can't be asked. A frame's callbacks run before
         // it is drawn, and what they defer runs after. A window that has closed needs no resize.
         cx.defer(move |cx| {
-            let _ = window.update(cx, |_, window, _| window.on_next_frame(move |_, _| defer_native(shrink)));
+            let _ = window.update(cx, |_, window, _| window.on_next_frame(move |_, _| defer_native(move || step(true))));
         });
     }
 
-    /// The window goes where it should be, and the blur with the card. Outside any GPUI update, and with nothing
-    /// borrowed: the system calls back into GPUI, which draws. False, and nothing done, when the way there isn't in this
-    /// direction any more.
-    fn resize(&self, grow: bool) -> bool {
-        let (frame, card_top, card_h) = {
+    /// The window goes where it should be, with the card and its blur, and then its shadow. Outside any GPUI update, and
+    /// with nothing borrowed while the window is called: the system calls back into GPUI, which draws. The card has its
+    /// new height by then, so what a resize draws is right. `drawn`: the window may get smaller, as the smaller card has
+    /// been drawn, or a resize draws it.
+    fn step(&self, drawn: bool, app: &AsyncApp) {
+        let (frame, card, stays, tell) = {
             let mut s = self.s.borrow_mut();
-            let (from, to) = (s.window, s.sizer.frame());
-            let due = if grow { to.top < from.top } else { to.top > from.top };
-            if !due {
-                return false;
+            let (from, to, card_h) = (s.window, s.sizer.frame(), s.sizer.rest().h());
+            let card = (to.h() - card_h, card_h);
+            let tell = card_h != s.card_h || to.top < from.top;
+            if (to.top > from.top && !drawn) || (to == from && card == s.blur && !tell) {
+                return;
             }
-            s.window = to;
-            let card_h = s.sizer.rest().h();
-            (Rect { x: s.x, y: to.top, w: s.w, h: to.h() }, to.h() - card_h, card_h)
+            (s.window, s.card_h, s.blur) = (to, card_h, card);
+            (Rect { x: s.x, y: to.top, w: s.w, h: to.h() }, card, to == from, tell)
         };
-        self.ops.resize(frame);
-        self.ops.set_card_rect(f64::from(card_top), f64::from(card_h), f64::from(frame.w));
-        true
-    }
-
-    /// The card may draw all it wants, now that the window has the room.
-    fn fill(&self) {
-        let mut s = self.s.borrow_mut();
-        s.card_h = s.sizer.rest().h().min(s.window.h());
+        let redraw = || app.update(|cx| (self.changed)(cx));
+        // A window that keeps its frame draws the card only when told that it has changed.
+        if stays && tell {
+            redraw();
+        }
+        self.ops.together(&mut || {
+            if !stays || self.ops.resize_draws() {
+                self.ops.resize(frame);
+            }
+            self.ops.set_card_rect(f64::from(card.0), f64::from(card.1), f64::from(frame.w));
+        });
+        self.ops.update_shadow();
+        if !stays && tell {
+            redraw();
+        }
     }
 }
 
@@ -222,6 +228,8 @@ mod tests {
 
     const CARD: Rect = Rect { x: 100, y: 500, w: 640, h: 240 };
     const WORK: Rect = Rect { x: 0, y: 25, w: 1440, h: 875 };
+    /// The two kinds of host: one whose resize draws nothing (Windows), one whose resize draws at once (the Mac).
+    const HOSTS: [bool; 2] = [false, true];
 
     struct Blank;
 
@@ -231,19 +239,22 @@ mod tests {
         }
     }
 
-    /// A room over a fake window, shown on a card. `changed` notes how many calls the window had got by then, and what
-    /// the card may draw.
+    /// A room over a fake window, shown on a card.
     struct Rig<'a> {
         room: Rc<Room>,
         ops: Rc<FakePanel>,
+        /// At each `changed`: how many calls the window had got, and what the card may draw.
         changed: Rc<RefCell<Vec<(usize, i32)>>>,
+        /// At each resize: what the card may draw.
+        at_resize: Rc<RefCell<Vec<i32>>>,
         cx: &'a mut VisualTestContext,
     }
 
-    fn rig(cx: &mut TestAppContext, card: Rect) -> Rig<'_> {
+    fn rig(cx: &mut TestAppContext, card: Rect, resize_draws: bool) -> Rig<'_> {
         let (_, cx) = testrig::open(cx, |_, _| Blank);
         let ops = FakePanel::new();
-        let changed = Rc::new(RefCell::new(Vec::new()));
+        ops.draws.set(resize_draws);
+        let (changed, at_resize) = (Rc::<RefCell<Vec<_>>>::default(), Rc::<RefCell<Vec<_>>>::default());
         let me = Rc::new(RefCell::new(Weak::<Room>::new()));
         let (o, c, m) = (ops.clone(), changed.clone(), me.clone());
         let room = Room::new(
@@ -253,10 +264,14 @@ mod tests {
                 c.borrow_mut().push((o.calls().len(), room.card_h()));
             }),
         );
+        let (a, m) = (at_resize.clone(), me.clone());
+        *ops.on_resize.borrow_mut() = Some(Box::new(move || {
+            a.borrow_mut().push(m.borrow().upgrade().expect("the room").card_h());
+        }));
         *me.borrow_mut() = Rc::downgrade(&room);
         room.draw_in(cx.update(|window, _| window.window_handle()));
         room.shown(card, WORK);
-        Rig { room, ops, changed, cx }
+        Rig { room, ops, changed, at_resize, cx }
     }
 
     impl Rig<'_> {
@@ -298,25 +313,33 @@ mod tests {
         assert_eq!(f64::from(crate::panel::PANEL_W), placement::COMPACT_W);
     }
 
+    /// The card has its new height by the time of the resize: where that draws, it draws no strip without a card.
     #[gpui::test]
     fn a_grow_resizes_the_window_reframes_the_blur_and_only_then_lets_the_card_grow(cx: &mut TestAppContext) {
-        let mut r = rig(cx, CARD);
-        r.want(393);
-        assert_eq!(r.room.card_h(), 240);
-        assert_eq!(r.calls(), [""; 0], "not inside the update");
-        run_deferred();
-        assert_eq!(*r.changed.borrow(), [(2, 393)], "once, after both");
-        assert_eq!(r.calls(), ["resize 100,347,640,393", "set_card_rect 0,393,640"]);
-        assert_eq!((r.room.card_h(), r.room.card_top()), (393, 0));
-        r.want(393);
-        r.frame();
-        assert_eq!(r.calls(), [""; 0], "what it is already asks for nothing");
-        assert_eq!(r.changed.borrow().len(), 1);
+        for draws in HOSTS {
+            let mut r = rig(cx, CARD, draws);
+            r.want(393);
+            assert_eq!(r.room.card_h(), 240);
+            assert_eq!(r.calls(), [""; 0], "not inside the update");
+            run_deferred();
+            assert_eq!(*r.at_resize.borrow(), [393]);
+            assert_eq!(*r.changed.borrow(), [(2, 393)], "once, after both");
+            assert_eq!(*r.ops.shadows.borrow(), [2], "the shadow last");
+            assert_eq!(r.ops.apart.get(), 0, "the window and the blur in one frame");
+            assert_eq!(r.calls(), ["resize 100,347,640,393", "set_card_rect 0,393,640"]);
+            assert_eq!((r.room.card_h(), r.room.card_top()), (393, 0));
+            r.want(393);
+            r.frame();
+            assert_eq!(r.calls(), [""; 0], "what it is already asks for nothing");
+            assert_eq!((r.changed.borrow().len(), r.ops.shadows.borrow().len()), (1, 1));
+        }
     }
 
+    /// Windows: the small card is drawn first. The other way round, the old picture would show without its top for a
+    /// frame.
     #[gpui::test]
-    fn a_shrink_redraws_first_and_resizes_after_that_frame(cx: &mut TestAppContext) {
-        let mut r = rig(cx, CARD);
+    fn a_shrink_redraws_first_and_resizes_after_that_frame_where_a_resize_draws_nothing(cx: &mut TestAppContext) {
+        let mut r = rig(cx, CARD, false);
         r.want(393);
         run_deferred();
         r.calls();
@@ -335,11 +358,30 @@ mod tests {
         assert_eq!(r.changed.borrow().len(), 1);
     }
 
+    /// The Mac: the card, the window and the blur go together, and nothing asks for a frame in between.
+    #[gpui::test]
+    fn a_shrink_is_one_step_where_a_resize_draws_at_once(cx: &mut TestAppContext) {
+        let mut r = rig(cx, CARD, true);
+        r.want(393);
+        run_deferred();
+        r.calls();
+        r.changed.take();
+        r.want(240);
+        assert_eq!((r.room.card_h(), r.room.card_top()), (393, 0), "as it is until the step");
+        assert!(r.changed.borrow().is_empty(), "nothing is drawn before it");
+        assert_eq!(r.calls(), [""; 0], "not inside the update");
+        run_deferred();
+        assert_eq!(*r.at_resize.borrow(), [393, 240]);
+        assert_eq!(r.calls(), ["resize 100,500,640,240", "set_card_rect 0,240,640"]);
+        assert_eq!(r.ops.apart.get(), 0);
+        assert_eq!((r.room.card_h(), r.room.card_top()), (240, 0));
+    }
+
     /// A change that comes while an earlier one still waits: only what is left to do is done, and the card is never
     /// larger than the window.
     #[gpui::test]
     fn a_change_in_between_leaves_one_resize_to_where_the_card_is(cx: &mut TestAppContext) {
-        let mut r = rig(cx, CARD);
+        let mut r = rig(cx, CARD, false);
         // Grown twice and back before the window was asked for anything.
         r.want(300);
         r.want(393);
@@ -373,82 +415,165 @@ mod tests {
 
     #[gpui::test]
     fn with_no_room_above_the_card_stops_at_the_work_areas_top(cx: &mut TestAppContext) {
-        let mut r = rig(cx, Rect { y: 100, ..CARD });
-        assert_eq!(r.room.room_above(), 75);
-        r.want(393);
-        run_deferred();
-        assert_eq!(r.calls(), ["resize 100,25,640,315", "set_card_rect 0,315,640"]);
-        assert_eq!((r.room.card_h(), r.room.room_above()), (315, 0));
-        // A claim gets nothing there, and the card may still shrink.
-        r.claim(Claim::Popup, 120);
-        run_deferred();
-        assert_eq!(r.calls(), [""; 0]);
-        r.release(Claim::Popup);
-        r.want(240);
-        r.frame();
-        assert_eq!(r.calls(), ["resize 100,100,640,240", "set_card_rect 0,240,640"]);
+        for draws in HOSTS {
+            let mut r = rig(cx, Rect { y: 100, ..CARD }, draws);
+            assert_eq!(r.room.room_above(), 75);
+            r.want(393);
+            run_deferred();
+            assert_eq!(r.calls(), ["resize 100,25,640,315", "set_card_rect 0,315,640"]);
+            assert_eq!((r.room.card_h(), r.room.room_above()), (315, 0));
+            // A claim gets nothing there, and the card may still shrink.
+            r.claim(Claim::Popup, 120);
+            run_deferred();
+            assert_eq!(r.calls(), [""; 0]);
+            r.release(Claim::Popup);
+            r.want(240);
+            r.frame();
+            assert_eq!(r.calls(), ["resize 100,100,640,240", "set_card_rect 0,240,640"]);
+        }
     }
 
     #[gpui::test]
     fn a_claim_above_grows_the_window_and_leaves_the_card_where_it_is(cx: &mut TestAppContext) {
-        let mut r = rig(cx, CARD);
-        r.claim(Claim::Popup, 120);
-        assert_eq!(r.calls(), [""; 0]);
-        run_deferred();
-        assert_eq!(r.window().y + r.window().h, 740);
-        assert_eq!(*r.changed.borrow(), [(2, 240)], "the room is there: what claimed it may draw");
-        assert_eq!(r.calls(), ["resize 100,380,640,360", "set_card_rect 120,240,640"]);
-        assert_eq!((r.room.card_top(), r.room.card_h()), (120, 240));
-        assert_eq!(r.room.room_above(), 475, "from the card, whatever is claimed of it");
-        // The card grows under it: the claim keeps its room above.
-        r.want(393);
-        run_deferred();
-        assert_eq!(r.window().y + r.window().h, 740);
-        assert_eq!(r.calls(), ["resize 100,227,640,513", "set_card_rect 120,393,640"]);
-        r.want(240);
-        r.frame();
-        assert_eq!(r.window().y + r.window().h, 740);
-        assert_eq!(r.calls(), ["resize 100,380,640,360", "set_card_rect 120,240,640"]);
-        r.release(Claim::Popup);
-        assert_eq!(r.calls(), [""; 0], "after a frame without what claimed it");
-        r.frame();
-        assert_eq!(r.window(), CARD);
-        assert_eq!(r.calls(), ["resize 100,500,640,240", "set_card_rect 0,240,640"]);
-        assert_eq!(r.room.card_top(), 0);
+        for draws in HOSTS {
+            let mut r = rig(cx, CARD, draws);
+            r.claim(Claim::Popup, 120);
+            assert_eq!(r.calls(), [""; 0]);
+            run_deferred();
+            assert_eq!(r.window().y + r.window().h, 740);
+            assert_eq!(*r.changed.borrow(), [(2, 240)], "the room is there: what claimed it may draw");
+            assert_eq!(*r.ops.shadows.borrow(), [2]);
+            assert_eq!(r.calls(), ["resize 100,380,640,360", "set_card_rect 120,240,640"]);
+            assert_eq!((r.room.card_top(), r.room.card_h()), (120, 240));
+            assert_eq!(r.room.room_above(), 475, "from the card, whatever is claimed of it");
+            // The card grows under it: the claim keeps its room above.
+            r.want(393);
+            run_deferred();
+            assert_eq!(r.window().y + r.window().h, 740);
+            assert_eq!(r.calls(), ["resize 100,227,640,513", "set_card_rect 120,393,640"]);
+            r.want(240);
+            r.frame();
+            assert_eq!(r.window().y + r.window().h, 740);
+            assert_eq!(r.calls(), ["resize 100,380,640,360", "set_card_rect 120,240,640"]);
+            r.release(Claim::Popup);
+            assert_eq!(r.calls(), [""; 0], "not inside the update");
+            r.frame();
+            assert_eq!(r.window(), CARD);
+            assert_eq!(r.calls(), ["resize 100,500,640,240", "set_card_rect 0,240,640"]);
+            assert_eq!(r.room.card_top(), 0);
+            assert_eq!(r.ops.shadows.borrow().len(), 4, "at the end of every step");
+            assert_eq!(r.ops.apart.get(), 0);
+        }
+    }
+
+    /// A claim cut at the work area's top gives way to the card: the card takes the window's room, whose frame stays.
+    #[gpui::test]
+    fn the_blur_follows_the_card_in_a_window_that_keeps_its_frame(cx: &mut TestAppContext) {
+        for draws in HOSTS {
+            let mut r = rig(cx, Rect { y: 30, ..CARD }, draws);
+            r.claim(Claim::Popup, 40);
+            run_deferred();
+            assert_eq!(r.calls(), ["resize 100,25,640,245", "set_card_rect 5,240,640"]);
+            r.changed.take();
+            r.want(300);
+            r.frame();
+            assert_eq!((r.room.card_top(), r.room.card_h()), (0, 245));
+            assert_eq!(r.changed.borrow().len(), 1);
+            // Where a resize draws, one to the same frame has the card drawn with its blur.
+            let same: &[&str] = if draws { &["resize 100,25,640,245"] } else { &[] };
+            assert_eq!(r.calls(), [same, &["set_card_rect 0,245,640"]].concat());
+            assert_eq!(r.ops.shadows.borrow().len(), 2);
+            r.want(240);
+            r.frame();
+            assert_eq!(r.calls(), [same, &["set_card_rect 5,240,640"]].concat());
+            assert_eq!(r.ops.apart.get(), 0);
+        }
     }
 
     #[gpui::test]
     fn a_hide_drops_every_claim_and_the_next_show_starts_at_rest(cx: &mut TestAppContext) {
-        let mut r = rig(cx, CARD);
-        r.want(393);
-        r.claim(Claim::Popup, 50);
-        run_deferred();
-        r.calls();
-        // A grow and a shrink are still to come as the panel goes.
-        r.want(300);
-        r.claim(Claim::Popup, 400);
-        r.room.hidden();
-        r.changed.take();
-        assert_eq!((r.room.card_h(), r.room.card_top()), (240, 0));
-        r.frame();
-        assert_eq!(r.calls(), [""; 0], "nothing resizes a hidden window");
-        r.want(393);
-        r.claim(Claim::Popup, 50);
-        r.frame();
-        assert_eq!(r.calls(), [""; 0], "nor asks for it");
-        assert!(r.changed.borrow().is_empty());
+        for draws in HOSTS {
+            let mut r = rig(cx, CARD, draws);
+            r.want(393);
+            r.claim(Claim::Popup, 50);
+            run_deferred();
+            r.calls();
+            // A grow and a shrink are still to come as the panel goes.
+            r.want(300);
+            r.claim(Claim::Popup, 400);
+            r.room.hidden();
+            r.changed.take();
+            assert_eq!((r.room.card_h(), r.room.card_top()), (240, 0));
+            r.frame();
+            assert_eq!(r.calls(), [""; 0], "nothing resizes a hidden window");
+            r.want(393);
+            r.claim(Claim::Popup, 50);
+            r.frame();
+            assert_eq!(r.calls(), [""; 0], "nor asks for it");
+            assert!(r.changed.borrow().is_empty());
 
-        // The next show, elsewhere, with a grow of the last one's still queued.
-        r.room.shown(CARD, WORK);
-        r.want(393);
-        r.room.hidden();
-        let there = Rect { x: 300, y: 400, ..CARD };
-        r.room.shown(there, WORK);
-        r.frame();
-        assert_eq!(r.calls(), [""; 0]);
-        assert_eq!((r.room.card_h(), r.room.card_top(), r.room.room_above()), (240, 0, 375));
-        r.want(260);
-        run_deferred();
-        assert_eq!(r.calls(), ["resize 300,380,640,260", "set_card_rect 0,260,640"], "no claim is left");
+            // The next show, elsewhere, with a grow of the last one's still queued.
+            r.room.shown(CARD, WORK);
+            r.want(393);
+            r.room.hidden();
+            let there = Rect { x: 300, y: 400, ..CARD };
+            r.room.shown(there, WORK);
+            r.frame();
+            assert_eq!(r.calls(), [""; 0]);
+            assert_eq!((r.room.card_h(), r.room.card_top(), r.room.room_above()), (240, 0, 375));
+            r.want(260);
+            run_deferred();
+            assert_eq!(r.calls(), ["resize 300,380,640,260", "set_card_rect 0,260,640"], "no claim is left");
+        }
+    }
+
+    /// Changes, frames and turns in any order: the bottom edge never moves, the card never passes its window, and once
+    /// all is done the window, the card and the blur are where the last changes put them.
+    #[gpui::test]
+    fn whatever_comes_in_whatever_order_it_ends_where_it_was_asked_to(cx: &mut TestAppContext) {
+        // A small generator, the same numbers every run.
+        let mut seed = 7_u32;
+        let mut pick = move |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 16) % n
+        };
+        for draws in HOSTS {
+            for y in [500, 60] {
+                let mut r = rig(cx, Rect { y, ..CARD }, draws);
+                r.ops.at.set(Rect { y, ..CARD });
+                let (bottom, mut blur) = (y + 240, "0,240,640".to_string());
+                for round in 0..200 {
+                    let (mut rest_h, mut claim) = (240, 0);
+                    for _ in 0..1 + pick(6) {
+                        match pick(6) {
+                            0 | 1 => rest_h = 240 + 21 * pick(8) as i32,
+                            2 => claim = 30 * pick(5) as i32,
+                            3 => claim = 0,
+                            4 => run_deferred(),
+                            _ => next_frame(r.cx),
+                        }
+                        r.want(rest_h);
+                        r.claim(Claim::Popup, claim);
+                        assert!(r.room.card_top() >= 0, "round {round}");
+                    }
+                    for _ in 0..2 {
+                        r.frame();
+                    }
+                    let card_h = rest_h.min(bottom - 25);
+                    let window_h = (card_h + claim).min(bottom - 25);
+                    assert_eq!((r.room.card_h(), r.room.card_top()), (card_h, window_h - card_h), "round {round}");
+                    let calls = r.calls();
+                    for c in calls.iter().filter_map(|c| c.strip_prefix("resize ")) {
+                        let at: Vec<i32> = c.split(',').map(|n| n.parse().expect("a number")).collect();
+                        assert_eq!((at[0], at[1] + at[3], at[2]), (100, bottom, 640), "round {round}");
+                    }
+                    if let Some(at) = calls.iter().rev().find_map(|c| c.strip_prefix("set_card_rect ")) {
+                        blur = at.to_string();
+                    }
+                    assert_eq!(blur, format!("{},{card_h},640", window_h - card_h), "round {round}");
+                    assert_eq!(r.window(), Rect { x: 100, y: bottom - window_h, w: 640, h: window_h }, "round {round}");
+                }
+            }
+        }
     }
 }

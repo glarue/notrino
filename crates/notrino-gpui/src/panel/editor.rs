@@ -18,8 +18,8 @@ use crate::keys::{Bold, DeleteToRowStart, ItemIndent, ItemOutdent, Italic, NoKey
 use crate::keys::{RowEnd, RowStart, SelectRowEnd, SelectRowStart};
 use crate::theme::FONT_PX;
 
-/// A row's height, in font sizes: the Slint editor's, 1.17 times the 1.178 that the system font asks for (20.67 px). GPUI
-/// draws rows in whole px: 21.
+/// A row's height, in font sizes: 21 px on every system, whatever its font asks for (GPUI draws rows in whole px). It is
+/// the Slint editor's on the Mac: 1.17 times the 1.178 of the Mac's system font, 20.67 px.
 const LINE_HEIGHT: f32 = 1.378;
 
 /// Where the text stands in the editor, as in the Slint app's: from the left, and from above and below. The field's own

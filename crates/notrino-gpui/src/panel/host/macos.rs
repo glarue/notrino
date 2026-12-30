@@ -241,18 +241,16 @@ impl PanelHost {
         }
     }
 
-    /// Has GPUI draw what has changed now and gives the frame to the system, though the window may be hidden: nothing else
-    /// draws a hidden window, whose layer keeps the picture it left with.
+    /// Has GPUI draw what has changed now, also while the window is hidden: nothing else draws a hidden window, whose
+    /// layer keeps the picture it left with. The picture is presented with the current Core Animation transaction.
     fn draw_now(&self) {
-        let Some(transaction) = AnyClass::get(c"CATransaction") else { return };
         // SAFETY: plain message sends on the main thread. GPUI's view is its layer's delegate: `displayIfNeeded` calls its
-        // `displayLayer:`, which draws and presents in the current transaction, and `flush` commits that.
+        // `displayLayer:`, which draws and presents.
         unsafe {
             let layer: Option<Retained<AnyObject>> = objc2::msg_send![&*self.view, layer];
             let Some(layer) = layer else { return };
             let _: () = objc2::msg_send![&*layer, setNeedsDisplay];
             let _: () = objc2::msg_send![&*layer, displayIfNeeded];
-            let _: () = objc2::msg_send![transaction, flush];
         }
     }
 
@@ -274,12 +272,19 @@ impl PanelOps for PanelHost {
     /// activated (a non-activating panel in an Accessory app), so a plain `makeKeyAndOrderFront:` would order the
     /// window behind the active app's windows: it is brought to the front regardless, then made key.
     ///
-    /// The new show is drawn first (`draw_now`): the window would come up with the last one's text for a frame.
+    /// The new show is drawn first (`draw_now`) and handed to the system (`flush`, which waits for no frame): the window
+    /// would come up with the last one's text for a frame.
     fn show_at(&self, frame: Rect) {
         self.set_frame("show_at", frame, false);
         // The blur too: the last show's card may have been taller.
         self.set_card_rect(0.0, frame.h as f64, frame.w as f64);
         self.draw_now();
+        if let Some(transaction) = AnyClass::get(c"CATransaction") {
+            // SAFETY: a class method that takes and returns nothing, on the main thread.
+            unsafe {
+                let _: () = objc2::msg_send![transaction, flush];
+            }
+        }
         self.win.setAlphaValue(1.0);
         self.win.orderFrontRegardless();
         self.win.makeKeyWindow();
@@ -303,9 +308,26 @@ impl PanelOps for PanelHost {
     /// The whole frame in one `setFrame:display:`. GPUI's view resizes inside it (`setFrameSize:`: the Metal drawable
     /// and GPUI's viewport take the new size), and `display` has AppKit display the view's layer before the call
     /// returns: GPUI's `displayLayer:` draws the new size there and presents it with the Core Animation transaction
-    /// that carries the frame.
+    /// that carries the frame. A frame that is the window's already displays nothing, so what has changed is drawn after.
     fn resize(&self, frame: Rect) {
         self.set_frame("resize", frame, true);
+        self.draw_now();
+    }
+
+    fn resize_draws(&self) -> bool {
+        true
+    }
+
+    /// One explicit Core Animation transaction: a flush inside it (AppKit's own, in a `setFrame:`) commits nothing before
+    /// all of `f` is done.
+    fn together(&self, f: &mut dyn FnMut()) {
+        let Some(transaction) = AnyClass::get(c"CATransaction") else { return f() };
+        // SAFETY: class methods that take and return nothing, on the main thread; one `commit` for the `begin`.
+        unsafe {
+            let _: () = objc2::msg_send![transaction, begin];
+            f();
+            let _: () = objc2::msg_send![transaction, commit];
+        }
     }
 
     fn is_key(&self) -> bool {
@@ -378,6 +400,11 @@ impl PanelOps for PanelHost {
         let r = NSRect::new(NSPoint::new(bounds.origin.x + x, bounds.origin.y + y), NSSize::new(w, h));
         b.view.setFrame(r);
         dlog!("blur frame {r:?}: card top {card_top} h {card_h} w {width}, view h {} flipped {flipped}", bounds.size.height);
+    }
+
+    /// AppKit keeps the shape it took at the last frame change; the content may have changed since.
+    fn update_shadow(&self) {
+        self.win.invalidateShadow();
     }
 }
 
