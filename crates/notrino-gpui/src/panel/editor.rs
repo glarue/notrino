@@ -1,0 +1,1078 @@
+//! The panel's editor: the one place that touches gpui-component's text field, and where everything the panel writes
+//! comes from. The field's value holds what an input method is still composing (Japanese, a dead key); `Editor` hands
+//! out the committed text only, so a half-composed word is never saved. Around the field it adds what the library
+//! lacks: the row keys, a list item's Tab, bold and italic, and a single cursor.
+use std::ops::Range;
+use std::time::Duration;
+
+use gpui::{div, prelude::*, px, relative, Action, App, Bounds, Context, Entity, EntityInputHandler as _, EventEmitter};
+use gpui::{MouseButton, MouseDownEvent, Pixels, SharedString, Subscription, Window};
+use gpui_component::input::{Backspace, IndentInline, InputEvent, OutdentInline, Rope, RopeExt as _};
+use gpui_component::input::{Textarea, TextareaState};
+use gpui_component::Size;
+use notrino_app::panel::textkeys::{indent_item, row_span};
+
+use crate::fonts::Fonts;
+use crate::keys::{Bold, DeleteToRowStart, ItemIndent, ItemOutdent, Italic, NoKey};
+use crate::keys::{RowEnd, RowStart, SelectRowEnd, SelectRowStart};
+use crate::theme::FONT_PX;
+
+/// A row's height, in font sizes (the Slint editor's).
+const LINE_HEIGHT: f32 = 1.17;
+
+/// What happened in the editor. Its handler finds the editor up to date: `Editor::text` is what was committed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorEvent {
+    /// The text was edited. Never for text being composed, `clear` or `load`.
+    Edited,
+    /// The caret or the selection moved without an edit.
+    Moved,
+    Focused,
+    Blurred,
+}
+
+/// The field as `Editor::look` last found it.
+#[derive(Default)]
+struct Seen {
+    /// What an input method is composing, in bytes of the field's value.
+    marked: Option<Range<usize>>,
+    /// The committed text: the field's without `marked`. The two below are offsets in it.
+    text: Rope,
+    selection: Range<usize>,
+    caret: usize,
+}
+
+pub struct Editor {
+    field: Entity<TextareaState>,
+    seen: Seen,
+    height: Pixels,
+    _subscriptions: [Subscription; 2],
+}
+
+impl EventEmitter<EditorEvent> for Editor {}
+
+impl Editor {
+    /// A blank editor, one row tall until `set_height`. Typing after a pause of `undo_pause` starts a new undo step.
+    pub fn new(undo_pause: Duration, placeholder: SharedString, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // No `auto_grow`: it would turn the field's Tab off, and the card sets the height.
+        let field = cx.new(|cx| {
+            TextareaState::new(window, cx).undo_group_interval(undo_pause).scroll_bounce(false).placeholder(placeholder)
+        });
+        let _subscriptions = [
+            cx.observe_in(&field, window, |this, _, window, cx| this.note_move(window, cx)),
+            cx.subscribe_in(&field, window, |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    // The field sends this before the observer above runs: a commit must be seen first.
+                    this.look(window, cx);
+                    this.reveal_caret(cx);
+                    cx.emit(EditorEvent::Edited);
+                }
+                InputEvent::Focus => cx.emit(EditorEvent::Focused),
+                InputEvent::Blur => cx.emit(EditorEvent::Blurred),
+                InputEvent::PressEnter { .. } => {}
+            }),
+        ];
+        Editor { field, seen: Seen::default(), height: px(FONT_PX * LINE_HEIGHT) + insets(), _subscriptions }
+    }
+
+    /// Reads the field again. True when the caret or the selection isn't where it was.
+    fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let now = self.field.update(cx, |f, cx| {
+            let mut text = f.text().clone();
+            let Some(marked) = f.marked_text_range(window, cx) else {
+                return Seen { marked: None, text, selection: f.selected_range(), caret: f.cursor() };
+            };
+            let marked = text.offset_utf16_to_offset(marked.start)..text.offset_utf16_to_offset(marked.end);
+            text.replace(marked.clone(), "");
+            let caret = marked.start;
+            Seen { marked: Some(marked), text, selection: caret..caret, caret }
+        });
+        let moved = (&now.selection, now.caret) != (&self.seen.selection, self.seen.caret);
+        self.seen = now;
+        moved
+    }
+
+    fn note_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.look(window, cx) {
+            cx.emit(EditorEvent::Moved);
+        }
+    }
+
+    /// Whether the field composes now. The observer that keeps `seen` runs only once the update that changed the field
+    /// ends, and the marked range itself can't be asked for without a window; this can.
+    fn field_composes(&self, cx: &App) -> bool {
+        self.field.read(cx).is_composing()
+    }
+
+    /// The committed text: the field's, without what an input method is composing.
+    ///
+    /// Right also inside the update that marks or commits, before the observer has run: while the field composes this
+    /// is the text as last seen, never with anything composed, and otherwise the field's own. `selection` and `caret`
+    /// go by the same rule, so the three always fit together.
+    pub fn text(&self, cx: &App) -> String {
+        if self.field_composes(cx) {
+            return self.seen.text.to_string();
+        }
+        self.field.read(cx).text().to_string()
+    }
+
+    /// Whether an input method is composing.
+    pub fn is_composing(&self) -> bool {
+        self.seen.marked.is_some()
+    }
+
+    /// What an input method is composing, in bytes of the field's whole value. Every other offset here is one in
+    /// `text`.
+    pub fn composing(&self) -> Option<Range<usize>> {
+        self.seen.marked.clone()
+    }
+
+    /// Takes the composition out of the field; the committed text and the caret's place stay.
+    pub fn drop_composition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // With no composition the same call would delete the selection.
+        if !self.field_composes(cx) {
+            return;
+        }
+        self.field.update(cx, |f, cx| f.replace_and_mark_text_in_range(None, "", None, window, cx));
+        self.note_move(window, cx);
+    }
+
+    /// Blank, with nothing to undo.
+    pub fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load("", window, cx);
+    }
+
+    /// `text`, with the caret at its end and nothing to undo.
+    pub fn load(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let end = text.len();
+        self.field.update(cx, |f, cx| {
+            f.set_value(text.to_string(), window, cx);
+            f.set_selected_range(end..end, cx);
+        });
+        self.reveal_caret(cx);
+        self.note_move(window, cx);
+    }
+
+    /// Puts `insert` in place of `range`: one undo step, the caret after it. With nothing to take out or put in, only
+    /// the caret moves. False, and nothing done, while composing.
+    pub fn replace(&mut self, range: Range<usize>, insert: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.field_composes(cx) {
+            return false;
+        }
+        self.select(range.clone(), cx);
+        if range.is_empty() && insert.is_empty() {
+            self.note_move(window, cx);
+            return true;
+        }
+        self.field.update(cx, |f, cx| f.replace(insert.to_string(), window, cx));
+        // `Edited` is on its way: looked at here, the caret's new place isn't told as a move too.
+        self.look(window, cx);
+        true
+    }
+
+    /// Puts `marker` on both sides of the selection, which stays on the same characters; with none, the caret ends
+    /// between the two. One undo step. False, and nothing done, while composing.
+    pub fn wrap(&mut self, marker: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.field_composes(cx) {
+            return false;
+        }
+        let f = self.field.read(cx);
+        let (range, inner) = (f.selected_range(), f.selected_text().to_string());
+        self.replace(range.clone(), &format!("{marker}{inner}{marker}"), window, cx);
+        let start = range.start + marker.len();
+        self.select(start..start + inner.len(), cx);
+        self.look(window, cx);
+        true
+    }
+
+    fn select(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.field.update(cx, |f, cx| f.set_selected_range(range, cx));
+    }
+
+    /// The selection, in `text`: where the composition stands, while there is one.
+    pub fn selection(&self, cx: &App) -> Range<usize> {
+        if self.field_composes(cx) {
+            return self.seen.selection.clone();
+        }
+        self.field.read(cx).selected_range()
+    }
+
+    /// The caret, in `text`: where the composition stands, while there is one.
+    pub fn caret(&self, cx: &App) -> usize {
+        if self.field_composes(cx) {
+            return self.seen.caret;
+        }
+        self.field.read(cx).cursor()
+    }
+
+    /// Where the caret was drawn, in the window; while a frame is being drawn, that frame's once the field is laid
+    /// out (a deferred popup's anchor). `None` before the first.
+    pub fn caret_bounds(&self, cx: &App) -> Option<Bounds<Pixels>> {
+        self.field.read(cx).prepaint_caret_geometry().map(|g| g.cursor_bounds())
+    }
+
+    /// The height that shows every row (`set_height`). Not the library's `content_height_f64`, which is never less
+    /// than the field's height and so never says to shrink.
+    pub fn content_h(&self, cx: &App) -> f32 {
+        let f = self.field.read(cx);
+        let line = f.line_height().unwrap_or(px(FONT_PX * LINE_HEIGHT));
+        f32::from(line * f.display_map().display_row_count().max(1) as f32 + insets())
+    }
+
+    /// Whether the caret is on the first row; a wrapped line has several.
+    pub fn on_first_row(&self, cx: &App) -> bool {
+        self.caret_row(cx) == 0
+    }
+
+    pub fn on_last_row(&self, cx: &App) -> bool {
+        self.caret_row(cx) + 1 >= self.field.read(cx).display_map().display_row_count()
+    }
+
+    /// The row the caret is drawn on.
+    fn caret_row(&self, cx: &App) -> usize {
+        let f = self.field.read(cx);
+        f.display_map().offset_to_display_row(f.cursor(), self.ends_wrapped_row(cx))
+    }
+
+    /// Whether the caret is drawn at the end of a wrapped row, where a click past the row's text leaves it. Its offset
+    /// is also the next row's first. The library keeps which of the two rows it is on to itself; the last frame shows
+    /// it.
+    fn ends_wrapped_row(&self, cx: &App) -> bool {
+        let f = self.field.read(cx);
+        let (at, rows) = (f.cursor(), f.display_map());
+        if rows.offset_to_display_row(at, true) == rows.offset_to_display_row(at, false) {
+            return false;
+        }
+        let next = f.range_to_bounds(&(at..at));
+        self.caret_bounds(cx).zip(next).is_some_and(|(drawn, next)| drawn.center().y < next.top())
+    }
+
+    /// Scrolls to the caret after the text changed. The library does it by the old text's height, so a long paste or
+    /// load would leave the caret below the field. The next layout keeps this within the new text's.
+    fn reveal_caret(&self, cx: &mut Context<Self>) {
+        self.field.update(cx, |f, cx| {
+            // Before the first layout there is nothing old to go by, and the library gets it right.
+            let (Some(line), Some(shown)) = (f.line_height(), f.text_bounds()) else { return };
+            let (line, shown) = (f64::from(line), f64::from(shown.size.height));
+            let top = line * f.display_map().offset_to_display_row(f.cursor(), false) as f64;
+            let y = f.scroll_y_f64().min(shown - line - top).max(-top);
+            f.set_scroll_y_f64(y, cx);
+        });
+    }
+
+    pub fn set_height(&mut self, h: Pixels, cx: &mut Context<Self>) {
+        if self.height != h {
+            self.height = h;
+            cx.notify();
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.field.update(cx, |f, cx| f.focus(window, cx));
+    }
+
+    /// The field itself, for what is drawn in it and for focus. Its value holds what is being composed: read `text`.
+    pub fn field(&self) -> &Entity<TextareaState> {
+        &self.field
+    }
+
+    /// The start or the end of the row the caret is on. A wrapped row's end offset draws on the next row, and the
+    /// library's way to keep the caret on the row's end is private: there the end is before the row's last character,
+    /// where rows wrap the space.
+    fn row_edge(&self, end: bool, cx: &App) -> usize {
+        let f = self.field.read(cx);
+        let text = f.text().to_string();
+        let char_before = |at: usize| text[..at].char_indices().next_back().map_or(0, |(i, _)| i);
+        let caret = if self.ends_wrapped_row(cx) { char_before(f.cursor()) } else { f.cursor() };
+        let row = row_span(&text, caret, &|at| f.display_map().offset_to_display_row(at, false));
+        let wraps = text[row.end..].chars().next().is_some_and(|c| c != '\n');
+        match end {
+            false => row.start,
+            true if wraps => char_before(row.end),
+            true => row.end,
+        }
+    }
+
+    fn go_to_row_edge(&mut self, end: bool, extend: bool, cx: &mut Context<Self>) {
+        if self.field_composes(cx) {
+            return;
+        }
+        let at = self.row_edge(end, cx);
+        self.field.update(cx, |f, cx| {
+            let from = match (extend, f.is_selection_reversed()) {
+                (false, _) => at,
+                (true, false) => f.selected_range().start,
+                (true, true) => f.selected_range().end,
+            };
+            f.set_selected_range_with_direction(from.min(at)..from.max(at), at < from, cx);
+        });
+    }
+
+    /// Deletes from the row's start to the caret; at a row's start, and with a selection, the library's Backspace.
+    fn delete_to_row_start(&mut self, _: &DeleteToRowStart, window: &mut Window, cx: &mut Context<Self>) {
+        if self.field_composes(cx) {
+            return;
+        }
+        let (start, caret) = (self.row_edge(false, cx), self.caret(cx));
+        if start == caret || !self.selection(cx).is_empty() {
+            window.dispatch_action(Box::new(Backspace), cx);
+        } else {
+            self.replace(start..caret, "", window, cx);
+        }
+    }
+
+    /// Tab and ⇧Tab: a list item moves with what hangs under it. Off a list, or with a selection, the key is the
+    /// library's (`theirs`).
+    fn shift_item(&mut self, out: bool, theirs: impl Action, window: &mut Window, cx: &mut Context<Self>) {
+        if self.field_composes(cx) {
+            return;
+        }
+        let (text, caret) = (self.text(cx), self.caret(cx));
+        let edit = if self.selection(cx).is_empty() { indent_item(&text, caret, out) } else { None };
+        let Some(edit) = edit else {
+            window.dispatch_action(Box::new(theirs), cx);
+            return;
+        };
+        // An item that can't go back further: the key was still for it.
+        if edit.range.is_empty() && edit.insert.is_empty() {
+            return;
+        }
+        self.replace(edit.range, &edit.insert, window, cx);
+        self.select(edit.caret..edit.caret, cx);
+        self.look(window, cx);
+    }
+
+    /// A click with Alt held would add a cursor, and a drag from it a block of them: it only places the caret.
+    fn alt_click(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.button != MouseButton::Left || !ev.modifiers.alt {
+            return;
+        }
+        cx.stop_propagation();
+        self.focus(window, cx);
+        let (at, _) = self.field.read(cx).index_for_mouse_position(ev.position);
+        self.select(at..at, cx);
+    }
+}
+
+/// The field's own space above and below its rows, together.
+fn insets() -> Pixels {
+    Size::default().input_py() * 2.
+}
+
+impl Render for Editor {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w_full()
+            .capture_any_mouse_down(cx.listener(Self::alt_click))
+            .on_action(cx.listener(|e, _: &RowStart, _, cx| e.go_to_row_edge(false, false, cx)))
+            .on_action(cx.listener(|e, _: &RowEnd, _, cx| e.go_to_row_edge(true, false, cx)))
+            .on_action(cx.listener(|e, _: &SelectRowStart, _, cx| e.go_to_row_edge(false, true, cx)))
+            .on_action(cx.listener(|e, _: &SelectRowEnd, _, cx| e.go_to_row_edge(true, true, cx)))
+            .on_action(cx.listener(Self::delete_to_row_start))
+            .on_action(cx.listener(|e, _: &ItemIndent, window, cx| e.shift_item(false, IndentInline, window, cx)))
+            .on_action(cx.listener(|e, _: &ItemOutdent, window, cx| e.shift_item(true, OutdentInline, window, cx)))
+            .on_action(cx.listener(|e, _: &Bold, window, cx| {
+                e.wrap("**", window, cx);
+            }))
+            .on_action(cx.listener(|e, _: &Italic, window, cx| {
+                e.wrap("*", window, cx);
+            }))
+            .on_action(|_: &NoKey, _, _| {})
+            .child(
+                Textarea::new(&self.field)
+                    .appearance(false)
+                    .h(self.height)
+                    // The Slint app's editor has no name, and the smoke driver finds it by that; the library would
+                    // name it by its placeholder.
+                    .aria_label("")
+                    .font_family(cx.global::<Fonts>().ui.clone())
+                    .text_size(px(FONT_PX))
+                    .line_height(relative(LINE_HEIGHT)),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::{self, Bold, DeleteToRowStart, Italic, RowEnd, RowStart, SelectRowEnd, SelectRowStart};
+    use crate::testrig::{by_role, commit_text, keys as press, mark_text, open, type_text};
+    use gpui::{point, Modifiers, Point, TestAppContext, VisualTestContext};
+    use gpui_component::input::{Paste, SelectAll, Undo};
+
+    const MAC: bool = cfg!(target_os = "macos");
+    const ADD_CURSOR: &str = if MAC { "cmd-alt-down" } else { "ctrl-alt-down" };
+    const REDO: &str = if MAC { "cmd-shift-z" } else { "ctrl-y" };
+    const ROW_START: &str = if MAC { "cmd-left" } else { "home" };
+    const ROW_END: &str = if MAC { "cmd-right" } else { "end" };
+    const SELECT_ROW_START: &str = if MAC { "shift-cmd-left" } else { "shift-home" };
+    const SELECT_ROW_END: &str = if MAC { "shift-cmd-right" } else { "shift-end" };
+
+    /// A view `width` wide over one editor. It counts the Undos that reach it, and keeps what each event found.
+    struct Fixture {
+        editor: Entity<Editor>,
+        width: Pixels,
+        undos: usize,
+        /// The event, and `Editor::text` and `is_composing` as its handler reads them.
+        heard: Vec<(EditorEvent, String, bool)>,
+        _hear: gpui::Subscription,
+    }
+
+    impl Render for Fixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .on_action(cx.listener(|this, _: &Undo, _, _| this.undos += 1))
+                .child(div().w(self.width).child(self.editor.clone()))
+        }
+    }
+
+    /// The editor in the rig, focused, with the undo pause at a second and its keys bound.
+    struct Rig<'a> {
+        view: Entity<Fixture>,
+        editor: Entity<Editor>,
+        field: Entity<TextareaState>,
+        cx: &'a mut VisualTestContext,
+    }
+
+    fn rig(cx: &mut TestAppContext) -> Rig<'_> {
+        rig_wide(cx, px(400.))
+    }
+
+    fn rig_wide(cx: &mut TestAppContext, width: Pixels) -> Rig<'_> {
+        let (view, cx) = open(cx, |window, cx| {
+            keys::bind_editor(cx);
+            let editor = cx.new(|cx| Editor::new(Duration::from_secs(1), "Type a thought".into(), window, cx));
+            let _hear = cx.subscribe(&editor, |this: &mut Fixture, editor, ev: &EditorEvent, cx| {
+                let e = editor.read(cx);
+                this.heard.push((*ev, e.text(cx), e.is_composing()));
+            });
+            Fixture { editor, width, undos: 0, heard: Vec::new(), _hear }
+        });
+        let editor = view.read_with(cx, |v, _| v.editor.clone());
+        let field = editor.read_with(cx, |e, _| e.field().clone());
+        let mut r = Rig { view, editor, field, cx };
+        r.with(|e, window, cx| {
+            e.set_height(px(200.), cx);
+            e.focus(window, cx);
+        });
+        r
+    }
+
+    impl Rig<'_> {
+        fn with<R>(&mut self, f: impl FnOnce(&mut Editor, &mut Window, &mut Context<Editor>) -> R) -> R {
+            let r = self.cx.update(|window, cx| self.editor.update(cx, |e, cx| f(e, window, cx)));
+            self.cx.run_until_parked();
+            r
+        }
+
+        fn get<R>(&mut self, f: impl FnOnce(&Editor, &App) -> R) -> R {
+            self.editor.read_with(self.cx, f)
+        }
+
+        /// A blank editor holding `text` with `selection` selected, nothing to undo and nothing heard yet.
+        fn start(&mut self, text: &str, selection: Range<usize>) {
+            self.with(|e, window, cx| {
+                e.load(text, window, cx);
+                e.field().update(cx, |f, cx| f.set_selected_range(selection, cx));
+            });
+            self.view.update(self.cx, |v, _| {
+                v.heard.clear();
+                v.undos = 0;
+            });
+        }
+
+        fn text(&mut self) -> String {
+            self.get(|e, cx| e.text(cx))
+        }
+
+        fn selection(&mut self) -> Range<usize> {
+            self.get(|e, cx| e.selection(cx))
+        }
+
+        fn caret(&mut self) -> usize {
+            self.get(|e, cx| e.caret(cx))
+        }
+
+        /// The field's own value, with what is being composed.
+        fn whole(&mut self) -> String {
+            self.field.read_with(self.cx, |f, _| f.value().to_string())
+        }
+
+        /// The display row `at` is on.
+        fn row_of(&mut self, at: usize) -> usize {
+            self.field.read_with(self.cx, |f, _| f.display_map().offset_to_display_row(at, false))
+        }
+
+        fn events(&mut self) -> Vec<EditorEvent> {
+            self.view.read_with(self.cx, |v, _| v.heard.iter().map(|h| h.0).collect())
+        }
+
+        fn edits(&mut self) -> usize {
+            self.events().iter().filter(|e| **e == EditorEvent::Edited).count()
+        }
+
+        /// The Undos the field passed on.
+        fn passed_on(&mut self) -> usize {
+            self.view.read_with(self.cx, |v, _| v.undos)
+        }
+
+        fn undo(&mut self) {
+            press(self.cx, "secondary-z");
+        }
+
+        fn act(&mut self, action: impl Action) {
+            self.cx.dispatch_action(action);
+            self.cx.run_until_parked();
+        }
+
+        fn typed(&mut self, text: &str) {
+            type_text(self.cx, text);
+        }
+
+        fn mark(&mut self, text: &str) {
+            mark_text(self.cx, &self.field, text);
+        }
+
+        fn commit(&mut self, text: &str) {
+            commit_text(self.cx, &self.field, text);
+        }
+
+        /// A row's height as drawn (GPUI rounds it to the screen's pixels).
+        fn line(&mut self) -> f32 {
+            f32::from(self.field.read_with(self.cx, |f, _| f.line_height()).expect("the field was drawn"))
+        }
+
+        /// The middle of the caret, in the window.
+        fn caret_at(&mut self) -> Point<Pixels> {
+            self.get(|e, cx| e.caret_bounds(cx)).expect("the caret was drawn").center()
+        }
+    }
+
+    // --- text an input method is composing
+
+    #[gpui::test]
+    fn text_being_composed_is_not_in_the_text(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.typed("ab");
+        r.mark("にほ");
+        assert_eq!(r.whole(), "abにほ");
+        assert_eq!(r.text(), "ab");
+        assert_eq!(r.get(|e, _| (e.is_composing(), e.composing())), (true, Some(2..8)));
+        assert_eq!((r.caret(), r.selection()), (2, 2..2), "offsets are the committed text's");
+        r.commit("日本");
+        assert_eq!(r.text(), "ab日本");
+        assert_eq!(r.get(|e, _| (e.is_composing(), e.composing())), (false, None));
+        assert_eq!((r.caret(), r.selection()), (8, 8..8));
+    }
+
+    #[gpui::test]
+    fn a_composition_in_the_middle_leaves_the_text_around_it(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("é 👩‍👩‍👧 fin", 3..3);
+        r.mark("に");
+        r.mark("にほ");
+        assert_eq!(r.whole(), "é にほ👩‍👩‍👧 fin");
+        assert_eq!(r.text(), "é 👩‍👩‍👧 fin");
+        assert_eq!(r.get(|e, _| e.composing()), Some(3..9));
+        assert_eq!(r.caret(), 3);
+    }
+
+    #[gpui::test]
+    fn a_composition_raises_no_edit_until_it_commits(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.typed("ab");
+        assert_eq!(r.edits(), 2);
+        r.mark("に");
+        r.mark("にほ");
+        assert_eq!(r.edits(), 2);
+        r.commit("日本");
+        assert_eq!(r.edits(), 3);
+        let heard = r.view.read_with(r.cx, |v, _| v.heard.last().cloned());
+        assert_eq!(heard, Some((EditorEvent::Edited, "ab日本".into(), false)), "the handler reads what was committed");
+    }
+
+    /// Some input methods end by leaving the composed text as it stands. That commits it.
+    #[gpui::test]
+    fn unmarking_commits_what_was_composed(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.typed("ab");
+        r.mark("にほ");
+        r.cx.update(|window, cx| r.field.update(cx, |f, cx| f.unmark_text(window, cx)));
+        r.cx.run_until_parked();
+        assert_eq!(r.text(), "abにほ");
+        assert_eq!(r.get(|e, _| e.composing()), None);
+        assert_eq!(r.edits(), 3);
+        let heard = r.view.read_with(r.cx, |v, _| v.heard.last().cloned());
+        assert_eq!(heard, Some((EditorEvent::Edited, "abにほ".into(), false)));
+    }
+
+    /// The editor hears of a mark only once the update that made it ends: until then its remembered range is the old
+    /// one.
+    #[gpui::test]
+    fn the_text_is_right_in_the_update_that_marks_or_commits(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.typed("ab");
+        let (editor, field) = (r.editor.clone(), r.field.clone());
+        let seen = r.cx.update(|window, cx| {
+            let mut seen = Vec::new();
+            let mut look = |cx: &App| {
+                let e = editor.read(cx);
+                seen.push((e.text(cx), e.caret(cx), e.selection(cx)));
+            };
+            for text in ["に", "にほん"] {
+                field.update(cx, |f, cx| f.replace_and_mark_text_in_range(None, text, None, window, cx));
+                look(cx);
+            }
+            field.update(cx, |f, cx| f.replace_text_in_range(None, "日本", window, cx));
+            look(cx);
+            seen
+        });
+        let ab = ("ab".to_string(), 2, 2..2);
+        assert_eq!(seen, [ab.clone(), ab, ("ab日本".to_string(), 8, 8..8)]);
+        // And when the field was composing already.
+        r.mark("に");
+        let grown = r.cx.update(|window, cx| {
+            field.update(cx, |f, cx| f.replace_and_mark_text_in_range(None, "にほ", None, window, cx));
+            let grown = editor.read(cx).text(cx);
+            let wrapped = editor.update(cx, |e, cx| e.wrap("**", window, cx));
+            (grown, wrapped, field.read(cx).value().to_string())
+        });
+        assert_eq!(grown, ("ab日本".to_string(), false, "ab日本にほ".to_string()));
+    }
+
+    #[gpui::test]
+    fn dropping_a_composition_leaves_the_committed_text(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.typed("ab");
+        r.mark("にほ");
+        r.with(|e, window, cx| {
+            e.drop_composition(window, cx);
+            assert_eq!((e.is_composing(), e.composing(), e.text(cx)), (false, None, "ab".into()), "at once");
+        });
+        assert_eq!(r.text(), "ab");
+        assert_eq!(r.whole(), "ab");
+        assert_eq!(r.caret(), 2);
+        assert_eq!(r.edits(), 2, "the two letters'");
+    }
+
+    /// The field's call that cancels a composition deletes the selection when there is none.
+    #[gpui::test]
+    fn dropping_no_composition_does_nothing(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("a word b", 2..6);
+        r.with(|e, window, cx| e.drop_composition(window, cx));
+        assert_eq!((r.text().as_str(), r.selection()), ("a word b", 2..6));
+        assert_eq!(r.events(), []);
+    }
+
+    #[gpui::test]
+    fn replace_and_wrap_do_nothing_while_composing(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.typed("ab");
+        r.mark("にほ");
+        assert!(!r.with(|e, window, cx| e.replace(0..2, "x", window, cx)));
+        assert!(!r.with(|e, window, cx| e.wrap("**", window, cx)));
+        assert_eq!((r.whole().as_str(), r.get(|e, _| e.composing())), ("abにほ", Some(2..8)));
+    }
+
+    #[gpui::test]
+    fn the_editors_keys_do_nothing_while_composing(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("- ab", 4..4);
+        r.mark("にほ");
+        for key in ["tab", "shift-tab"] {
+            press(r.cx, key);
+        }
+        r.act(Bold);
+        r.act(DeleteToRowStart);
+        r.act(RowStart);
+        r.act(SelectRowEnd);
+        assert_eq!((r.whole().as_str(), r.get(|e, _| e.composing())), ("- abにほ", Some(4..10)));
+        r.commit("日本");
+        assert_eq!((r.text().as_str(), r.caret()), ("- ab日本", 10));
+    }
+
+    #[gpui::test]
+    fn clear_and_load_end_a_composition_without_an_edit(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.mark("にほ");
+        r.with(|e, window, cx| {
+            e.clear(window, cx);
+            assert_eq!((e.is_composing(), e.text(cx)), (false, String::new()));
+        });
+        assert_eq!((r.whole().as_str(), r.get(|e, _| e.composing())), ("", None));
+        r.mark("にほ");
+        r.with(|e, window, cx| e.load("one", window, cx));
+        assert_eq!((r.whole().as_str(), r.caret(), r.edits()), ("one", 3, 0));
+    }
+
+    // --- undo
+
+    /// The library times its undo steps with the machine's clock, which a test can't move: this one waits.
+    #[gpui::test]
+    fn a_pause_of_a_second_starts_a_new_undo_step(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.typed("one");
+        std::thread::sleep(Duration::from_millis(1100));
+        r.typed(" two");
+        assert_eq!(r.text(), "one two");
+        r.undo();
+        assert_eq!(r.text(), "one");
+        r.undo();
+        assert_eq!(r.text(), "");
+        assert_eq!(r.passed_on(), 0);
+        r.with(|e, window, cx| e.clear(window, cx));
+        r.typed("one");
+        r.typed(" two");
+        r.undo();
+        assert_eq!(r.text(), "");
+    }
+
+    #[gpui::test]
+    fn replace_is_one_undo_step_and_leaves_the_caret_after_it(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.typed("say #wo");
+        let typed = r.events().len();
+        assert!(r.with(|e, window, cx| e.replace(4..7, "#work", window, cx)));
+        assert_eq!((r.text().as_str(), r.caret()), ("say #work", 9));
+        assert_eq!(r.events()[typed..], [EditorEvent::Edited], "one edit, and no move besides");
+        r.undo();
+        assert_eq!(r.text(), "say #wo");
+        press(r.cx, REDO);
+        assert_eq!(r.text(), "say #work");
+        r.typed("!");
+        r.undo();
+        assert_eq!(r.text(), "say #work", "typing after it is a step of its own");
+    }
+
+    #[gpui::test]
+    fn an_edit_of_nothing_is_no_edit(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("ab", 2..2);
+        assert!(r.with(|e, window, cx| e.replace(1..1, "", window, cx)));
+        assert_eq!((r.text().as_str(), r.caret()), ("ab", 1));
+        assert_eq!(r.events(), [EditorEvent::Moved]);
+        r.undo();
+        assert_eq!(r.passed_on(), 1);
+    }
+
+    #[gpui::test]
+    fn undo_with_nothing_to_undo_passes_on(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.typed("gone");
+        r.with(|e, window, cx| e.clear(window, cx));
+        r.undo();
+        assert_eq!((r.passed_on(), r.text().as_str()), (1, ""));
+        r.typed("x");
+        r.act(SelectAll);
+        press(r.cx, "backspace");
+        assert_eq!(r.text(), "");
+        r.undo();
+        assert_eq!((r.passed_on(), r.text().as_str()), (1, "x"));
+    }
+
+    #[gpui::test]
+    fn load_puts_the_caret_at_the_end_with_nothing_to_undo(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.with(|e, window, cx| e.load("one\ntwo", window, cx));
+        assert_eq!((r.text().as_str(), r.caret()), ("one\ntwo", 7));
+        assert_eq!(r.edits(), 0);
+        r.undo();
+        assert_eq!((r.passed_on(), r.text().as_str()), (1, "one\ntwo"));
+    }
+
+    // --- bold and italic
+
+    #[gpui::test]
+    fn bold_wraps_the_selection_and_keeps_it_and_with_none_leaves_an_empty_pair(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("a word b", 2..6);
+        press(r.cx, "secondary-b");
+        assert_eq!((r.text().as_str(), r.selection()), ("a **word** b", 4..8));
+        assert_eq!(r.events(), [EditorEvent::Edited], "one edit, and no move besides");
+        r.undo();
+        assert_eq!((r.text().as_str(), r.selection()), ("a word b", 2..6));
+        r.undo();
+        assert_eq!(r.passed_on(), 1, "it was one step");
+        r.start("", 0..0);
+        press(r.cx, "secondary-b");
+        assert_eq!((r.text().as_str(), r.selection()), ("****", 2..2));
+        // The field takes a tab as it is.
+        r.start("a\tb", 0..3);
+        press(r.cx, "secondary-i");
+        assert_eq!((r.text().as_str(), r.selection()), ("*a\tb*", 1..4));
+    }
+
+    /// The Slint app's `cmd_z_after_cmd_b_restores_the_original_text`.
+    #[gpui::test]
+    fn undo_after_bold_restores_the_text_and_redo_brings_it_back(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.typed("say hi now");
+        r.with(|e, _, cx| e.field().update(cx, |f, cx| f.set_selected_range(4..6, cx)));
+        press(r.cx, "secondary-b");
+        assert_eq!((r.text().as_str(), r.selection()), ("say **hi** now", 6..8));
+        r.undo();
+        assert_eq!(r.text(), "say hi now");
+        press(r.cx, REDO);
+        assert_eq!(r.text(), "say **hi** now");
+        r.typed("!");
+        assert!(r.text().contains('!'));
+    }
+
+    /// The Slint app's `bold_button_without_a_selection_inserts_an_empty_pair_and_undoes`: the button's `wrap`.
+    #[gpui::test]
+    fn wrap_with_no_selection_leaves_the_caret_between_the_marks_and_undoes(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("ab", 1..1);
+        assert!(r.with(|e, window, cx| e.wrap("*", window, cx)));
+        assert_eq!((r.text().as_str(), r.selection()), ("a**b", 2..2));
+        r.undo();
+        assert_eq!((r.text().as_str(), r.caret()), ("ab", 1));
+    }
+
+    #[gpui::test]
+    fn wrap_and_replace_land_on_the_same_characters_after_emoji(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        let text = "👩‍👩‍👧 word";
+        let word = text.find("word").unwrap();
+        r.start(text, word..word + 4);
+        r.act(Italic);
+        assert_eq!(r.text(), "👩‍👩‍👧 *word*");
+        assert!(r.with(|e, window, cx| e.replace(word + 1..word + 5, "x", window, cx)));
+        assert_eq!(r.text(), "👩‍👩‍👧 *x*");
+    }
+
+    // --- keys
+
+    #[gpui::test]
+    fn tab_indents_a_list_item_whole_and_is_the_fields_elsewhere(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("- a\n  - b", 3..3);
+        press(r.cx, "tab");
+        assert_eq!((r.text().as_str(), r.caret()), ("  - a\n    - b", 5));
+        r.undo();
+        assert_eq!(r.text(), "- a\n  - b", "one step");
+        press(r.cx, REDO);
+        r.with(|e, _, cx| e.field().update(cx, |f, cx| f.set_selected_range(5..5, cx)));
+        press(r.cx, "shift-tab");
+        assert_eq!((r.text().as_str(), r.caret()), ("- a\n  - b", 3));
+        r.start("word", 4..4);
+        press(r.cx, "tab");
+        assert_eq!(r.text(), "word  ");
+        r.start("  word", 6..6);
+        press(r.cx, "shift-tab");
+        assert_eq!(r.text(), "word", "the library's too");
+        // Lines selected are the library's, items or not.
+        r.start("- a\n- b\n- c", 0..7);
+        press(r.cx, "tab");
+        assert_eq!(r.text(), "  - a\n  - b\n- c");
+    }
+
+    #[gpui::test]
+    fn an_item_that_cant_go_back_keeps_the_key_and_makes_no_step(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("- a", 2..2);
+        press(r.cx, "shift-tab");
+        assert_eq!((r.text().as_str(), r.caret()), ("- a", 2));
+        assert_eq!(r.events(), []);
+        r.undo();
+        assert_eq!(r.passed_on(), 1);
+    }
+
+    #[gpui::test]
+    fn there_is_only_one_cursor(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("a\nb", 0..0);
+        press(r.cx, ADD_CURSOR);
+        r.typed("x");
+        assert_eq!(r.text(), "xa\nb");
+        r.with(|e, _, cx| e.field().update(cx, |f, cx| f.set_selected_range(4..4, cx)));
+        let line_2 = r.caret_at();
+        r.with(|e, _, cx| e.field().update(cx, |f, cx| f.set_selected_range(0..0, cx)));
+        r.cx.simulate_click(line_2 + point(px(40.), px(0.)), Modifiers::alt());
+        assert_eq!(r.field.read_with(r.cx, |f, _| f.selections()), [(4..4, false)]);
+        r.typed("y");
+        assert_eq!(r.text(), "xa\nby");
+    }
+
+    #[gpui::test]
+    fn row_keys_without_a_wrap_are_the_lines(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("one\ntwo\nsix", 5..5);
+        r.act(RowStart);
+        assert_eq!(r.selection(), 4..4);
+        r.act(RowEnd);
+        assert_eq!(r.selection(), 7..7);
+        r.act(SelectRowStart);
+        assert_eq!((r.selection(), r.caret()), (4..7, 4));
+        r.act(DeleteToRowStart);
+        assert_eq!((r.text().as_str(), r.caret()), ("one\n\nsix", 4), "a selection goes alone");
+        r.act(DeleteToRowStart);
+        assert_eq!((r.text().as_str(), r.caret()), ("one\nsix", 3), "at a row's start it is Backspace");
+        r.act(DeleteToRowStart);
+        assert_eq!((r.text().as_str(), r.caret()), ("\nsix", 0));
+        r.undo();
+        assert_eq!(r.text(), "one\nsix", "one step");
+        // Selecting past the other end turns the selection around.
+        r.start("abcdef", 2..4);
+        r.act(SelectRowStart);
+        assert_eq!((r.selection(), r.caret()), (0..2, 0));
+        r.act(SelectRowEnd);
+        assert_eq!((r.selection(), r.caret()), (2..6, 6));
+    }
+
+    /// A click past a wrapped row's text leaves the caret drawn at that row's end, at the next row's first offset.
+    #[gpui::test]
+    fn after_a_click_past_a_wrapped_rows_end_the_row_is_the_one_clicked(cx: &mut TestAppContext) {
+        let text = "The quick brown fox jumps over the lazy dog and runs home again";
+        let mut r = rig_wide(cx, px(200.));
+        r.start(text, 0..0);
+        let first = r.caret_at();
+        let second = (0..text.len()).find(|&i| r.row_of(i) == 1).expect("it wraps");
+        let past_the_end = point(px(188.), first.y);
+        r.cx.simulate_click(past_the_end, Modifiers::none());
+        assert_eq!((r.caret(), r.caret_at().y), (second, first.y), "drawn on the row clicked");
+        assert!(r.get(|e, cx| e.on_first_row(cx)));
+        press(r.cx, ROW_END);
+        assert_eq!(r.caret(), second - 1);
+        r.cx.simulate_click(past_the_end, Modifiers::none());
+        press(r.cx, ROW_START);
+        assert_eq!(r.caret(), 0);
+        r.cx.simulate_click(past_the_end, Modifiers::none());
+        r.act(DeleteToRowStart);
+        assert_eq!(r.text(), text[second..]);
+        // The same offset, reached by a key, is the next row's.
+        r.start(text, second..second);
+        assert!(!r.get(|e, cx| e.on_first_row(cx)));
+        press(r.cx, ROW_START);
+        assert_eq!(r.caret(), second);
+    }
+
+    /// The real text system wraps as the app's does (the rule itself is `textkeys::row_span`'s, tested on all three).
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn row_keys_stop_at_the_visual_row(cx: &mut TestAppContext) {
+        let text = "The quick brown fox jumps over the lazy dog and runs home again";
+        let ts = std::sync::Arc::new(gpui_platform_apple::AppleTextSystem::new());
+        *cx = TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, ts);
+        let mut r = rig_wide(cx, px(200.));
+        r.start(text, 0..0);
+        let rows = r.field.read_with(r.cx, |f, _| f.display_map().display_row_count());
+        assert_eq!(rows, 3, "the paragraph wraps to three rows");
+        assert!(r.get(|e, cx| e.on_first_row(cx) && !e.on_last_row(cx)));
+        let second = (0..text.len()).find(|&i| r.row_of(i) == 1).unwrap();
+        let third = (0..text.len()).find(|&i| r.row_of(i) == 2).unwrap();
+        let middle = (second + third) / 2;
+        r.start(text, middle..middle);
+
+        press(r.cx, ROW_START);
+        assert_eq!(r.caret(), second);
+        assert!(r.caret() > 0 && !r.get(|e, cx| e.on_first_row(cx)));
+        assert!(!r.get(|e, cx| e.on_last_row(cx)));
+        press(r.cx, ROW_END);
+        let end = r.caret();
+        assert_eq!(end, third - 1, "before the space the row ends with");
+        assert_eq!(&text[end..third], " ");
+        press(r.cx, ROW_END);
+        assert_eq!((r.caret(), r.row_of(end)), (end, 1), "again: it stays, on the same row");
+
+        r.start(text, middle..middle);
+        press(r.cx, SELECT_ROW_END);
+        press(r.cx, SELECT_ROW_END);
+        assert_eq!((r.selection(), r.row_of(end)), (middle..end, 1));
+        press(r.cx, SELECT_ROW_START);
+        assert_eq!((r.selection(), r.caret()), (second..middle, second));
+
+        // The last row's end is the line's.
+        r.start(text, third + 2..third + 2);
+        assert!(r.get(|e, cx| e.on_last_row(cx) && !e.on_first_row(cx)));
+        press(r.cx, ROW_END);
+        press(r.cx, ROW_END);
+        assert_eq!(r.caret(), text.len());
+
+        r.start(text, middle..middle);
+        press(r.cx, "cmd-backspace");
+        assert_eq!(r.text(), format!("{}{}", &text[..second], &text[middle..]), "the row's part alone");
+        assert!(!r.get(|e, cx| e.on_last_row(cx)));
+        r.undo();
+        assert_eq!(r.text(), text);
+    }
+
+    // --- what the panel asks of it
+
+    #[gpui::test]
+    fn events_tell_an_edit_from_a_move(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        // GPUI tells of the focus once the window is active.
+        r.cx.update(|window, _| window.activate_window());
+        r.cx.run_until_parked();
+        assert_eq!(r.events(), [EditorEvent::Focused]);
+        r.typed("ab");
+        press(r.cx, "left");
+        r.act(Backspace);
+        assert_eq!(r.events()[1..], [EditorEvent::Edited, EditorEvent::Edited, EditorEvent::Moved, EditorEvent::Edited]);
+        r.cx.update(|window, cx| window.blur(cx));
+        r.cx.run_until_parked();
+        assert_eq!(r.events().last(), Some(&EditorEvent::Blurred));
+    }
+
+    /// The smoke driver looks for the role with an empty label; the library would name the field by its placeholder.
+    #[gpui::test]
+    fn the_field_has_a_role_and_no_name(cx: &mut TestAppContext) {
+        let r = rig(cx);
+        let fields = by_role(r.cx, "MultilineTextInput");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].label, "");
+    }
+
+    #[gpui::test]
+    fn content_height_follows_the_rows_both_ways(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        let blank = r.get(|e, cx| e.content_h(cx));
+        let line = r.line();
+        r.start("1\n2\n3", 0..0);
+        let three = r.get(|e, cx| e.content_h(cx));
+        assert_eq!(three, blank + 2. * line);
+        // At that height every row shows, and a taller field doesn't hold it up.
+        r.with(|e, _, cx| e.set_height(px(three), cx));
+        let shown = r.field.read_with(r.cx, |f, _| f.text_bounds().unwrap().size.height);
+        assert_eq!(f32::from(shown), 3. * line);
+        r.with(|e, _, cx| e.set_height(px(300.), cx));
+        r.with(|e, window, cx| e.clear(window, cx));
+        assert_eq!(r.get(|e, cx| e.content_h(cx)), blank);
+    }
+
+    #[gpui::test]
+    fn the_caret_is_told_in_window_coordinates(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("ab\ncd", 0..0);
+        let first = r.caret_at();
+        r.with(|e, _, cx| e.field().update(cx, |f, cx| f.set_selected_range(4..4, cx)));
+        let second = r.caret_at();
+        assert!(second.x > first.x);
+        assert_eq!(f32::from(second.y - first.y), r.line());
+    }
+
+    /// The library scrolls to the caret of a new text by the old one's height, which would leave it out of sight.
+    #[gpui::test]
+    fn a_text_longer_than_the_field_shows_its_caret(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        let long = "line\n".repeat(40);
+        r.cx.write_to_clipboard(gpui::ClipboardItem::new_string(long.clone()));
+        r.act(Paste);
+        let at = r.caret_at();
+        assert!(at.y > px(0.) && at.y < px(200.), "pasted: {at:?}");
+        r.start("", 0..0);
+        r.with(|e, window, cx| e.load(&long, window, cx));
+        let at = r.caret_at();
+        assert!(at.y > px(0.) && at.y < px(200.), "loaded: {at:?}");
+        assert!(r.with(|e, window, cx| e.replace(200..200, &long, window, cx)));
+        let at = r.caret_at();
+        assert!(at.y > px(0.) && at.y < px(200.), "replaced: {at:?}");
+        r.with(|e, _, cx| e.field().update(cx, |f, cx| f.set_selected_range(0..0, cx)));
+        r.typed("x");
+        let at = r.caret_at();
+        assert!(at.y > px(0.) && at.y < px(200.), "typed at the top: {at:?}");
+    }
+}
