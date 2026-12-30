@@ -722,6 +722,36 @@ mod tests {
         }
     }
 
+    /// Review Minor 2: a stalled line listed starts the poll as `launch` wires it (`service::on_stall_listed`). The
+    /// poll shows a line once it is due, with nothing polling by hand, and stops once none is listed; a line whose
+    /// write arrives first is never shown. The GPUI test clock moves the timer, while the lines fall due by the
+    /// system's (`poll_stalled`): these are due at once or never.
+    #[gpui::test]
+    fn a_stalled_line_listed_is_shown_by_the_poll_which_then_stops(cx: &mut TestAppContext) {
+        use notrino_app::io_worker::Late;
+        let polling = || STALL_TIMER.with(|t| t.borrow().is_some());
+        cx.update(ui_loop::install);
+        service::on_stall_listed(stall_poll);
+        let shown = Rc::new(RefCell::new(Vec::new()));
+        let (s, t) = (shown.clone(), shown.clone());
+        let (due, due_kept) = Late::<()>::promised();
+        let (never, never_kept) = Late::<()>::promised();
+        service::when_stalled(due.arrived(), Duration::ZERO, move || s.borrow_mut().push("due"));
+        service::when_stalled(never.arrived(), Duration::from_secs(3600), move || t.borrow_mut().push("never"));
+        assert!(polling(), "a line listed starts the poll");
+        cx.executor().advance_clock(STALL_POLL);
+        cx.run_until_parked();
+        assert_eq!((shown.borrow().clone(), polling()), (vec!["due"], true), "one line still listed");
+        never_kept.keep(());
+        cx.executor().advance_clock(STALL_POLL);
+        cx.run_until_parked();
+        assert_eq!((shown.borrow().clone(), polling()), (vec!["due"], false), "none listed: the poll stopped");
+        cx.executor().advance_clock(STALL_POLL * 3);
+        cx.run_until_parked();
+        assert_eq!(shown.borrow().len(), 1);
+        due_kept.keep(());
+    }
+
     /// The compose controller's saves reach the Shell as `rest` wires them (`Composing::save_through`): the panel's
     /// letting go of its text hides it there (`Input::Saved`), with the focus handed back.
     #[test]

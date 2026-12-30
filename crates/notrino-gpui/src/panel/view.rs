@@ -95,6 +95,8 @@ pub struct PanelView {
     room: Rc<Room>,
     /// The panel's native window (`set_ops`): the room's, and the input method's.
     ops: Rc<dyn PanelOps>,
+    /// A composition is ending before the controller's text loads (`load_after_composition`).
+    ending: Cell<bool>,
     frames: Rc<Frames>,
     _subscriptions: Vec<Subscription>,
 }
@@ -127,7 +129,7 @@ impl PanelView {
         deps.redraw.set(Self::redraw_hook(window, cx));
         let ops: Rc<dyn PanelOps> = Rc::new(NullPanel::default());
         let room = Self::room_over(ops.clone(), window, cx);
-        PanelView { raise, deps, editor, focus: cx.focus_handle(), room, ops, frames: Rc::default(), _subscriptions }
+        PanelView { raise, deps, editor, focus: cx.focus_handle(), room, ops, ending: Cell::new(false), frames: Rc::default(), _subscriptions }
     }
 
     /// The panel's native window, which grows and shrinks with the card.
@@ -155,10 +157,40 @@ impl PanelView {
     }
 
     fn redrawn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.deps.ctl.take_load() {
+        if self.editor.read(cx).is_composing() {
+            if self.deps.ctl.has_load() && !self.ending.replace(true) {
+                self.load_after_composition(window, cx);
+            }
+        } else if let Some(text) = self.deps.ctl.take_load() {
             self.editor.update(cx, |e, cx| e.load(&text, window, cx));
         }
         cx.notify();
+    }
+
+    /// Text for the editor while an input method composes (a late save's clear): the composition ends first, in a
+    /// hide's order. The input method is told while the field still holds it, so anything it commits in answer lands in
+    /// place of it, not in the new text; then the field drops what is left. Outside this update: the call is native.
+    /// The text loads unless that answer changed the committed text: newer text stays, as at a late save that lands
+    /// after more typing.
+    fn load_after_composition(&self, window: &Window, cx: &Context<Self>) {
+        let (ops, view, handle, mut app) = (self.ops.clone(), cx.weak_entity(), window.window_handle(), cx.to_async());
+        defer_native(move || {
+            ops.discard_composition();
+            let r = handle.update(&mut app, |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.ending.set(false);
+                    v.editor.update(cx, |e, cx| e.drop_composition(window, cx));
+                    let ctl = &v.deps.ctl;
+                    if let Some(text) = ctl.take_load().filter(|t| *t == ctl.compose().text) {
+                        v.editor.update(cx, |e, cx| e.load(&text, window, cx));
+                    }
+                    cx.notify();
+                })
+            });
+            if let Err(e) = r.and_then(|r| r) {
+                log::warn!("panel: text for the editor didn't reach it after a composition: {e:#}");
+            }
+        });
     }
 
     /// The editor takes what the controller has for it: a text, or blank.
@@ -289,9 +321,9 @@ impl PanelView {
 
     /// ⌘↩: the compose controller saves the committed text (`ComposeCtl::save`), on the job task's next turn, outside
     /// any GPUI update: the hide that follows hides the window. Nothing while an input method composes: what it holds
-    /// isn't text yet, and the key may be its own.
+    /// isn't text yet, and the key may be its own. Nothing over a box with nothing to save (`ComposeCtl::can_save`).
     fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editor.read(cx).is_composing() {
+        if self.editor.read(cx).is_composing() || !self.deps.ctl.can_save() {
             return;
         }
         let (view, handle, mut app, ctl) = (cx.weak_entity(), window.window_handle(), cx.to_async(), self.deps.ctl.clone());
@@ -1257,6 +1289,83 @@ pub(crate) mod tests {
         assert_eq!(notes.len(), 1);
         let body = notrino_core::frontmatter::parse(&std::fs::read_to_string(&notes[0]).unwrap()).unwrap().body;
         assert_eq!(body.trim(), "ab日本");
+    }
+
+    /// ⌘↩ over a box with nothing to save (spaces here) is nothing, decided at the key: a letter typed before the job
+    /// task's turn isn't saved by it. The next ⌘↩ saves.
+    #[gpui::test]
+    fn cmd_return_over_a_blank_box_saves_nothing(cx: &mut TestAppContext) {
+        let (_, cx, s) = saving_panel(cx, |_| {});
+        type_text(cx, "  ");
+        keys(cx, "secondary-enter");
+        type_text(cx, "x");
+        run_deferred();
+        cx.run_until_parked();
+        assert_eq!((s.notes(), s.shell.borrow().len(), s.raised.borrow().len()), (0, 0, 0), "{:?}", s.shell.borrow());
+        cmd_return(cx);
+        assert_eq!(*s.shell.borrow(), ["begin", "end", "saved"]);
+    }
+
+    /// The panel stays (the drafts folder refused the text at ⌘↩), and an input method composes when the save lands
+    /// with the text unchanged. `answer` stands in for the input method's when told to drop the composition. Returned
+    /// with the panel: what each time it was told found, whether the field still composed and its committed text.
+    fn late_clear_mid_composition(
+        cx: &mut TestAppContext,
+        answer: impl Fn(&Entity<TextareaState>, &mut Window, &mut App) + 'static,
+    ) -> (Entity<PanelView>, &mut VisualTestContext, Saves, Vec<(bool, String)>) {
+        let (view, cx, s) = saving_panel(cx, |_| {});
+        let ops = FakePanel::new();
+        let o = ops.clone();
+        cx.update(|window, cx| view.update(cx, |v, cx| v.set_ops(o, window, cx)));
+        ops.show_at(CARD);
+        s.st.refuse_drafts();
+        type_text(cx, "a");
+        let hold = s.st.io.hold();
+        cmd_return(cx);
+        assert_eq!(s.shell.take(), ["begin", "end"], "the panel stays");
+        let (f, editor) = (field(&view, cx), view.read_with(cx, |v, _| v.editor.clone()));
+        mark_text(cx, &f, "にほ");
+        let (handle, app, found) = (cx.window_handle(), cx.to_async(), Rc::new(RefCell::new(Vec::new())));
+        let found_it = found.clone();
+        *ops.on_discard.borrow_mut() = Some(Box::new(move || {
+            let mut app = app.clone();
+            let _ = handle.update(&mut app, |_, window, cx| {
+                found_it.borrow_mut().push((f.read(cx).is_composing(), editor.read(cx).text(cx)));
+                answer(&f, window, cx);
+            });
+        }));
+        drop(hold);
+        land(&s, cx);
+        s.st.allow_drafts();
+        let found = found.take();
+        (view, cx, s, found)
+    }
+
+    /// Review Minor 3: a late save that clears the editor mid-composition ends the composition as a hide does, the
+    /// input method told first, while the field still holds it; then the field. Nothing it held comes into the blank
+    /// box.
+    #[gpui::test]
+    fn a_late_clear_mid_composition_tells_the_input_method_first(cx: &mut TestAppContext) {
+        let (view, cx, s, found) = late_clear_mid_composition(cx, |_, _, _| {});
+        assert_eq!(found, [(true, "a".to_string())], "told once, while the field still composed");
+        let f = field(&view, cx);
+        assert_eq!(f.read_with(cx, |f, _| (f.text().to_string(), f.is_composing())), (String::new(), false));
+        assert_eq!((s.notes(), s.ctl.compose().text.clone()), (1, String::new()));
+        type_text(cx, "b");
+        assert_eq!(editor_text(&view, cx), "b");
+    }
+
+    /// The input method answers by committing what it composed: that is newer text, and it stays, as at a late save
+    /// that lands after more typing. The editor and the controller agree on it.
+    #[gpui::test]
+    fn a_late_clear_keeps_what_the_input_method_commits_in_answer(cx: &mut TestAppContext) {
+        use gpui::EntityInputHandler as _;
+        let (view, cx, s, found) = late_clear_mid_composition(cx, |f, window, cx| {
+            f.update(cx, |f, cx| f.replace_text_in_range(None, "日本", window, cx));
+        });
+        assert_eq!(found, [(true, "a".to_string())]);
+        assert_eq!((editor_text(&view, cx), s.ctl.compose().text.clone()), ("a日本".into(), "a日本".into()));
+        assert_eq!(s.notes(), 1);
     }
 
     /// ⌘↩ tells the shell it begins and ends, then lets the panel go: the note holds the text, and the field is blank.

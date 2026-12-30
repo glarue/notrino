@@ -233,6 +233,11 @@ impl ComposeCtl {
         self.load.borrow_mut().take()
     }
 
+    /// There is text for the editor (`take_load`), left where it is.
+    pub fn has_load(&self) -> bool {
+        self.load.borrow().is_some()
+    }
+
     /// Quit's: stores a due autosave of `text` now (`Compose::flush_autosave`), and gives the drafts waiting in memory
     /// another try (`service::retry_unsaved`); returns how many still wait.
     pub fn flush_drafts(&self, text: &str) -> usize {
@@ -825,6 +830,35 @@ pub(crate) mod tests {
         let mut c = Compose::default();
         assert!(c.restore_last_draft(&st));
         assert_eq!(c.text, "x");
+    }
+
+    /// Review Minor 1: a wake, on a thread of its own as the app runs it (`watch::after_wake`), writes the drafts
+    /// waiting in memory. The hook the app gives it for `retried` and for the changes it finds (`notes_hook`) reaches
+    /// this controller through the loop, never from that thread: there `notes_changed` drops the pin (`sync_waiting`)
+    /// and lists the drafts again. A hook that finds the controller gone does nothing.
+    #[test]
+    fn a_wake_that_writes_the_drafts_waiting_drops_their_pin_through_the_loop() {
+        let r = rig();
+        r.st.refuse_drafts();
+        waits(&r.st, "waiting");
+        r.ctl.fresh_show();
+        assert_eq!((r.heard.pins.borrow().clone(), r.ctl.compose().can_restore()), (vec![Some(toast::DRAFTS_WAITING.into())], false));
+        r.st.allow_drafts();
+        let (st, retried, changed) = (r.st.clone(), r.ctl.notes_hook(), r.ctl.notes_hook());
+        std::thread::spawn(move || notrino_app::watch::after_wake(&st, move || retried(), move || changed())).join().unwrap();
+        assert!(r.st.unsaved.lock().unwrap().is_empty(), "written");
+        assert_eq!(r.heard.pins.borrow().len(), 1, "nothing from the wake's thread");
+        r.ml.run_posted();
+        assert_eq!(*r.heard.pins.borrow(), [Some(toast::DRAFTS_WAITING.into()), None]);
+        assert!(r.ctl.compose().can_restore(), "the drafts listed again");
+        assert_eq!(drafts(&r.st), ["waiting"]);
+        let Rig { st, ml, ctl, heard, _d } = r;
+        let hook = ctl.notes_hook();
+        drop(ctl);
+        waits(&st, "again");
+        hook();
+        ml.run_posted();
+        assert_eq!(heard.pins.borrow().len(), 2, "nothing pinned: the controller is gone");
     }
 
     #[test]

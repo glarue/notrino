@@ -61,24 +61,24 @@ mod tests {
     /// What a wake or a volume mount runs (`watch_with`).
     type Wake = Box<dyn Fn()>;
 
-    /// Waits for `rx` while `write(0)`, `write(1)`, … run 250 ms apart, until a message comes, or panics with `what`.
-    /// A write is repeated until it is heard: FSEvents loses events before fseventsd has taken a new stream on, and
-    /// while other processes churn files. A busy fseventsd delivers tens of seconds late (up to 98 s was seen): the wait
-    /// is the shared watcher tests' 120 s, times `NOTRINO_TIME_SCALE`.
-    fn heard<T>(rx: &mpsc::Receiver<T>, write: impl Fn(usize), what: &str) {
+    /// Waits for a message on `rx` after which `done` holds, while `write(0)`, `write(1)`, … run 250 ms apart, or
+    /// panics with `what`. A message from anything else (a rescan, an earlier write's event) goes by. A write is
+    /// repeated until it is heard: FSEvents loses events before fseventsd has taken a new stream on, and while other
+    /// processes churn files. A busy fseventsd delivers tens of seconds late (up to 98 s was seen): the wait is the
+    /// shared watcher tests' 120 s, times `NOTRINO_TIME_SCALE`.
+    fn heard<T>(rx: &mpsc::Receiver<T>, write: impl Fn(usize), done: impl Fn() -> bool, what: &str) {
         let deadline = Instant::now() + time_limit(120_000);
         for i in 0.. {
             write(i);
-            if rx.recv_timeout(Duration::from_millis(250)).is_ok() {
+            if rx.recv_timeout(Duration::from_millis(250)).is_ok() && done() {
                 return;
             }
             assert!(Instant::now() < deadline, "{what}: nothing after {:?}", time_limit(120_000));
         }
     }
 
-    /// A note written by hand once the launch's catch-up is done reaches `notes_changed`, through the watcher, and the
-    /// index lists it. A wake writes the drafts waiting in memory,
-    /// and `notes_changed` hears of it once they are.
+    /// A note written by hand once the launch's catch-up is done reaches `notes_changed`, through the watcher, once the
+    /// index lists it. A wake writes the drafts waiting in memory, and `notes_changed` hears of it once they are.
     #[test]
     fn a_note_written_from_outside_reaches_notes_changed() {
         let d = tempfile::tempdir().unwrap();
@@ -100,8 +100,8 @@ mod tests {
         // The catch-up is done, and what it told is gone: what comes now, the watcher brings.
         launch.join().unwrap();
         while rx.try_recv().is_ok() {}
-        heard(&rx, |i| std::fs::write(d.path().join("idea.md"), format!("walrus {i}\n")).unwrap(), "not told of the note");
-        assert_eq!(service::search_logic(&st, "walrus", 5).unwrap().len(), 1);
+        let listed = || service::search_logic(&st, "walrus", 5).unwrap().len() == 1;
+        heard(&rx, |i| std::fs::write(d.path().join("idea.md"), format!("walrus {i}\n")).unwrap(), listed, "not told of the note");
 
         st.unsaved.lock().unwrap().push(Unsaved { text: "waiting".into(), target: None, mode: DraftMode::New, base_hash: None });
         pushed.store(true, Ordering::SeqCst);
