@@ -141,8 +141,10 @@ impl PanelUi for PanelUiHandle {
         self.ctl.release(&text)
     }
 
-    /// No save of the panel's is out yet.
-    fn land_came_back(&self) {}
+    /// The saves that came back and haven't landed yet land now (`ComposeCtl::land_came_back`).
+    fn land_came_back(&self) {
+        self.ctl.land_came_back();
+    }
 
     fn flush_drafts(&self) -> usize {
         let text = self.text("flush_drafts");

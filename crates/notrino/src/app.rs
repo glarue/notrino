@@ -741,21 +741,14 @@ fn flush_before_exit(ctl: &Ctl) {
     }
 }
 
-/// After a wake or a volume mount, on a worker: the notes folder may be back. The drafts waiting in memory get another
-/// try (`service::retry_unsaved`), and the menu-bar icon's warning for them follows on the main thread
-/// (`Ctl::sync_waiting`); then the folder is scanned again (`watch::refresh`, which also indexes what failed to), and
-/// OCR sweeps what is still pending (`OcrQueue::sweep_again`).
-fn after_wake(st: &Arc<AppState>, notify: impl Fn() + Send + Clone + 'static) {
-    service::retry_unsaved(st);
+/// After a wake or a volume mount the drafts waiting in memory were tried again (`watch::after_wake`): the menu-bar
+/// icon's warning for them follows, on the main thread (`Ctl::sync_waiting`).
+fn sync_waiting_later() {
     let _ = slint::invoke_from_event_loop(|| {
         if let Some(ctl) = CTL.with(|c| c.borrow().clone()) {
             ctl.sync_waiting();
         }
     });
-    crate::watch::refresh(st, notify);
-    if let Some(q) = st.ocr_jobs.get() {
-        q.sweep_again();
-    }
 }
 
 /// The line under Launch at login while macOS waits for the user to allow the login item.
@@ -4082,15 +4075,15 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
     CTL.with(|c| *c.borrow_mut() = Some(ctl.clone()));
     // The watcher first, so nothing that changes during the catch-up is missed; all of these report on the main thread.
     // After a wake or a volume mount the drafts waiting in memory are tried again, the watcher is replaced and the
-    // folder scanned, and OCR sweeps again, on a worker (`after_wake`); a folder on a network volume is scanned on a
-    // timer too.
+    // folder scanned, and OCR sweeps again, on a worker (`watch::after_wake`); a folder on a network volume is scanned on
+    // a timer too.
     crate::watch::start(&st, notes_changed_later);
     crate::watch::spawn_launch_work(st.clone(), notes_changed_later);
     crate::watch::spawn_rescans(&st, crate::watch::RESCAN_EVERY, notes_changed_later);
     let st5 = st.clone();
     crate::platform::on_wake_or_mount(move || {
         let st = st5.clone();
-        std::thread::spawn(move || after_wake(&st, notes_changed_later));
+        std::thread::spawn(move || crate::watch::after_wake(&st, sync_waiting_later, notes_changed_later));
     });
     panel.on_escape(|| dispatch(Input::Esc));
     panel.on_quit(|| dispatch(Input::Quit));
@@ -6983,7 +6976,7 @@ pub(crate) mod key_tests {
         let now = chrono::Local::now().fixed_offset();
         let png = encode_png(&Frame { width: 2, height: 2, rgba: vec![9; 16].into() }).unwrap();
         st.store.create("cell stuff", &[notrino_core::store::NewAttachment::Screenshot { png: Arc::new(png), captured: now }], None, now).unwrap();
-        after_wake(&st, || {});
+        crate::watch::after_wake(&st, || {}, || {});
         st.ocr_jobs.get().unwrap().settle();
         assert!(st.unsaved.lock().unwrap().is_empty());
         assert!(service::list_drafts_logic(&st).unwrap().iter().any(|x| x.text.trim() == "waiting"));

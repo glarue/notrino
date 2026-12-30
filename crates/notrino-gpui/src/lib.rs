@@ -9,6 +9,7 @@ pub mod panel;
 pub mod settings;
 pub mod theme;
 pub mod ui_loop;
+pub mod workers;
 
 #[cfg(test)]
 pub(crate) mod testrig;

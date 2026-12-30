@@ -25,7 +25,7 @@ use super::spelling::Speller;
 use super::{CARD_RADIUS, PANEL_W};
 use crate::dispatch::defer_native;
 use crate::fonts::Fonts;
-use crate::keys::{self, Dismiss, QuitApp, ToggleSpelling};
+use crate::keys::{self, Dismiss, QuitApp, Save, ToggleSpelling};
 use crate::settings::{MotionGlobal, SettingsGlobal};
 use crate::theme::{color, ThemeGlobal, FONT_PX, RADIUS_PX};
 use crate::Named;
@@ -287,6 +287,25 @@ impl PanelView {
         (self.raise)(Input::Quit);
     }
 
+    /// ⌘↩: the compose controller saves the committed text (`ComposeCtl::save`), on the job task's next turn, outside
+    /// any GPUI update: the hide that follows hides the window. Nothing while an input method composes: what it holds
+    /// isn't text yet, and the key may be its own.
+    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.read(cx).is_composing() {
+            return;
+        }
+        let (view, handle, mut app, ctl) = (cx.weak_entity(), window.window_handle(), cx.to_async(), self.deps.ctl.clone());
+        defer_native(move || {
+            // Composing may have begun since the key.
+            let text = handle.update(&mut app, |_, _, cx| view.update(cx, |v, cx| (!v.editor.read(cx).is_composing()).then(|| v.text(cx))));
+            match text.and_then(|t| t) {
+                Ok(Some(text)) => ctl.save(&text),
+                Ok(None) => {}
+                Err(e) => log::warn!("panel: ⌘↩ didn't reach the view: {e:#}"),
+            }
+        });
+    }
+
     /// Check Spelling, picked from the menu: the setting changes, is saved, and comes back to the editor as any change of
     /// the settings does.
     fn toggle_spelling(&mut self, _: &ToggleSpelling, _: &mut Window, cx: &mut Context<Self>) {
@@ -352,6 +371,7 @@ impl Render for PanelView {
             }))
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(Self::quit))
+            .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::toggle_spelling))
             .flex_none()
             .w(px(PANEL_W))
@@ -376,8 +396,8 @@ impl Render for PanelView {
 pub(crate) mod tests {
     use super::*;
     use crate::dispatch::run_deferred;
-    use crate::panel::compose_ctl::tests::{current_draft, drafts};
-    use crate::panel::compose_ctl::Hooks;
+    use crate::panel::compose_ctl::tests::{current_draft, drafts, hooks, note_files, Heard};
+    use crate::panel::compose_ctl::{Hooks, SaveHooks};
     use crate::panel::ops::FakePanel;
     use crate::testrig::{self, by_role, click, commit_text, find, keys, mark_text, next_frame, type_text};
     use gpui::{Bounds, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext};
@@ -393,15 +413,22 @@ pub(crate) mod tests {
     /// An app state with `settings` over an empty notes folder, and its settings file beside the folder; a compose
     /// controller on GPUI's loop (the rig installs it), its draft writer inline, with nowhere to send a notice.
     pub(crate) fn deps(settings: Settings, checker: Box<dyn SpellChecker>) -> (tempfile::TempDir, PanelDeps) {
+        let (dir, deps, _) = deps_with(settings, checker, |_| {});
+        (dir, deps)
+    }
+
+    /// `deps`, with `f` run on the app state first, and what the controller's hooks were given heard.
+    fn deps_with(settings: Settings, checker: Box<dyn SpellChecker>, f: impl FnOnce(&mut AppState)) -> (tempfile::TempDir, PanelDeps, Rc<Heard>) {
         let dir = tempfile::tempdir().expect("a temporary folder");
         let root = dir.path().join("notes");
         std::fs::create_dir(&root).expect("a notes folder");
-        let st = Arc::new(AppState::open(Settings { root, ..settings }).expect("the app state"));
-        let redraw = Redraw::default();
-        let hooks = Hooks { redraw: redraw.hook(), to_icon: Rc::new(|_| {}), pin: Rc::new(|_| {}), ready_hint: Rc::new(|| None) };
+        let mut st = AppState::open(Settings { root, ..settings }).expect("the app state");
+        f(&mut st);
+        let (st, redraw, heard) = (Arc::new(st), Redraw::default(), Rc::new(Heard::default()));
+        let hooks = Hooks { redraw: redraw.hook(), ..hooks(&heard) };
         let ctl = ComposeCtl::new(st.clone(), crate::ui_loop::ui(), hooks);
         let file = dir.path().join("settings.toml");
-        (dir, PanelDeps::new(st, ctl, redraw, file, checker))
+        (dir, PanelDeps::new(st, ctl, redraw, file, checker), heard)
     }
 
     const CARD: Rect = Rect { x: 100, y: 500, w: 640, h: 240 };
@@ -1133,5 +1160,216 @@ pub(crate) mod tests {
         assert_eq!(field_text(cx), "d");
         let again = blinks(&field, cx, Duration::from_secs(3));
         assert!(if blinking { again >= 4 } else { again == 0 }, "{again} blinks in 3 s shown again");
+    }
+
+    // --- ⌘↩
+
+    /// What a saving panel's test reads: the app state and its controller, what the hooks were given, what the shell
+    /// heard (`saving_panel`), the inputs raised, and the shell host's handle over the window.
+    struct Saves {
+        st: Arc<AppState>,
+        ctl: Rc<ComposeCtl>,
+        heard: Rc<Heard>,
+        shell: Rc<RefCell<Vec<&'static str>>>,
+        raised: Raised,
+        _ui: Rc<crate::panel::PanelUiHandle>,
+    }
+
+    impl Saves {
+        fn notes(&self) -> usize {
+            note_files(self.st.store.root()).len()
+        }
+
+        fn line(&self) -> (Option<String>, bool) {
+            let c = self.ctl.compose();
+            (c.line().map(str::to_owned), c.line_is_error())
+        }
+    }
+
+    /// A shown panel over `f`'s app state, its saves going to a stand-in for the shell: the gate is heard as "begin" and
+    /// "end", and a save that lets the panel go is "saved", then the panel is released and hidden through the handle the
+    /// shell host holds (`Input::Saved`).
+    fn saving_panel(cx: &mut TestAppContext, f: impl FnOnce(&mut AppState)) -> (Entity<PanelView>, &mut VisualTestContext, Saves) {
+        use crate::panel::ops::PanelUi as _;
+        use crate::panel::{Panel, PanelUiHandle};
+        let (dir, deps, heard) = deps_with(Default::default(), Box::new(NoSpell), f);
+        let (st, ctl, raised) = (deps.st.clone(), deps.ctl.clone(), Raised::default());
+        let r = raised.clone();
+        let (view, cx) = testrig::open(cx, move |window, cx| {
+            keys::bind_panel(cx);
+            let raise = move |i| {
+                // The notes folder stays for as long as the view.
+                let _ = &dir;
+                r.borrow_mut().push(i)
+            };
+            PanelView::new(Rc::new(raise), deps, window, cx)
+        });
+        let window = cx.window_handle().downcast::<gpui_component::Root>().expect("the rig's root view");
+        let ui = Rc::new(cx.update(|_, cx| PanelUiHandle::new(&Panel { window, view: view.clone() }, cx)));
+        let shell = Rc::new(RefCell::new(Vec::new()));
+        let (g, s, u) = (shell.clone(), shell.clone(), Rc::downgrade(&ui));
+        ctl.set_save_hooks(SaveHooks {
+            gate: Rc::new(move |on| g.borrow_mut().push(if on { "begin" } else { "end" })),
+            saved: Rc::new(move || {
+                s.borrow_mut().push("saved");
+                let ui = u.upgrade().expect("the handle");
+                ui.release();
+                ui.hidden();
+            }),
+        });
+        show(&view, cx);
+        (view, cx, Saves { st, ctl, heard, shell, raised, _ui: ui })
+    }
+
+    /// ⌘↩, and the job task's turn that runs the save.
+    fn cmd_return(cx: &mut VisualTestContext) {
+        keys(cx, "secondary-enter");
+        run_deferred();
+        cx.run_until_parked();
+    }
+
+    /// What the saves sent land, as the loop would have them: the I/O worker ran them, the stalled lines due ran, what
+    /// came back landed, and the view took it.
+    fn land(s: &Saves, cx: &mut VisualTestContext) {
+        s.st.io.settle();
+        notrino_app::service::poll_stalled();
+        s.ctl.land_came_back();
+        settle(cx);
+    }
+
+    fn editor_text(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> String {
+        view.read_with(cx, |v, cx| v.text(cx))
+    }
+
+    /// What an input method composes isn't text yet: ⌘↩ over it saves nothing, hides nothing and raises nothing. Once
+    /// it is committed, ⌘↩ saves it with the rest.
+    #[gpui::test]
+    fn cmd_return_mid_composition_saves_nothing(cx: &mut TestAppContext) {
+        let (view, cx, s) = saving_panel(cx, |_| {});
+        type_text(cx, "ab");
+        let f = field(&view, cx);
+        mark_text(cx, &f, "にほ");
+        cmd_return(cx);
+        assert_eq!((s.notes(), s.shell.borrow().len(), s.raised.borrow().len()), (0, 0, 0), "{:?}", s.shell.borrow());
+        commit_text(cx, &f, "日本");
+        cmd_return(cx);
+        let notes = note_files(s.st.store.root());
+        assert_eq!(notes.len(), 1);
+        let body = notrino_core::frontmatter::parse(&std::fs::read_to_string(&notes[0]).unwrap()).unwrap().body;
+        assert_eq!(body.trim(), "ab日本");
+    }
+
+    /// ⌘↩ tells the shell it begins and ends, then lets the panel go: the note holds the text, and the field is blank.
+    #[gpui::test]
+    fn cmd_return_saves_through_the_shell_and_hides(cx: &mut TestAppContext) {
+        let (view, cx, s) = saving_panel(cx, |_| {});
+        type_text(cx, "hello");
+        cmd_return(cx);
+        assert_eq!(*s.shell.borrow(), ["begin", "end", "saved"]);
+        land(&s, cx);
+        let notes = note_files(s.st.store.root());
+        assert_eq!(notes.len(), 1);
+        assert!(std::fs::read_to_string(&notes[0]).unwrap().contains("hello"));
+        assert_eq!(editor_text(&view, cx), "");
+        assert!(drafts(&s.st).is_empty(), "the note has it");
+    }
+
+    #[gpui::test]
+    fn compose_save_toasts_saved_after_hide(cx: &mut TestAppContext) {
+        let (_, cx, s) = saving_panel(cx, |_| {});
+        type_text(cx, "hello");
+        cmd_return(cx);
+        land(&s, cx);
+        assert_eq!(s.heard.said(), ["Saved"], "an info toast goes to the tray");
+    }
+
+    /// The panel stays (the drafts folder refused the text at ⌘↩): the save lands while more is typed. One note, one
+    /// "Saved", and the newer text stays. Landing with the text as it was, the editor is cleared as a save would.
+    #[gpui::test]
+    fn a_late_save_clears_the_editor_only_if_the_text_is_unchanged(cx: &mut TestAppContext) {
+        let (view, cx, s) = saving_panel(cx, |_| {});
+        s.st.refuse_drafts();
+        type_text(cx, "a");
+        let hold = s.st.io.hold();
+        cmd_return(cx);
+        assert_eq!(s.shell.take(), ["begin", "end"], "the panel stays");
+        type_text(cx, "b");
+        drop(hold);
+        land(&s, cx);
+        assert_eq!(editor_text(&view, cx), "ab");
+        assert_eq!(s.line().0.as_deref(), Some("Saved"));
+        assert_eq!(s.notes(), 1);
+        let hold = s.st.io.hold();
+        cmd_return(cx);
+        drop(hold);
+        land(&s, cx);
+        s.st.allow_drafts();
+        assert_eq!((editor_text(&view, cx), s.ctl.compose().text.clone()), (String::new(), String::new()));
+        assert_eq!(s.notes(), 2);
+    }
+
+    /// ⌘↩ on a notes folder that doesn't answer (held here): the panel hides at once, its text a kept draft and nothing
+    /// said yet. Once the save lands, "Saved" goes to the icon and the draft goes: the note has it.
+    #[gpui::test]
+    fn cmd_return_hides_at_once_and_saved_follows(cx: &mut TestAppContext) {
+        let (view, cx, s) = saving_panel(cx, |_| {});
+        type_text(cx, "a");
+        let hold = s.st.io.hold();
+        cmd_return(cx);
+        assert_eq!(s.shell.take(), ["begin", "end", "saved"], "the save hides the panel");
+        assert_eq!(s.ctl.compose().text, "", "the hide took the text");
+        assert!(s.heard.said().is_empty(), "nothing said yet");
+        assert_eq!(drafts(&s.st), ["a"], "a kept draft holds it");
+        assert_eq!(s.notes(), 0);
+        drop(hold);
+        land(&s, cx);
+        assert_eq!(s.heard.said(), ["Saved"]);
+        assert_eq!(s.notes(), 1);
+        assert!(drafts(&s.st).is_empty(), "the note has it");
+        show(&view, cx);
+        assert_eq!(editor_text(&view, cx), "", "the next show is blank");
+    }
+
+    /// Review Focus 4: ⌘↩ while an earlier write is out past its limit (100 ms here; no poll ran, so no line was up
+    /// before). The save is refused at once: the panel stays with its text and today's line, and nothing is sent.
+    #[gpui::test]
+    fn a_refused_save_keeps_the_panel_and_its_text(cx: &mut TestAppContext) {
+        let (view, cx, s) = saving_panel(cx, |st| st.timeouts.save = Duration::from_millis(100));
+        let hold = s.st.io.hold();
+        let earlier = notrino_app::service::send_save(&s.st, || Ok::<(), notrino_app::error::AppError>(())).ok();
+        std::thread::sleep(Duration::from_millis(150));
+        type_text(cx, "a");
+        let sent = s.st.io.queued();
+        cmd_return(cx);
+        assert_eq!(s.shell.take(), ["begin", "end"], "the panel stays");
+        assert_eq!(editor_text(&view, cx), "a");
+        assert_eq!(s.line(), (Some("Notes folder isn't responding · text kept here".into()), true));
+        assert_eq!(s.st.io.queued(), sent, "nothing was sent");
+        drop(hold);
+        drop(earlier);
+        land(&s, cx);
+        assert_eq!(s.notes(), 0);
+    }
+
+    /// Review Focus 5: the drafts folder refuses the keep at ⌘↩. The save is still sent, but the panel stays with the
+    /// text and the draft line until it lands; then the editor clears and "Saved" shows.
+    #[gpui::test]
+    fn a_refused_keep_at_save_keeps_the_panel_open_until_the_save_lands(cx: &mut TestAppContext) {
+        let (view, cx, s) = saving_panel(cx, |_| {});
+        s.st.refuse_drafts();
+        type_text(cx, "a");
+        let hold = s.st.io.hold();
+        cmd_return(cx);
+        assert_eq!(s.shell.take(), ["begin", "end"], "the panel stays");
+        assert_eq!(editor_text(&view, cx), "a");
+        assert_eq!(s.line(), (Some("Draft couldn't be saved anywhere · text kept here".into()), true));
+        assert_eq!(s.st.io.queued(), 1, "the save went");
+        drop(hold);
+        land(&s, cx);
+        s.st.allow_drafts();
+        assert_eq!(s.notes(), 1);
+        assert_eq!((editor_text(&view, cx), s.ctl.compose().text.clone()), (String::new(), String::new()));
+        assert_eq!(s.line().0.as_deref(), Some("Saved"));
+        assert!(s.heard.said().is_empty(), "the panel showed it");
     }
 }

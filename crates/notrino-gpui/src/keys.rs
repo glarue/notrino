@@ -4,7 +4,7 @@ use gpui::{actions, App, KeyBinding, Keystroke, OperatingSystem};
 actions!(
     panel,
     [
-        Dismiss, QuitApp, RowStart, RowEnd, SelectRowStart, SelectRowEnd, DeleteToRowStart, ItemIndent, ItemOutdent,
+        Dismiss, QuitApp, Save, RowStart, RowEnd, SelectRowStart, SelectRowEnd, DeleteToRowStart, ItemIndent, ItemOutdent,
         Bold, Italic, NoKey, IgnoreSpelling, ToggleSpelling, AttachPicture
     ]
 );
@@ -16,10 +16,15 @@ pub const PANEL: &str = "NotrinoPanel";
 const FIELD: &str = "Input";
 
 /// The panel's keys and its editor's, bound once, after `gpui_component::init`. The field's own Escape (context "Input",
-/// deeper) goes first, and lets the key go on when it has nothing to do; then this one dismisses the panel.
+/// deeper) goes first, and lets the key go on when it has nothing to do; then this one dismisses the panel. Its own
+/// ⌘↩ inserts nothing and lets the key go on too: then this one saves.
 pub fn bind_panel(cx: &mut App) {
-    let quit = if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" };
-    cx.bind_keys([KeyBinding::new("escape", Dismiss, Some(PANEL)), KeyBinding::new(quit, QuitApp, Some(PANEL))]);
+    let (quit, save) = if cfg!(target_os = "macos") { ("cmd-q", "cmd-enter") } else { ("ctrl-q", "ctrl-enter") };
+    cx.bind_keys([
+        KeyBinding::new("escape", Dismiss, Some(PANEL)),
+        KeyBinding::new(quit, QuitApp, Some(PANEL)),
+        KeyBinding::new(save, Save, Some(PANEL)),
+    ]);
     bind_editor(cx);
 }
 

@@ -1,9 +1,10 @@
 //! The app's run: GPUI's event loop, the panel's window and its native host, what keeps the panel's text (the compose
-//! controller and the draft writer), the shared `Shell` behind the input queue, the menu-bar icon, the global shortcuts
-//! and the updater.
+//! controller and the draft writer) and saves it, the shared `Shell` behind the input queue, the menu-bar icon, the
+//! global shortcuts, the updater and the notes folder's workers.
 use std::cell::{OnceCell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures::channel::mpsc::UnboundedReceiver;
 use global_hotkey::GlobalHotKeyManager;
@@ -14,16 +15,19 @@ use notrino_app::hotkey::ctl::{self as hotkey, HotkeyCtl, Slot};
 use notrino_app::motion::config::{user_path, MotionConfig};
 use notrino_app::placement::Rect;
 use notrino_app::platform::Backdrop;
+use notrino_app::service;
 use notrino_app::shell::{Input, Shell};
-use notrino_app::toast::Toaster;
+use notrino_app::toast::{Pulse, Toaster};
 use notrino_app::tray::{self, Tray, TraySwitch};
+use notrino_app::uiloop::TimerGuard;
 use notrino_app::update::ctl::UpdateCtl;
 use notrino_app::update::Status;
 use notrino_app::{platform, trace};
+use tray_icon::TrayIcon;
 
 use crate::dispatch::{self, dispatch_later, Job, Queue};
 use crate::host::ShellHost;
-use crate::panel::compose_ctl::{ComposeCtl, Hooks};
+use crate::panel::compose_ctl::{ComposeCtl, Hooks, SaveHooks};
 #[cfg(any(windows, test))]
 use crate::panel::host::windows::{stale, Activation};
 use crate::panel::host::PanelHost;
@@ -32,7 +36,7 @@ use crate::panel::view::{PanelDeps, Redraw};
 use crate::panel::{self, Panel, PanelUiHandle};
 use crate::settings::MotionGlobal;
 use crate::theme::ThemeGlobal;
-use crate::{ui_loop, VERSION};
+use crate::{ui_loop, workers, VERSION};
 
 /// Runs the app: in the tray, hidden, until the hotkey or the tray's "New note".
 pub fn run(st: AppState) -> Result<(), String> {
@@ -102,7 +106,9 @@ impl PanelUi for NoPanelUi {
     fn release(&self) -> bool {
         true
     }
-    fn land_came_back(&self) {}
+    fn land_came_back(&self) {
+        self.0.land_came_back();
+    }
     fn flush_drafts(&self) -> usize {
         self.0.flush_drafts("")
     }
@@ -163,6 +169,25 @@ struct Composing {
 }
 
 impl Composing {
+    /// A save tells the Shell behind `queue` (`SaveHooks`): it begins and ends there, and the panel's letting go of its
+    /// text is `Input::Saved`. The hooks hold the queue weakly: it holds the controller, through the panel.
+    fn save_through<H: notrino_app::shell::Host + 'static>(&self, queue: &Rc<Queue<H>>) {
+        let (gate, saved) = (Rc::downgrade(queue), Rc::downgrade(queue));
+        self.ctl.set_save_hooks(SaveHooks {
+            gate: Rc::new(move |on| {
+                let Some(q) = gate.upgrade() else { return };
+                if q.with(|shell, host| if on { shell.begin_save() } else { shell.end_save(host) }).is_none() {
+                    log::warn!("a save {} while the shell was busy: it didn't hear of it", if on { "began" } else { "ended" });
+                }
+            }),
+            saved: Rc::new(move || {
+                if let Some(q) = saved.upgrade() {
+                    q.push(Input::Saved { keep_open: false });
+                }
+            }),
+        });
+    }
+
     /// The first show after an update is ready says so in the footer, once (the Slint app's `connect_ready_hint`); the
     /// line ends once the update isn't ready.
     fn follow(&self, update: &Rc<UpdateCtl>) {
@@ -198,9 +223,63 @@ fn install_globals(cx: &mut App, settings: &notrino_core::Settings, motion: Moti
     crate::theme::install(cx, &settings.appearance, dark);
 }
 
+/// How often the stalled lines listed are looked at (`service::poll_stalled`), as in the Slint app.
+const STALL_POLL: Duration = Duration::from_millis(100);
+
+thread_local! {
+    /// The poll of the stalled lines while one is listed (`stall_poll`); dropping it stops it.
+    static STALL_TIMER: RefCell<Option<TimerGuard>> = const { RefCell::new(None) };
+}
+
+/// A write not landed in time shows its stalled line from a poll on this thread: a line was listed
+/// (`service::when_stalled`), so the poll runs every `STALL_POLL` until none is.
+fn stall_poll() {
+    if STALL_TIMER.with(|t| t.borrow().is_some()) {
+        return;
+    }
+    let poll = ui_loop::ui().timer(
+        true,
+        STALL_POLL,
+        Box::new(|| {
+            service::poll_stalled();
+            if !service::stalls_listed() {
+                // Out of the slot before it drops.
+                let done = STALL_TIMER.with(|t| t.borrow_mut().take());
+                drop(done);
+            }
+        }),
+    );
+    STALL_TIMER.with(|t| *t.borrow_mut() = Some(poll));
+}
+
+/// The pulse a plain save plays on `icon` (the Mac), stepping instead of fading under Reduce Motion as the settings
+/// have it, read at each play. None without an icon, or elsewhere: a plain save says "Saved" by the icon then.
+fn save_pulse(icon: Option<&TrayIcon>, st: &Arc<AppState>) -> Option<Rc<dyn Pulse>> {
+    #[cfg(target_os = "macos")]
+    if let Some(icon) = icon {
+        let st = Arc::downgrade(st);
+        let pulse = platform::TrayPulse::new(icon, move || st.upgrade().is_some_and(|st| reduce_motion(&st.settings.get())));
+        return pulse.map(|p| Rc::new(p) as Rc<dyn Pulse>);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (icon, st);
+    None
+}
+
+/// Reduce Motion, as the settings ask: on, off, or the system's.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn reduce_motion(s: &notrino_core::Settings) -> bool {
+    match s.appearance.reduce_motion {
+        notrino_core::ReduceMotion::On => true,
+        notrino_core::ReduceMotion::Off => false,
+        notrino_core::ReduceMotion::System => platform::reduce_motion(),
+    }
+}
+
 /// The launch, once GPUI's loop runs, in the Slint app's order: the globals the panel reads, the job channel, the
-/// compose controller with the draft writer started (whose reports go to it), the panel's window (the Slint app makes
-/// its panel first), then the rest once that window exists (`rest`).
+/// stalled lines' poll and the OCR, sync and fetch workers (before anything can save), the compose controller with the
+/// draft writer started (whose reports go to it), the panel's window (the Slint app makes its panel first), then the
+/// rest once that window exists (`rest`).
 fn launch(st: Arc<AppState>, cx: &mut App) {
     gpui_component::init(cx);
     ui_loop::install(cx);
@@ -217,6 +296,13 @@ fn launch(st: Arc<AppState>, cx: &mut App) {
         let p = p.clone();
         dispatch::defer_native(move || send(&p, i));
     });
+    service::on_stall_listed(stall_poll);
+    // What the sync and fetch workers report has nowhere to go before the panel shows notes (phase 2b): it is logged.
+    workers::start_first(
+        &st,
+        |ran| log::info!("sync ran: {} files written, {} newly waiting for a choice", ran.written.len(), ran.new_choices.len()),
+        |f| log::info!("fetch: a file {}", if f.ok { "arrived" } else { "was given up" }),
+    );
     // What keeps the panel's text. Where each autosave the draft writer wrote landed comes back to it; from here on the
     // writer writes on its own thread.
     let (ends, redraw) = (Rc::new(Ends::default()), Redraw::default());
@@ -365,8 +451,10 @@ fn follow_backdrop<P: PanelOps + 'static>(native: Rc<P>, cx: &mut App) -> Subscr
 }
 
 /// The launch once the panel's window exists (or failed to open): the updater, whose ready line the panel's footer
-/// shows once, the card's backdrop, the queue over the shell host and the job task, the terminate and reopen observers,
-/// the menu-bar icon, the shortcuts, the toaster and its notices (the compose controller's among them), then `ready`.
+/// shows once, the card's backdrop, the queue over the shell host (the compose controller's saves go through it) and
+/// the job task, the terminate and reopen observers, the menu-bar icon, the toaster and its notices (the compose
+/// controller's among them, a plain save's pulse on the Mac), the shortcuts, then the watcher and what follows it
+/// (`workers::start_watching`), and `ready`.
 fn rest<P: PanelOps + 'static, U: PanelUi + 'static>(
     st: Arc<AppState>,
     native: Rc<P>,
@@ -403,6 +491,7 @@ fn rest<P: PanelOps + 'static, U: PanelUi + 'static>(
         quit,
     );
     let queue = Queue::new(Shell::new(settings.window_behavior), host, |h| h.finish_quit());
+    compose.save_through(&queue);
     let q = Rc::downgrade(&queue);
     let _ = push.set(Box::new(move |i| {
         if let Some(q) = q.upgrade() {
@@ -438,9 +527,10 @@ fn rest<P: PanelOps + 'static, U: PanelUi + 'static>(
         });
     }
     tray_switch.sync_unattached(&settings, st.forces_icon());
-    // A degraded toast holds a switched-off icon on until it ends. (A plain save's pulse comes with the panel.)
+    // A degraded toast holds a switched-off icon on until it ends. A plain save pulses the icon on the Mac.
     let ts = tray_switch.clone();
-    let toaster = Rc::new(Toaster::new(icon, Rc::new(move |on| ts.hold(on)), None, ui_loop::ui()));
+    let pulse = save_pulse(icon.as_ref(), &st);
+    let toaster = Rc::new(Toaster::new(icon, Rc::new(move |on| ts.hold(on)), pulse, ui_loop::ui()));
     // The panel's notices while it is hidden, and the drafts waiting in memory, pinned.
     compose.ends.set_toaster(toaster.clone());
     if let Some(wanted) = st.unavailable_root.as_deref() {
@@ -468,6 +558,9 @@ fn rest<P: PanelOps + 'static, U: PanelUi + 'static>(
     }
     // A broken Open Nōtrino or a fallback folder shows the icon whatever the switch says.
     tray_switch.sync(&settings, &hotkeys, st.forces_icon());
+    // What changes in the notes folder reaches the panel on this thread.
+    let notes_changed = compose.ctl.notes_hook();
+    workers::start_watching(&st, move || notes_changed());
     cx.set_global(Kept {
         _jobs: jobs,
         _tray: tray,
@@ -531,6 +624,123 @@ mod tests {
         assert_eq!((log.borrow().clone(), toaster.text().as_deref()), (vec![false, true], Some("Saved")), "a toast that showed held keeps the icon until it ends");
         ml.advance(Duration::from_millis(1300));
         assert_eq!((log.borrow().clone(), toaster.text()), (vec![false, true, false], None));
+    }
+
+    /// A degraded toast holds a switched-off icon on (`TraySwitch::hold`, as `rest` wires the toaster's hold) until it
+    /// ends; a sync meanwhile keeps it shown.
+    #[test]
+    fn a_degraded_toast_shows_a_switched_off_icon_until_it_ends() {
+        let (tray, log) = (TraySwitch::new(), Rc::new(RefCell::new(vec![])));
+        let l = log.clone();
+        tray.set_sink(move |on| l.borrow_mut().push(on));
+        let off = notrino_core::Settings { menu_bar_icon: false, ..Default::default() };
+        tray.sync(&off, &HotkeyCtl::new(), false);
+        assert_eq!(*log.borrow(), [false]);
+        tray.hold(true);
+        assert_eq!(*log.borrow(), [false, true]);
+        tray.sync(&off, &HotkeyCtl::new(), false);
+        assert_eq!(*log.borrow(), [false, true], "a sync while held keeps it shown");
+        tray.hold(false);
+        assert_eq!(*log.borrow(), [false, true, false]);
+    }
+
+    /// The hold ends when the latest toast ends, whatever its kind: a success over a degraded toast releases it.
+    #[test]
+    fn a_success_after_a_degraded_toast_releases_the_icon() {
+        use std::time::Duration;
+        let ml = notrino_app::uiloop::ManualLoop::new();
+        let (toaster, log) = toaster_on(&ml);
+        toaster.show(&Notice::Degraded("Couldn't append · saved as a new note".into()));
+        assert_eq!(*log.borrow(), [false, true], "the icon shows for it");
+        ml.advance(Duration::from_millis(1000));
+        toaster.show(&Notice::Success("Saved".into()));
+        ml.advance(Duration::from_millis(1000));
+        assert_eq!(*log.borrow(), [false, true], "the success toast still shows");
+        ml.advance(Duration::from_millis(300));
+        assert_eq!(*log.borrow(), [false, true, false], "it ended, and the hold with it");
+        ml.advance(Duration::from_secs(5));
+        assert_eq!(*log.borrow(), [false, true, false], "the replaced toast's end changes nothing");
+        // Alone, a degraded toast holds the icon for its 4 s.
+        toaster.show(&Notice::Degraded("Screenshot failed · the note saves without it".into()));
+        ml.advance(Duration::from_millis(3800));
+        assert_eq!(*log.borrow(), [false, true, false, true]);
+        ml.advance(Duration::from_millis(300));
+        assert_eq!(*log.borrow(), [false, true, false, true, false]);
+    }
+
+    /// What a pulse was asked to do.
+    struct Recording(Rc<RefCell<Vec<&'static str>>>);
+
+    impl Pulse for Recording {
+        fn play(&self) {
+            self.0.borrow_mut().push("play");
+        }
+
+        fn stop(&self) {
+            self.0.borrow_mut().push("stop");
+        }
+    }
+
+    /// A plain save that landed with the panel hidden reaches the toaster through the compose controller's hooks: without
+    /// a pulse (off the Mac) the icon says "Saved"; with one (the Mac's `save_pulse`) the pulse plays and no text shows.
+    #[test]
+    fn a_save_says_saved_by_the_icon_or_pulses_it() {
+        for pulsing in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let st = Arc::new(AppState::open(notrino_core::Settings { root: d.path().to_path_buf(), ..Default::default() }).unwrap());
+            let ml = notrino_app::uiloop::ManualLoop::new();
+            let ends = Rc::new(Ends::default());
+            // The icon's hook as `Ends` makes it, and what it was given.
+            let (hooks, got) = (ends.hooks(Rc::new(|| {})), Rc::new(RefCell::new(vec![])));
+            let (to_icon, g) = (hooks.to_icon.clone(), got.clone());
+            let hooks = Hooks {
+                to_icon: Rc::new(move |n: &Notice| {
+                    g.borrow_mut().push(n.clone());
+                    to_icon(n);
+                }),
+                ..hooks
+            };
+            let ctl = ComposeCtl::new(st.clone(), ml.ui(), hooks);
+            let played = Rc::new(RefCell::new(vec![]));
+            let pulse = pulsing.then(|| Rc::new(Recording(played.clone())) as Rc<dyn Pulse>);
+            let toaster = Rc::new(Toaster::new(None, Rc::new(|_| {}), pulse, ml.ui()));
+            ends.set_toaster(toaster.clone());
+            ctl.fresh_show();
+            ctl.edited("a");
+            ctl.save("a");
+            // The Shell's `Input::Saved`.
+            ctl.release("a");
+            ctl.hidden("a");
+            st.io.settle();
+            ml.run_posted();
+            assert_eq!(*got.borrow(), [Notice::Saved]);
+            if pulsing {
+                assert_eq!((played.borrow().clone(), toaster.text()), (vec!["play"], None));
+            } else {
+                assert_eq!(toaster.text().as_deref(), Some("Saved"));
+            }
+        }
+    }
+
+    /// The compose controller's saves reach the Shell as `rest` wires them (`Composing::save_through`): the panel's
+    /// letting go of its text hides it there (`Input::Saved`), with the focus handed back.
+    #[test]
+    fn a_save_goes_through_the_shell_and_hides_the_panel() {
+        use notrino_app::shell::fakes::FakeHost;
+        let d = tempfile::tempdir().unwrap();
+        let st = Arc::new(AppState::open(notrino_core::Settings { root: d.path().to_path_buf(), ..Default::default() }).unwrap());
+        let ml = notrino_app::uiloop::ManualLoop::new();
+        let ends = Rc::new(Ends::default());
+        let compose = Composing { ctl: ComposeCtl::new(st, ml.ui(), ends.hooks(Rc::new(|| {}))), ends };
+        let queue = Queue::new(Shell::new(notrino_core::WindowBehavior::Normal), FakeHost::default(), |_| {});
+        compose.save_through(&queue);
+        queue.push(Input::Hotkey);
+        queue.with(|_, h| h.calls.clear());
+        compose.ctl.fresh_show();
+        compose.ctl.edited("a");
+        compose.ctl.save("a");
+        let after = queue.with(|s, h| (s.visible, h.calls.clone()));
+        assert_eq!(after, Some((false, vec!["release", "hide", "dock:Accessory", "restore_front"])));
     }
 
     /// The ready line over a real updater, as `rest` wires it: a newer version ready says so at the next show, once, and

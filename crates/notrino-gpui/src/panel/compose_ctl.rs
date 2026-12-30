@@ -1,22 +1,28 @@
 //! The compose controller: the new note's text as the Slint app's panel controller keeps it, with no GPUI in it.
 //! Typing autosaves the text as the current draft 300 ms after the last key (`edited`, then the tick); before a hide it
 //! is written where the hide can't lose it (`release`); the hide keeps it as a dismissed draft and says so on the
-//! menu-bar icon (`hidden`); Quit writes what is still due (`flush_drafts`). Notices go to the footer's line while the
-//! panel shows, and to the icon while it is hidden (`notify`). The view hands it the editor's text (`Editor::text`,
-//! which never holds what is being composed), and loads the text it gives back (`take_load`).
+//! menu-bar icon (`hidden`); Quit writes what is still due (`flush_drafts`). ⌘↩ sends the text to the I/O worker and
+//! lets the panel go at once (`save`); the save lands later, through the loop (`land_came_back`), and says how it went.
+//! Notices go to the footer's line while the panel shows, and to the icon while it is hidden (`notify`). The view hands
+//! it the editor's text (`Editor::text`, which never holds what is being composed), and loads the text it gives back
+//! (`take_load`).
 use std::cell::{Cell, Ref, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::{DateTime, FixedOffset};
 use notrino_app::appstate::AppState;
-use notrino_app::error::Notice;
+use notrino_app::error::{self, AppError, Notice, Op};
+use notrino_app::io_worker::Arrived;
 use notrino_app::panel::compose::Compose;
 use notrino_app::panel::route::Top;
-use notrino_app::service::{self, Kept};
-use notrino_app::toast;
+use notrino_app::platform::CaptureError;
+use notrino_app::service::{self, Kept, Saved, Sent};
 use notrino_app::uiloop::{TimerGuard, Ui};
+use notrino_app::{attach, toast};
+use notrino_core::store::PictureSource;
 
 /// How often the tick runs while something is due (`Compose::needs_tick`): the autosave, or a timed line's end.
 const TICK: Duration = Duration::from_millis(100);
@@ -36,13 +42,38 @@ pub struct Hooks {
     pub ready_hint: Rc<dyn Fn() -> Option<String>>,
 }
 
+/// What a save asks of the shell (`set_save_hooks`): `gate(true)` as it begins and `gate(false)` once it went
+/// (`Shell::begin_save`, and `Shell::end_save`, which hides for a click-away that came meanwhile); then `saved` when the
+/// panel lets go of its text (`Input::Saved { keep_open: false }`, which hides it). Until they are set a save asks
+/// nothing.
+#[derive(Clone)]
+pub struct SaveHooks {
+    pub gate: Rc<dyn Fn(bool)>,
+    pub saved: Rc<dyn Fn()>,
+}
+
+impl Default for SaveHooks {
+    fn default() -> Self {
+        SaveHooks { gate: Rc::new(|_| {}), saved: Rc::new(|| {}) }
+    }
+}
+
+/// A save of the panel's that came back on the I/O worker's thread: its number, the text and pictures it saved, and how
+/// it went. It waits for `land_came_back`.
+type CameBack = (u64, String, Vec<PictureSource>, Result<Saved, AppError>);
+
 thread_local! {
-    /// The controllers on this thread (the app's one, on the UI thread), by number: where the draft writer's reports
-    /// land (`draft_report`).
+    /// The controllers on this thread (the app's one, on the UI thread), by number: where what comes back through the
+    /// loop lands (`draft_report`, a save's result, `notes_hook`).
     static LIVE: RefCell<Vec<(u64, Weak<ComposeCtl>)>> = const { RefCell::new(Vec::new()) };
 }
 
 static IDS: AtomicU64 = AtomicU64::new(0);
+
+/// Controller `id`, if it is on this thread and still there.
+fn live(id: u64) -> Option<Rc<ComposeCtl>> {
+    LIVE.with(|l| l.borrow().iter().find(|(n, _)| *n == id).and_then(|(_, c)| c.upgrade()))
+}
 
 pub struct ComposeCtl {
     st: Arc<AppState>,
@@ -58,6 +89,11 @@ pub struct ComposeCtl {
     load: RefCell<Option<String>>,
     /// Whether drafts waited in memory at the last `sync_waiting`; `None` before the first.
     waiting_shown: Cell<Option<bool>>,
+    save_hooks: RefCell<SaveHooks>,
+    /// The saves that came back and haven't landed yet, oldest first.
+    came_back: Arc<Mutex<Vec<CameBack>>>,
+    /// The time a save is given, when a test fixes it (`set_now`).
+    clock: Cell<Option<DateTime<FixedOffset>>>,
     me: Weak<ComposeCtl>,
     id: u64,
 }
@@ -76,6 +112,9 @@ impl ComposeCtl {
             tick: RefCell::new(None),
             load: RefCell::new(None),
             waiting_shown: Cell::new(None),
+            save_hooks: RefCell::default(),
+            came_back: Arc::default(),
+            clock: Cell::new(None),
             me: me.clone(),
             id,
         });
@@ -215,12 +254,228 @@ impl ComposeCtl {
         let (ui, id) = (self.ui.clone(), self.id);
         move |kept: Kept| {
             ui.post(Box::new(move || {
-                let me = LIVE.with(|l| l.borrow().iter().find(|(n, _)| *n == id).and_then(|(_, c)| c.upgrade()));
-                if let Some(c) = me {
+                if let Some(c) = live(id) {
                     c.draft_written(kept);
                 }
             }));
         }
+    }
+
+    pub fn set_save_hooks(&self, h: SaveHooks) {
+        *self.save_hooks.borrow_mut() = h;
+    }
+
+    /// Whether ⌘↩ has anything to save: text, a screenshot or pictures.
+    pub fn can_save(&self) -> bool {
+        self.compose.borrow().can_save()
+    }
+
+    /// ⌘↩ with `text` in the editor: the Slint app's `Ctl::save`, the new note's part. The save goes to the I/O worker
+    /// (`Compose::save`) and nothing waits for it: once the text is the current draft (`release`) the panel lets go
+    /// (`SaveHooks::saved`), and the hide that follows keeps it as a draft the save takes back once it lands
+    /// (`late_saved`). Not landed by `timeouts.save`, it says so meanwhile (`when_stuck`). Refused (an earlier write is
+    /// out past its limit), the text stays with its line up, and nothing hides. When the drafts folder refuses the text
+    /// the save goes all the same, but the panel stays, with the text and the draft line, until it lands. A save
+    /// carrying pictures lets the panel go at once: the hide keeps them all. Outside any GPUI update: the hooks may hide
+    /// the window.
+    pub fn save(self: &Rc<Self>, text: &str) {
+        self.compose.borrow_mut().text = text.to_string();
+        if !self.compose.borrow().can_save() {
+            return;
+        }
+        let hooks = self.save_hooks.borrow().clone();
+        (hooks.gate)(true);
+        let pictures = self.compose.borrow().pictures.clone();
+        let run = self.compose.borrow_mut().save(&self.st, self.now());
+        let hides = match run {
+            Err(_) => false, // its line is up
+            Ok((seq, sent)) => {
+                let carried = !pictures.is_empty();
+                if !carried {
+                    self.when_stuck(sent.arrived(), move |c| c.compose.borrow().kept_of(seq).is_some());
+                }
+                self.come_back(seq, text.to_string(), pictures, sent);
+                carried || self.release(text)
+            }
+        };
+        self.render();
+        self.kick();
+        (hooks.gate)(false);
+        if hides {
+            (hooks.saved)();
+        }
+    }
+
+    /// Save `seq`'s result, on the I/O worker's thread once it ran: it waits in `came_back`, and lands on this thread
+    /// through the loop (`land_came_back`). One that finds the controller gone is dropped.
+    fn come_back(&self, seq: u64, text: String, pictures: Vec<PictureSource>, sent: Sent) {
+        let (back, ui, id) = (self.came_back.clone(), self.ui.clone(), self.id);
+        sent.then(move |r| {
+            back.lock().unwrap_or_else(|e| e.into_inner()).push((seq, text, pictures, r));
+            ui.post(Box::new(move || {
+                if let Some(c) = live(id) {
+                    c.land_came_back();
+                }
+            }));
+        });
+    }
+
+    /// Lands the saves that came back and haven't landed yet, in the order they came back (`late_saved`): as each comes
+    /// back, and at Quit, so that one that wrote its note just before leaves no draft repeating it.
+    pub fn land_came_back(&self) {
+        let back = std::mem::take(&mut *self.came_back.lock().unwrap_or_else(|e| e.into_inner()));
+        for (seq, text, pictures, r) in back {
+            self.late_saved(seq, text, pictures, r);
+        }
+    }
+
+    /// A save that is out, which `arrived` tells of, says so if it hasn't landed `timeouts.save` after it was sent
+    /// (`service::when_stalled`): with the panel hidden and a kept draft holding what it saves (`kept` says so then), on
+    /// the icon, with the way back (`toast::SAVE_STUCK_HIDDEN`); otherwise today's line, in the panel until it lands
+    /// (`stuck_landed`), seen at the next show while the panel is hidden.
+    fn when_stuck(&self, arrived: Arrived, kept: impl Fn(&ComposeCtl) -> bool + 'static) {
+        let (me, root, limit) = (self.me.clone(), self.st.store.root().to_path_buf(), self.st.timeouts.save);
+        service::when_stalled(arrived, limit, move || {
+            let Some(c) = me.upgrade() else { return };
+            if !c.visible.get() && kept(&c) {
+                return c.notify_hidden(Notice::Blocked(toast::SAVE_STUCK_HIDDEN.into()));
+            }
+            if let Some(n) = service::stalled(Op::SaveNote, root, Some(limit)).notice() {
+                c.notify(n);
+            }
+        });
+    }
+
+    /// A save landed: the line `when_stuck` raised goes, unless another write is still out past its limit (the notes
+    /// folder still doesn't answer).
+    fn stuck_landed(&self) {
+        if self.st.io.stalled() {
+            return;
+        }
+        if let Some(n) = service::stalled(Op::SaveNote, self.st.store.root(), Some(self.st.timeouts.save)).notice() {
+            self.compose.borrow_mut().clear_line(&n);
+        }
+    }
+
+    /// The notice of a save that landed, `let_go` when the panel let go of its text (a kept draft holds it): with the
+    /// panel hidden that goes on the icon whatever its kind, a failure too (no footer waits for it, and ⌥⌘Z restores
+    /// the text); else as `notify` puts it.
+    fn landed_notice(&self, n: Notice, let_go: bool) {
+        if let_go && !self.visible.get() {
+            return self.notify_hidden(n);
+        }
+        self.notify(n);
+    }
+
+    /// Save `seq` landed, with the `text` and `pictures` it saved: the Slint app's `Ctl::late_saved`, the new note's part
+    /// (2b brings a note's).
+    ///
+    /// Saved: its notice (and that of a picture left out) goes on the icon while the panel is hidden, in the panel while
+    /// it shows; the note is indexed off this thread, and `notes_changed` follows. One whose text a hide took into a
+    /// kept draft (`Compose::let_go`) leaves the editor be (a restore of that draft may be in it); the draft goes once
+    /// the note has all it holds (`Compose::save_landed`), and one taken back says nothing. One the editor kept the text
+    /// of (the panel stayed: the drafts folder refused it; or one carrying pictures) clears an editor that still holds
+    /// that text, as a save would (`Compose::late_saved`), and a screenshot that leaves the editor so stops being
+    /// pending too.
+    ///
+    /// Failed: the draft stays. Its line says so: with the way back (`AppError::restore_notice`) while a kept draft
+    /// holds what it saved; else its own, as the open panel says it. The screenshot it took is in the draft its hide
+    /// kept (`Compose::shot_kept`; one carrying pictures, too), or else, a claimed one, it goes back with its text
+    /// (`Compose::shot_back`). Then one carrying pictures no longer holds other saves back (`Compose::attach_landed`); a
+    /// draft kept for it that stays (newer text, or it failed) says so (`DRAFT_KEPT`).
+    fn late_saved(&self, seq: u64, text: String, pictures: Vec<PictureSource>, r: Result<Saved, AppError>) {
+        let landed = r.as_ref().ok().map(|s| (text.as_str(), &pictures[..], s.shot));
+        let (let_go, kept, shot_kept) = {
+            let c = self.compose.borrow();
+            (c.let_go(seq), c.kept_of(seq), c.shot_kept(seq))
+        };
+        let failed = r.is_err();
+        if pictures.is_empty() {
+            self.stuck_landed();
+        }
+        match r {
+            Ok(saved) => {
+                let cleared = if let_go {
+                    self.compose.borrow_mut().saved_away(&text, &pictures);
+                    false
+                } else {
+                    let mut c = self.compose.borrow_mut();
+                    let had_shot = c.shot.is_some();
+                    let cleared = c.late_saved(&text, &pictures, &saved);
+                    if had_shot && c.shot.is_none() {
+                        // The one it wrote, or a copy a restore made pending again: 📷 must not bring it back.
+                        self.st.shots.clear();
+                    }
+                    cleared
+                };
+                if cleared {
+                    *self.load.borrow_mut() = Some(String::new());
+                }
+                service::index_and_tell(&self.st, saved.rel.clone(), false, self.notes_hook());
+                self.landed_notice(service::save_toast(&saved.result), let_go);
+                if let Some(n) = attach::failed_notice(&saved.pictures_failed) {
+                    self.landed_notice(n, let_go);
+                }
+            }
+            Err(mut e) => {
+                log::warn!("{e}");
+                let shot = e.take_shot();
+                let n = if kept.is_some() { Some(e.restore_notice()) } else { e.notice() };
+                if let Some(n) = n {
+                    self.landed_notice(n, let_go);
+                }
+                // The screenshot it took as it went, the hide that followed kept (`Compose::dismiss`; one carrying
+                // pictures, with its text): the one it hands back is a copy.
+                if let Some(s) = shot.filter(|_| pictures.is_empty() && !shot_kept) {
+                    let visible = self.visible.get();
+                    if !self.compose.borrow_mut().shot_back(&self.st, s, visible, kept) {
+                        log::warn!("a failed save's screenshot is lost: neither a kept draft nor the panel can take it");
+                        if let Some(n) = error::capture_notice(&CaptureError::Failed("lost".into())) {
+                            self.notify(n);
+                        }
+                    }
+                }
+            }
+        }
+        let attach_kept = self.compose.borrow_mut().attach_landed(&self.st, landed);
+        let out_kept = self.compose.borrow_mut().save_landed(&self.st, seq, landed);
+        if attach_kept || (out_kept && !failed) {
+            self.landed_notice(Notice::Success(toast::DRAFT_KEPT.into()), let_go);
+        }
+        self.render();
+        self.kick();
+    }
+
+    /// What runs once a save's note is in the index, or when the notes folder changed outside (the watcher, a wake): on
+    /// this thread, through the loop, `notes_changed`. One that finds the controller gone is dropped.
+    pub fn notes_hook(&self) -> service::Indexed {
+        let (ui, id) = (self.ui.clone(), self.id);
+        Arc::new(move || {
+            ui.post(Box::new(move || {
+                if let Some(c) = live(id) {
+                    c.notes_changed();
+                }
+            }))
+        })
+    }
+
+    /// The notes changed (a save was indexed, the watcher or a wake found changes), or a wake tried the drafts waiting in
+    /// memory again: the drafts are listed again (`Compose::refresh_drafts`; 2b adds the notes list), and the icon
+    /// follows the drafts waiting in memory (`sync_waiting`).
+    pub fn notes_changed(&self) {
+        self.compose.borrow_mut().refresh_drafts(&self.st);
+        self.sync_waiting();
+        self.render();
+    }
+
+    fn now(&self) -> DateTime<FixedOffset> {
+        self.clock.get().unwrap_or_else(|| chrono::Local::now().fixed_offset())
+    }
+
+    /// Fixes the time saves are given (tests only).
+    #[cfg(test)]
+    pub(crate) fn set_now(&self, t: DateTime<FixedOffset>) {
+        self.clock.set(Some(t));
     }
 
     /// An autosave the draft writer wrote landed (`draft_report`): on disk, the draft line goes (`Compose::draft_ok`);
@@ -338,6 +593,15 @@ pub(crate) mod tests {
         pub(crate) pins: RefCell<Vec<Option<String>>>,
         /// What the updater's line will be at the next shows, oldest first: each is taken once.
         pub(crate) hints: RefCell<Vec<String>>,
+        /// What the save hooks told the shell (`hear_saves`).
+        pub(crate) shell: RefCell<Vec<&'static str>>,
+    }
+
+    impl Heard {
+        /// The texts the icon showed, in order: "Saved" for a plain save's.
+        pub(crate) fn said(&self) -> Vec<String> {
+            self.icon.borrow().iter().map(|n| n.text().to_string()).collect()
+        }
     }
 
     /// Hooks that tell `heard`, and a redraw that does nothing.
@@ -374,7 +638,68 @@ pub(crate) mod tests {
         f(&mut st);
         let (st, ml, heard) = (Arc::new(st), ManualLoop::new(), Rc::new(Heard::default()));
         let ctl = ComposeCtl::new(st.clone(), ml.ui(), hooks(&heard));
+        hear_saves(&ctl, &heard);
         Rig { st, ml, ctl, heard, _d: d }
+    }
+
+    /// The save hooks tell `heard`'s shell: "begin" and "end" for the gate, "saved" when the panel lets go.
+    pub(crate) fn hear_saves(ctl: &ComposeCtl, heard: &Rc<Heard>) {
+        let (g, s) = (heard.clone(), heard.clone());
+        ctl.set_save_hooks(SaveHooks {
+            gate: Rc::new(move |on| g.shell.borrow_mut().push(if on { "begin" } else { "end" })),
+            saved: Rc::new(move || s.shell.borrow_mut().push("saved")),
+        });
+    }
+
+    /// The save just made let the panel go (`Input::Saved`), and the hide follows as the shell has it: `release`, then
+    /// `hidden`, with `text` still in the editor.
+    pub(crate) fn hide_after_save(r: &Rig, text: &str) {
+        assert_eq!(r.heard.shell.take(), ["begin", "end", "saved"], "the save hides the panel");
+        r.ctl.release(text);
+        r.ctl.hidden(text);
+    }
+
+    /// Lands what the panel sent, as the loop would: the I/O worker ran it, the stalled lines due ran
+    /// (`service::poll_stalled`), then what came back landed (the loop's posts, then `land_came_back`).
+    pub(crate) fn land(r: &Rig) {
+        r.st.io.settle();
+        service::poll_stalled();
+        r.ml.run_posted();
+        r.ctl.land_came_back();
+    }
+
+    /// The note files under `root`, outside the hidden folder.
+    pub(crate) fn note_files(root: &Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if e.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "md") {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    /// The bodies of the notes under `root`, each with its `created` front matter line.
+    fn notes_created(root: &Path) -> Vec<(String, String)> {
+        let read = |p: PathBuf| {
+            let f = std::fs::read_to_string(p).unwrap();
+            let created = f.lines().find(|l| l.starts_with("created:")).unwrap_or_default().to_string();
+            (notrino_core::frontmatter::parse(&f).unwrap().body.trim().to_string(), created)
+        };
+        note_files(root).into_iter().map(read).collect()
+    }
+
+    fn now() -> DateTime<FixedOffset> {
+        chrono::Local::now().fixed_offset()
     }
 
     /// The current draft's text, as the drafts folder holds it.
@@ -768,5 +1093,280 @@ pub(crate) mod tests {
         r.ctl.hidden("");
         r.ctl.fresh_show();
         assert_eq!(shown(&r.ctl), ((Some("Nōtrino 0.1.1 is ready".into()), false), Some(LineAction::Restart)));
+    }
+
+    // --- ⌘↩: the Slint app's, the new note's part (those that press ⌘↩ and read the editor are the view's)
+
+    /// The notes folder stops answering (held here) during a save: nothing waits for it. The panel lets go at once,
+    /// with no line (the save isn't past its limit), the worker isn't stalled, and the save lands later.
+    #[test]
+    fn a_save_that_stalls_lets_the_panel_go_and_lands_later() {
+        let r = rig();
+        r.ctl.fresh_show();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        assert_eq!((r.ctl.compose().line(), r.st.io.stalled()), (None, false));
+        assert!(r.heard.said().is_empty() && note_files(r._d.path()).is_empty(), "nothing saved yet");
+        drop(hold);
+        land(&r);
+        assert_eq!(note_files(r._d.path()).len(), 1, "it lands later");
+    }
+
+    /// Ruling (fix round 1): a save clears only a current draft holding the text it saved. Text typed in the panel
+    /// opened again while it ran, autosaved meanwhile, keeps its copy on disk even before the save lands.
+    #[test]
+    fn a_late_save_leaves_the_current_draft_of_text_typed_meanwhile() {
+        let r = rig();
+        r.ctl.fresh_show();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        r.ctl.fresh_show();
+        r.ctl.edited("b");
+        r.ctl.compose.borrow_mut().flush_autosave(&r.st); // drafts never wait on the notes folder
+        drop(hold);
+        r.st.io.settle();
+        assert_eq!(current_draft(&r.st).as_deref(), Some("b"));
+    }
+
+    /// Two saves sent while the notes folder doesn't answer land in the order sent: the note of "a" is the older.
+    #[test]
+    fn saves_land_in_send_order() {
+        let r = rig();
+        let t = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:00:00+01:00").unwrap();
+        let hold = r.st.io.hold();
+        for (i, text) in ["a", "b"].into_iter().enumerate() {
+            r.ctl.set_now(t + chrono::Duration::minutes(i as i64));
+            r.ctl.fresh_show();
+            r.ctl.edited(text);
+            r.ctl.save(text);
+            hide_after_save(&r, text);
+        }
+        drop(hold);
+        land(&r);
+        assert_eq!(r.heard.said(), ["Saved", "Saved"]);
+        let mut notes = notes_created(r._d.path());
+        notes.sort_by(|x, y| x.1.cmp(&y.1));
+        assert_eq!(notes.iter().map(|n| n.0.as_str()).collect::<Vec<_>>(), ["a", "b"], "{notes:?}");
+    }
+
+    /// Lands the first save that came back, as the loop would, leaving the others.
+    fn land_first(r: &Rig) {
+        let (seq, text, pictures, saved) = r.ctl.came_back.lock().unwrap().remove(0);
+        r.ctl.late_saved(seq, text, pictures, saved);
+    }
+
+    /// Review Focus 1: two saves in flight, each with its kept draft. Each landing takes back only its own.
+    #[test]
+    fn two_saves_in_flight_each_take_back_their_own_draft() {
+        let r = rig();
+        let hold = r.st.io.hold();
+        for text in ["a", "b"] {
+            r.ctl.fresh_show();
+            r.ctl.edited(text);
+            r.ctl.save(text);
+            hide_after_save(&r, text);
+        }
+        assert_eq!(drafts(&r.st).len(), 2);
+        drop(hold);
+        r.st.io.settle();
+        land_first(&r);
+        assert_eq!(drafts(&r.st), ["b"], "the first took back its own");
+        assert_eq!(r.heard.said(), ["Saved"]);
+        land(&r);
+        assert!(drafts(&r.st).is_empty());
+        assert_eq!((r.heard.said(), note_files(r._d.path()).len()), (vec!["Saved".to_string(), "Saved".to_string()], 2));
+    }
+
+    /// The notes folder goes away (renamed, held until then) after the hide: the draft stays, and the icon says so with
+    /// the way back.
+    // Unix only: it moves the notes folder with the rig's index open in it, which Windows refuses (a file is open).
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_after_the_hide_leaves_the_draft_and_the_restore_toast() {
+        let r = rig();
+        r.ctl.fresh_show();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        let away = r._d.path().with_extension("away");
+        std::fs::rename(r._d.path(), &away).unwrap();
+        drop(hold);
+        land(&r);
+        std::fs::rename(&away, r._d.path()).unwrap();
+        assert_eq!(r.heard.said(), ["Notes folder isn't available · text kept · ⌥⌘Z to restore"]);
+        assert_eq!(drafts(&r.st), ["a"]);
+        assert!(note_files(r._d.path()).is_empty());
+    }
+
+    /// A save not landed `timeouts.save` (1 s here) after it was sent, with the panel hidden: the icon says so. The limit
+    /// runs from the send, and the save, its release and its hide write drafts before the check that it isn't past it
+    /// yet: that check holds only while less than the limit went by since before the send, so it never races them.
+    #[test]
+    fn the_stuck_toast_shows_after_the_limit_with_the_panel_hidden() {
+        let limit = Duration::from_secs(1);
+        let r = rig_with(|st| st.timeouts.save = limit);
+        r.ctl.fresh_show();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        let before = std::time::Instant::now();
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        service::poll_stalled();
+        if before.elapsed() < limit {
+            assert!(r.heard.said().is_empty(), "not past its limit yet");
+        }
+        std::thread::sleep((limit + ms(50)).saturating_sub(before.elapsed()));
+        service::poll_stalled();
+        assert_eq!(r.heard.said(), ["Notes folder isn't responding · text kept · ⌥⌘Z to restore"]);
+        drop(hold);
+        land(&r);
+        assert_eq!(r.heard.said().last().map(String::as_str), Some("Saved"));
+    }
+
+    /// The panel opened again before the limit (100 ms here): past it, today's line shows in the panel, and it goes as
+    /// the save lands.
+    #[test]
+    fn the_stuck_line_shows_in_an_open_panel_and_clears_when_the_save_lands() {
+        let r = rig_with(|st| st.timeouts.save = ms(100));
+        r.ctl.fresh_show();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        r.ctl.fresh_show();
+        std::thread::sleep(ms(150));
+        service::poll_stalled();
+        assert_eq!(line(&r.ctl), (Some("Notes folder isn't responding · text kept here".into()), true));
+        assert!(r.heard.said().is_empty());
+        drop(hold);
+        land(&r);
+        assert_eq!(line(&r.ctl), (Some("Saved".into()), false));
+    }
+
+    /// The save runs after the hide that let the show's app context go: the note has the context all the same, the one
+    /// the show had as the save went.
+    #[test]
+    fn a_save_that_runs_after_the_hide_keeps_the_shows_app_context() {
+        let r = rig();
+        r.ctl.fresh_show();
+        r.st.show_ctx.begin(1);
+        r.st.show_ctx.set(1, notrino_core::note::AppContext { app: "PyCharm".into(), bundle: None, window: None });
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        assert!(r.st.show_ctx.current().is_none(), "the hide let it go");
+        drop(hold);
+        land(&r);
+        let files = note_files(r._d.path());
+        assert_eq!(files.len(), 1);
+        let file = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(file.contains("app_context:") && file.contains("PyCharm"), "{file}");
+    }
+
+    /// `rig_with`, with saves that give up on the notes folder after 20 ms: only held ones, which never answer sooner.
+    fn rig_with_short_timeouts() -> Rig {
+        rig_with(|st| st.timeouts.save = ms(20))
+    }
+
+    /// A save while one is still out past its limit is refused at once: the folder isn't answering. Only the first ever
+    /// lands.
+    #[test]
+    fn a_save_while_one_is_past_its_limit_is_refused() {
+        use notrino_app::error::Cause;
+        let r = rig_with_short_timeouts();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        let (_, late) = r.ctl.compose.borrow_mut().save(&r.st, now()).expect("sent");
+        std::thread::sleep(ms(30));
+        r.ctl.edited("ab");
+        let Err(e) = r.ctl.compose.borrow_mut().save(&r.st, now()) else { panic!("not refused") };
+        assert_eq!((e.op, e.cause), (Op::SaveNote, Cause::Stalled), "{e}");
+        assert_eq!(r.ctl.compose().line(), Some("Notes folder isn't responding · text kept here"));
+        assert_eq!(r.ctl.compose().text, "ab");
+        drop(hold);
+        late.wait().unwrap();
+        assert_eq!(note_files(r._d.path()).len(), 1);
+    }
+
+    /// Pre-flight R7: a save stalls, Esc keeps the text as a dismissed draft (draft writes never wait on the notes
+    /// folder), then the save lands. The saved text never comes back as a draft: the hide's draft goes once the note has
+    /// all it holds, "Draft kept" is never said beside "Saved", and the next show is blank, with no line.
+    #[test]
+    fn a_late_save_after_a_hide_does_not_bring_the_text_back() {
+        let r = rig_with_short_timeouts();
+        r.ctl.fresh_show();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        let (seq, late) = r.ctl.compose.borrow_mut().save(&r.st, now()).expect("sent");
+        assert!(r.ctl.release("a"), "draft writes don't wait for a stalled folder");
+        r.ctl.hidden("a");
+        assert_eq!(drafts(&r.st), ["a"], "kept, in case the save fails");
+        assert!(r.heard.said().is_empty(), "nothing said yet: the save may still write it");
+        drop(hold);
+        r.ctl.late_saved(seq, "a".into(), vec![], late.wait());
+        assert!(drafts(&r.st).is_empty(), "the note has it all");
+        r.ctl.fresh_show();
+        assert_eq!(r.ctl.take_load(), None, "blank");
+        assert_eq!(r.ctl.compose().line(), None);
+        assert_eq!(r.heard.said(), ["Saved"]);
+        assert_eq!(note_files(r._d.path()).len(), 1);
+    }
+
+    /// As above, with more typed before Esc: the hide's draft holds newer text than the save writes, so it isn't the
+    /// save's to take back. "Draft kept" says so as it is kept, and it stays once the save lands.
+    #[test]
+    fn a_hide_with_newer_text_while_a_save_is_out_keeps_its_draft_and_says_so() {
+        let r = rig_with_short_timeouts();
+        r.ctl.fresh_show();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        let (seq, late) = r.ctl.compose.borrow_mut().save(&r.st, now()).expect("sent");
+        r.ctl.edited("ab");
+        assert!(r.ctl.release("ab"));
+        r.ctl.hidden("ab");
+        assert_eq!(r.heard.said(), [toast::DRAFT_KEPT]);
+        drop(hold);
+        r.ctl.late_saved(seq, "a".into(), vec![], late.wait());
+        assert_eq!(drafts(&r.st), ["ab"], "newer than the note: it stays");
+        assert_eq!(r.heard.said(), [toast::DRAFT_KEPT, "Saved"]);
+        assert_eq!(note_files(r._d.path()).len(), 1);
+        r.ctl.fresh_show();
+        assert_eq!(r.ctl.take_load(), None, "blank");
+    }
+
+    /// Nothing to save (blank text): nothing is sent, nothing said, the shell hears nothing, and any line is an error's.
+    #[test]
+    fn compose_save_error_stays_in_the_footer() {
+        let r = rig();
+        r.ctl.compose.borrow_mut().on_edit("   ", r.ml.now());
+        r.ctl.save("   ");
+        assert!(r.heard.said().is_empty() && r.heard.shell.borrow().is_empty());
+        assert!(r.ctl.compose().line().is_none() || r.ctl.compose().line_is_error());
+    }
+
+    /// The panel for a stall test: its saves on a worker of their own (`IoWorker::new`), three notes indexed, shown.
+    fn stall_rig() -> Rig {
+        let r = rig_with(|st| st.io = notrino_app::io_worker::IoWorker::new());
+        for text in ["note one", "note two", "note three"] {
+            let saved = service::save_logic(&r.st, text, None, false, &[], now() - chrono::Duration::seconds(5)).unwrap();
+            service::index_saved(&r.st, &saved.rel);
+        }
+        r.ctl.fresh_show();
+        r
+    }
+
+    /// ⌘↩ never waits for the notes folder (phase 2's stall tests, spec §1).
+    #[test]
+    fn stall_folder_panel_save_new() {
+        let r = stall_rig();
+        r.ctl.edited("a");
+        let st = &*r.st;
+        notrino_app::stall::on_window("folder_panel_save_new", || st.hold_notes_folder(), || r.ctl.save("a"));
     }
 }

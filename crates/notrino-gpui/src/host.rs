@@ -191,7 +191,7 @@ impl<P: PanelOps, U: PanelUi> Host for ShellHost<P, U> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panel::compose_ctl::tests::{current_draft, drafts, rig as compose_rig, rig_with as compose_rig_with, waits};
+    use crate::panel::compose_ctl::tests::{current_draft, drafts, note_files, rig as compose_rig, rig_with as compose_rig_with, waits};
     use crate::panel::compose_ctl::ComposeCtl;
     use crate::panel::ops::FakePanel;
     use notrino_app::panel::compose::AUTOSAVE_DELAY;
@@ -383,7 +383,9 @@ mod tests {
         fn release(&self) -> bool {
             self.ctl.release(&self.text.borrow())
         }
-        fn land_came_back(&self) {}
+        fn land_came_back(&self) {
+            self.ctl.land_came_back();
+        }
         fn flush_drafts(&self) -> usize {
             self.ctl.flush_drafts(&self.text.borrow())
         }
@@ -517,6 +519,52 @@ mod tests {
         assert!(warned.iter().all(|w| !w.contains("lost")), "{warned:?}");
         assert!(r.st.unsaved.lock().unwrap().is_empty());
         assert!(drafts(&r.st).iter().any(|t| t == "waiting"), "written");
+    }
+
+    /// ⌘↩ in the panel the host drives: the save is sent, and the panel lets go as the Shell has it for `Input::Saved`
+    /// (`release`, then the hide).
+    fn save_and_hide(host: &mut ShellHost<FakePanel, Typed>, text: &str) {
+        host.ui.fresh_show(Rect { x: 0, y: 0, w: 0, h: 0 }, Rect { x: 0, y: 0, w: 0, h: 0 });
+        host.ui.typed(text);
+        host.ui.ctl.save(text);
+        host.release();
+        host.hide();
+    }
+
+    /// Quit with a save in flight that lands within the wait (the notes folder answers 50 ms in): the note has it, and
+    /// no draft repeats it.
+    #[test]
+    fn quit_waits_for_a_save_in_flight() {
+        let r = compose_rig_with(|st| st.io = notrino_app::io_worker::IoWorker::new());
+        let (mut host, _) = host_over(r.st.clone(), Typed::new(&r.ctl));
+        let hold = r.st.io.hold();
+        save_and_hide(&mut host, "a");
+        assert_eq!(drafts(&r.st), ["a"], "kept until it lands");
+        let answer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(hold);
+        });
+        host.finish_quit();
+        answer.join().unwrap();
+        assert_eq!(note_files(r._d.path()).len(), 1);
+        assert!(drafts(&r.st).is_empty());
+    }
+
+    /// Quit with a save still out past the wait (100 ms here): Quit goes, and the draft holds the text.
+    #[test]
+    fn quit_past_the_wait_leaves_the_draft() {
+        let r = compose_rig_with(|st| {
+            st.io = notrino_app::io_worker::IoWorker::new();
+            st.timeouts.save = Duration::from_millis(100);
+        });
+        let (mut host, _) = host_over(r.st.clone(), Typed::new(&r.ctl));
+        let hold = r.st.io.hold();
+        save_and_hide(&mut host, "a");
+        host.finish_quit();
+        assert_eq!(drafts(&r.st), ["a"]);
+        assert!(note_files(r._d.path()).is_empty());
+        drop(hold);
+        r.st.io.settle();
     }
 
     /// Quit's flush tries the drafts waiting in memory once more: the drafts folder takes them, so they are written.
