@@ -756,6 +756,21 @@ pub(crate) mod tests {
         assert_eq!(evs.iter().map(|e| e["len"].as_u64()).collect::<Vec<_>>(), [Some(2)]);
     }
 
+    /// A key that turns text bold draws a frame that isn't shown first: its `typed_frame` is the next one's, and isn't lost.
+    #[gpui::test]
+    fn a_key_that_turns_text_bold_is_traced_with_the_frame_shown(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        activate(cx, true);
+        logged("text");
+        type_text(cx, "**b** c");
+        cx.run_until_parked();
+        let me = std::thread::current().id();
+        let evs: Vec<_> = trace::take_logged_by(me).iter().filter_map(|e| Some((e["ev"].as_str()?.to_string(), e["len"].as_u64()?))).collect();
+        let want: Vec<_> = (1..=7).flat_map(|n| [("text".to_string(), n), ("typed_frame".to_string(), n)]).collect();
+        assert_eq!(evs, want);
+    }
+
     #[gpui::test]
     fn with_the_trace_off_typing_lands_and_nothing_is_logged(cx: &mut TestAppContext) {
         let (view, cx, _) = panel(cx);

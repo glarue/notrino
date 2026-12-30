@@ -1,17 +1,22 @@
-//! Spelling in the editor: the app's checker behind the library's hook, asked for one paragraph an edit and never for
-//! text an input method is composing; and the editor's right-click menu, which begins with what a misspelled word may
-//! have meant.
+//! Spelling in the editor: the app's checker behind the library's hook. It is asked about one paragraph an edit, about one
+//! it is slow over once the typing pauses, and never about text an input method is composing. And the editor's right-click
+//! menu, which begins with what a misspelled word may have meant.
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
-use gpui::{App, SharedString};
+use gpui::{App, Context, Entity, SharedString, Task, WeakEntity};
 use gpui_component::input::{self, Copy, CorrectSpelling, Cut, LearnSpelling, Misspelling, Paste, Rope, SelectAll};
+use gpui_component::input::TextareaState;
 use notrino_app::spell::para::ParaCache;
 use notrino_app::spell::SpellChecker;
 
 use super::menu::Item;
 use crate::keys::{AttachPicture, IgnoreSpelling, NoKey, ToggleSpelling};
+
+/// A paragraph the checker is slow over is asked about this long after the last key, as every text in the Slint app.
+const PAUSE: Duration = Duration::from_millis(100);
 
 /// The app's checker for one editor. The `Editor` tells it what its field holds (`set_hold`); the library asks it about
 /// that through `Hook`.
@@ -22,6 +27,9 @@ pub struct Speller {
     held: RefCell<Held>,
     /// It was asked about a text it hadn't been told of, and gave no word (`check`).
     early: Cell<bool>,
+    field: RefCell<WeakEntity<TextareaState>>,
+    /// Waits for the pause, while `found` owes a paragraph.
+    waiting: RefCell<Option<Task<()>>>,
 }
 
 /// The field, as the `Editor` last read it.
@@ -41,7 +49,14 @@ impl Speller {
             on: Cell::new(on),
             held: RefCell::default(),
             early: Cell::new(false),
+            field: RefCell::new(WeakEntity::new_invalid()),
+            waiting: RefCell::default(),
         })
+    }
+
+    /// The library asks about `field` through a `Hook` over this.
+    pub fn set_field(&self, field: &Entity<TextareaState>) {
+        self.field.replace(field.downgrade());
     }
 
     /// False over `NoSpell`: then the app offers no spelling, in the menu or in the settings.
@@ -91,6 +106,38 @@ impl Speller {
         self.found.borrow_mut().check(text, held.composing.clone(), &*self.checker)
     }
 
+    /// The library asks for a text's misspelled words once and keeps the answer. Given its checker anew, it asks again.
+    pub fn ask_again(self: &Rc<Self>, f: &mut TextareaState, cx: &mut Context<TextareaState>) {
+        f.set_spell_checker(Some(Rc::new(Hook(self.clone()))), cx);
+    }
+
+    /// While a paragraph is owed, has it asked about `PAUSE` from now, and the library ask again then. Otherwise nothing
+    /// waits. It asks about the text and what is composed in it as `set_hold` last had them, both of one moment, so a
+    /// composed word isn't asked whenever this comes.
+    fn wait(self: &Rc<Self>, cx: &App) {
+        let owes = self.is_on() && self.found.borrow().owes();
+        let task = owes.then(|| {
+            let me = Rc::downgrade(self);
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(PAUSE).await;
+                let Some(me) = me.upgrade() else { return };
+                {
+                    let held = me.held.borrow();
+                    me.found.borrow_mut().settle(&held.text.to_string(), held.composing.clone(), &*me.checker);
+                }
+                let field = me.field.borrow().clone();
+                let _ = field.update(cx, |f, cx| me.ask_again(f, cx));
+            })
+        });
+        self.waiting.replace(task);
+    }
+
+    /// Another text comes in: what is owed for the last one is dropped, and the new one is asked about at once.
+    pub fn start_over(&self) {
+        self.waiting.take();
+        self.found.borrow_mut().start_over();
+    }
+
     /// `word` isn't marked any more, for the rest of this session.
     pub fn ignore(&self, word: &str) {
         self.checker.ignore(word);
@@ -107,6 +154,11 @@ impl Speller {
         }
     }
 
+    #[cfg(test)]
+    fn waits(&self) -> bool {
+        self.waiting.borrow().is_some()
+    }
+
     /// How many times the checker was asked for a text's words.
     pub fn asked(&self) -> usize {
         self.found.borrow().asked()
@@ -120,8 +172,10 @@ const MAX_GUESSES: usize = 5;
 pub struct Hook(pub Rc<Speller>);
 
 impl input::SpellChecker for Hook {
-    fn misspelled_words(&self, text: &str, _: &App) -> Vec<Range<usize>> {
-        self.0.check(text)
+    fn misspelled_words(&self, text: &str, cx: &App) -> Vec<Range<usize>> {
+        let words = self.0.check(text);
+        self.0.wait(cx);
+        words
     }
 
     fn guesses(&self, word: &str, _: &App) -> Vec<SharedString> {
@@ -165,11 +219,9 @@ pub fn menu_items(word: Option<&Misspelling>, speller: &Speller, can_attach: boo
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
-    use gpui::{div, point, prelude::*, px, Action, Context, Entity, EntityInputHandler as _, Modifiers, MouseButton, TestAppContext};
-    use gpui::{VisualTestContext, Window};
-    use gpui_component::input::TextareaState;
+    use gpui::{div, point, prelude::*, px, Action, EntityInputHandler as _, Modifiers, MouseButton};
+    use gpui::{TestAppContext, VisualTestContext, Window};
     use notrino_app::spell::none::NoSpell;
     use notrino_core::Settings;
 
@@ -190,11 +242,15 @@ pub(crate) mod tests {
         ignored: Vec<String>,
     }
 
-    /// Flags every "teh" until it is ignored or learned, and has seven guesses for it.
+    /// Flags every "teh" until it is ignored or learned, has seven guesses for it, and says it took a millisecond over
+    /// each. "hte" is another it doesn't know.
     #[derive(Clone, Default)]
     pub(crate) struct Fake(pub(crate) Arc<Mutex<Heard>>);
 
     const GUESSES: [&str; 7] = ["the", "tech", "ten", "tea", "eh", "meh", "teeth"];
+
+    /// A paragraph the `Fake` takes 3 ms over.
+    const SLOW: &str = "teh b teh c teh d ";
 
     impl SpellChecker for Fake {
         fn misspelled(&self, text: &str) -> Vec<Range<usize>> {
@@ -203,7 +259,14 @@ pub(crate) mod tests {
             if heard.learned.iter().chain(&heard.ignored).any(|w| w == "teh") {
                 return Vec::new();
             }
-            text.match_indices("teh").map(|(i, w)| i..i + w.len()).collect()
+            let mut words: Vec<_> = ["teh", "hte"].iter().flat_map(|w| text.match_indices(w)).map(|(i, w)| i..i + w.len()).collect();
+            words.sort_by_key(|w| w.start);
+            words
+        }
+        fn misspelled_timed(&self, text: &str) -> (Vec<Range<usize>>, Duration) {
+            let words = self.misspelled(text);
+            let took = Duration::from_millis(words.len() as u64);
+            (words, took)
         }
         fn guesses(&self, text: &str, word: Range<usize>) -> Vec<String> {
             if &text[word] == "teh" { GUESSES.map(str::to_string).to_vec() } else { Vec::new() }
@@ -291,8 +354,7 @@ pub(crate) mod tests {
         fn right_click(&mut self, range: Range<usize>, past: f32) -> Vec<Option<String>> {
             let at = self.field.read_with(self.cx, |f, _| f.range_to_bounds(&range)).expect("drawn").center();
             right_click(self.cx, at + point(px(past), px(0.)));
-            self.with(|e, window, cx| e.focus(window, cx));
-            self.editor.read_with(self.cx, |e, cx| labels(&e.menu(cx)))
+            self.with(|e, _, cx| labels(&e.menu(cx)))
         }
 
         /// Whether the menu on `range` is a misspelled word's.
@@ -469,6 +531,124 @@ pub(crate) mod tests {
         }
     }
 
+    /// The text can change under an open menu (Windows keeps running the app's tasks). The guess is for the word the menu
+    /// was opened on.
+    #[gpui::test]
+    fn a_guess_does_nothing_once_another_word_stands_there(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        for (now, picked) in [("hte is ok", "hte is ok"), ("x teh is ok", "x teh is ok"), ("", ""), ("teh is not", "the is not")] {
+            r.load("teh is ok");
+            r.right_click(0..3, 0.);
+            r.with(|e, window, cx| e.load(now, window, cx));
+            r.act(CorrectSpelling { replacement: "the".into() });
+            assert_eq!(r.text(), picked);
+        }
+    }
+
+    // --- a paragraph the checker is slow over
+
+    /// No timer is left to fire: the app would sleep until something comes in.
+    fn nothing_scheduled(cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        !cx.dispatcher.scheduler().has_pending_tasks()
+    }
+
+    fn pause(cx: &mut VisualTestContext, ms: u64) {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_slow_paragraph_is_asked_once_the_typing_pauses_and_a_fast_one_at_each_key(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.load(SLOW);
+        assert_eq!(r.speller.asked(), 1, "loaded, at once");
+        assert!(nothing_scheduled(r.cx));
+        for _ in 0..10 {
+            type_text(r.cx, "x");
+            pause(r.cx, 90);
+        }
+        assert_eq!(r.speller.asked(), 1, "ten keys, none 100 ms after the last");
+        assert!(r.speller.waits());
+        pause(r.cx, 10);
+        assert_eq!((r.speller.asked(), r.fake.last()), (2, format!("{SLOW}xxxxxxxxxx")));
+        assert!(!r.speller.waits() && nothing_scheduled(r.cx), "nothing owed, no timer");
+        r.load("teh ");
+        let asked = r.speller.asked();
+        type_text(r.cx, "0123456789");
+        assert_eq!(r.speller.asked(), asked + 10);
+        assert!(nothing_scheduled(r.cx));
+    }
+
+    /// The words it has stay marked where they are, and a new one is after the pause.
+    #[gpui::test]
+    fn a_slow_paragraphs_words_stay_marked_while_typing(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.load(&format!(", {SLOW}"));
+        r.select(0..0);
+        type_text(r.cx, "teh é");
+        let at = "teh é, ".len();
+        assert!(!r.flagged(0..3), "not asked yet");
+        assert!(r.flagged(at..at + 3) && r.flagged(at + 12..at + 15));
+        assert_eq!(r.speller.asked(), 1);
+        pause(r.cx, 100);
+        assert_eq!(r.speller.asked(), 2);
+        assert!(r.flagged(0..3) && r.flagged(at..at + 3), "the library has asked again, with no edit");
+    }
+
+    /// The timer may fire at any time: what is composed then is not asked, and is once it is committed.
+    #[gpui::test]
+    fn text_composed_in_a_slow_paragraph_is_never_asked(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.load(SLOW);
+        type_text(r.cx, "x ");
+        pause(r.cx, 50);
+        mark_text(r.cx, &r.field, "zug");
+        assert!(!r.speller.waits(), "nothing to ask while it lasts");
+        pause(r.cx, 1000);
+        assert_eq!((r.speller.asked(), nothing_scheduled(r.cx)), (1, true));
+        commit_text(r.cx, &r.field, "zug");
+        assert_eq!(r.speller.asked(), 1);
+        pause(r.cx, 100);
+        assert_eq!((r.speller.asked(), r.fake.last()), (2, format!("{SLOW}x zug")));
+        // Owed on one line, composed on another, in the update the timer finds.
+        r.load(&format!("{SLOW}\n"));
+        r.select(0..0);
+        type_text(r.cx, "a ");
+        r.select(SLOW.len() + 3..SLOW.len() + 3);
+        mark_text(r.cx, &r.field, "zugz");
+        pause(r.cx, 100);
+        assert_eq!(r.fake.last(), format!("a {SLOW}"));
+        assert!(!r.fake.saw("zugz"));
+    }
+
+    #[gpui::test]
+    fn what_is_owed_goes_with_the_text(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        let owe = |r: &mut Rig| {
+            r.load(SLOW);
+            type_text(r.cx, "x");
+            assert!(r.speller.waits());
+            r.speller.asked()
+        };
+        // GPUI's timer outlives the task that waited for it, and wakes nothing.
+        let still = |r: &mut Rig, asked: usize| {
+            assert!(!r.speller.waits());
+            pause(r.cx, 1000);
+            assert_eq!((r.speller.asked(), nothing_scheduled(r.cx)), (asked, true));
+        };
+        let asked = owe(&mut r);
+        r.with(|e, window, cx| e.clear(window, cx));
+        still(&mut r, asked); // as a hide does
+        // Another text is asked at once, slow or not, though it looks like an edit of the last.
+        let asked = owe(&mut r);
+        r.load(&format!("{SLOW}xy"));
+        still(&mut r, asked + 1);
+        let asked = owe(&mut r);
+        r.with(|e, _, cx| e.set_spelling(false, cx));
+        still(&mut r, asked);
+    }
+
     #[gpui::test]
     fn ignore_stops_marking_the_word_and_learn_reaches_the_checker(cx: &mut TestAppContext) {
         let mut r = rig(cx);
@@ -497,7 +677,11 @@ pub(crate) mod tests {
         assert_eq!(r.right_click(13..16, 0.)[..8], word, "on the second line");
         assert_eq!(r.right_click(4..8, 0.)[0].as_deref(), Some("Cut"), "on another word");
         assert_eq!(r.right_click(13..16, 100.)[0].as_deref(), Some("Cut"), "in the space after the line");
-        // The click leaves the keyboard in the field, where it was made.
+        // The click brings the keyboard to the field, where it was made, and the menu leaves it there.
+        r.cx.update(|window, cx| window.blur(cx));
+        type_text(r.cx, "?");
+        assert_eq!(r.text(), "teh fine\nand teh");
+        r.right_click(13..16, 100.);
         type_text(r.cx, "!");
         assert_eq!(r.text(), "teh fine\nand teh!");
         // With a selection the click keeps it, and the word is still the one clicked.
@@ -582,9 +766,7 @@ pub(crate) mod tests {
         let field = editor.read_with(cx, |e, _| e.field().clone());
         let at = field.read_with(cx, |f, _| f.range_to_bounds(&(0..3))).expect("drawn").center();
         right_click(cx, at);
-        cx.update(|window, cx| editor.update(cx, |e, cx| e.focus(window, cx)));
-        cx.run_until_parked();
-        editor.read_with(cx, |e, cx| labels(&e.menu(cx)))
+        cx.update(|_, cx| editor.update(cx, |e, cx| labels(&e.menu(cx))))
     }
 
     #[gpui::test]

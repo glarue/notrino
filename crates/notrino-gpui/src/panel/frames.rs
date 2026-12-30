@@ -1,7 +1,8 @@
 //! The trace's events from the panel's view (the log contract in `notrino_app::trace`): `focused` once per show, when
 //! the window is active and the field has GPUI's focus; `frame`, the first frame painted after it; `text` on each
 //! edit; `typed_frame`, the first frame painted after one. The frames come from a zero-sized canvas the view paints
-//! last: its paint arms a `cx.defer`, which runs at the end of the update that draws and presents that frame.
+//! last: its paint arms a `cx.defer`, which runs at the end of the update that draws and presents that frame. A frame
+//! drawn only to measure (`unshown`) counts for none of them.
 //!
 //! Nothing here is computed while the trace is off (`on`).
 use std::cell::Cell;
@@ -28,6 +29,17 @@ thread_local! {
 #[cfg(test)]
 pub fn force(on: Option<bool>) {
     FORCED.set(on);
+}
+
+thread_local! {
+    static UNSHOWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Draws a frame with `draw` that isn't presented: another is painted before anything of it shows.
+pub fn unshown(draw: impl FnOnce()) {
+    UNSHOWN.set(true);
+    draw();
+    UNSHOWN.set(false);
 }
 
 /// One view's frame events.
@@ -68,7 +80,7 @@ impl Frames {
 
     /// A frame is being painted: the armed events are logged once the update that draws it ends.
     pub fn painted(&self, cx: &mut App) {
-        if !on() {
+        if !on() || UNSHOWN.get() {
             return;
         }
         let frame = self.await_frame.replace(false);
@@ -101,5 +113,20 @@ mod tests {
         assert!(trace::take_logged_by(me).is_empty());
         force(None);
         assert!(frames.focused(), "on again: this show's `focused` was still to come");
+    }
+
+    #[gpui::test]
+    fn a_frame_that_isnt_shown_leaves_the_events_to_the_next(cx: &mut gpui::TestAppContext) {
+        let me = std::thread::current().id();
+        trace::take_logged_by(me);
+        let frames = Frames::default();
+        frames.edited("ab");
+        let logged = |cx: &mut gpui::TestAppContext, paint: &dyn Fn(&mut App)| {
+            cx.update(|cx| paint(cx));
+            trace::take_logged_by(me).iter().filter(|e| e["ev"] == "typed_frame").count()
+        };
+        assert_eq!(logged(cx, &|cx| unshown(|| frames.painted(cx))), 0);
+        assert_eq!(logged(cx, &|cx| frames.painted(cx)), 1);
+        assert_eq!(logged(cx, &|cx| frames.painted(cx)), 0);
     }
 }

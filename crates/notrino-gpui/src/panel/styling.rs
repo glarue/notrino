@@ -1,6 +1,7 @@
 //! Markdown styled as it is typed: the text stays as it is, its marks dimmed. `Look::Plain` styles nothing; the hand
 //! check decides which of the two stays.
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{px, FontStyle, FontWeight, HighlightStyle, StrikethroughStyle};
 use gpui_component::input::TextDecoration;
@@ -29,16 +30,36 @@ fn look_named(name: Option<&str>) -> Look {
     }
 }
 
+/// Bytes of a line that are drawn one way. The stretches of a line are in order and don't overlap: the library joins
+/// styles that do, but in no order, so two that set the same thing would take turns.
+struct Stretch {
+    range: Range<usize>,
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    code: bool,
+    /// None: the text's own.
+    ink: Option<Ink>,
+}
+
+#[derive(Clone, Copy)]
+enum Ink {
+    Link,
+    /// Its hue (`tag_hue`).
+    Tag(usize),
+    Marker,
+}
+
 /// Makes a text's styles, line by line. A line's are remembered by its text: an edit makes one line's.
 pub struct Styler {
-    spans: LineCache<Vec<StyleSpan>>,
+    lines: LineCache<Rc<[Stretch]>>,
     /// The tag colors, and the palette they were made for: they take a search each.
     tags: Option<(Tokens, TagColors)>,
 }
 
 impl Default for Styler {
     fn default() -> Self {
-        Styler { spans: LineCache::new(512), tags: None }
+        Styler { lines: LineCache::new(512), tags: None }
     }
 }
 
@@ -53,7 +74,7 @@ impl Styler {
         };
         let held = hold.map(|h| lines_of(text, &h));
         let blocks = md::code_blocks(text, false);
-        self.spans.fit(text.split('\n').count());
+        self.lines.fit(text.split('\n').count());
         let mut out = Vec::new();
         let mut next = 0;
         for s in text.split('\n') {
@@ -65,53 +86,65 @@ impl Styler {
             if s.is_empty() || code || held.as_ref().is_some_and(touches) {
                 continue;
             }
-            let spans = self.spans.get_or(s, md::style_spans_line);
-            flatten(&spans, |range, styles| {
-                let style = styles.iter().fold(HighlightStyle::default(), |all, span| {
-                    all.highlight(drawn(span.style, &s[span.range.clone()], k, &tags))
-                });
-                out.push(TextDecoration::new(line.start + range.start..line.start + range.end, style));
-            });
+            for stretch in self.lines.get_or(s, stretches).iter() {
+                let range = line.start + stretch.range.start..line.start + stretch.range.end;
+                out.push(TextDecoration::new(range, drawn(stretch, k, &tags)));
+            }
         }
         out
     }
 
     /// How many lines' styles were made.
     pub fn made(&self) -> usize {
-        self.spans.made()
+        self.lines.made()
     }
 }
 
-/// Calls `f` for each stretch of a line with the same styles, the inner one last: what it sets wins. The library joins
-/// styles that overlap itself, but in no order: two that set the same thing would take turns.
-fn flatten(spans: &[StyleSpan], mut f: impl FnMut(Range<usize>, &[&StyleSpan])) {
+/// The styles of `line`, flat. Where one lies in another both apply, and the inner one's color wins.
+fn stretches(line: &str) -> Rc<[Stretch]> {
+    let spans = md::style_spans_line(line);
     let mut ends: Vec<usize> = spans.iter().flat_map(|s| [s.range.start, s.range.end]).collect();
     ends.sort_unstable();
     ends.dedup();
+    // The spans over the place read, the wider first, as they come.
+    let mut over: Vec<&StyleSpan> = Vec::new();
+    let mut spans = spans.iter().peekable();
+    let mut out = Vec::new();
     for w in ends.windows(2) {
-        // The spans are sorted, the wider first.
-        let over: Vec<&StyleSpan> = spans.iter().filter(|s| s.range.start <= w[0] && w[1] <= s.range.end).collect();
-        if !over.is_empty() {
-            f(w[0]..w[1], &over);
+        over.retain(|s| s.range.end > w[0]);
+        while let Some(s) = spans.next_if(|s| s.range.start <= w[0]) {
+            over.push(s);
         }
+        if over.is_empty() {
+            continue;
+        }
+        let has = |style| over.iter().any(|s| s.style == style);
+        let ink = over.iter().rev().find_map(|s| match s.style {
+            Style::Link => Some(Ink::Link),
+            Style::Tag => Some(Ink::Tag(tag_hue(&line[s.range.clone()]))),
+            Style::Marker => Some(Ink::Marker),
+            _ => None,
+        });
+        let (bold, italic, strike, code) = (has(Style::Bold), has(Style::Italic), has(Style::Strike), has(Style::Code));
+        out.push(Stretch { range: w[0]..w[1], bold, italic, strike, code, ink });
     }
+    out.into()
 }
 
-/// How `style` is drawn; `text` is what has it.
-fn drawn(style: Style, text: &str, k: &Tokens, tags: &TagColors) -> HighlightStyle {
-    let ink = |c| HighlightStyle { color: Some(color(c)), ..Default::default() };
-    match style {
-        Style::Bold => HighlightStyle { font_weight: Some(FontWeight::BOLD), ..Default::default() },
-        Style::Italic => HighlightStyle { font_style: Some(FontStyle::Italic), ..Default::default() },
-        Style::Strike => HighlightStyle {
-            strikethrough: Some(StrikethroughStyle { thickness: px(1.), color: None }),
-            ..Default::default()
-        },
-        // As a code block's in the browse window.
-        Style::Code => HighlightStyle { background_color: Some(color(k.row_hover)), ..Default::default() },
-        Style::Link => ink(k.blue),
-        Style::Tag => ink(tags.text[tag_hue(text)]),
-        Style::Marker => ink(k.dim),
+fn drawn(s: &Stretch, k: &Tokens, tags: &TagColors) -> HighlightStyle {
+    let ink = s.ink.map(|ink| match ink {
+        Ink::Link => k.blue,
+        Ink::Tag(hue) => tags.text[hue],
+        Ink::Marker => k.dim,
+    });
+    HighlightStyle {
+        color: ink.map(color),
+        font_weight: s.bold.then_some(FontWeight::BOLD),
+        font_style: s.italic.then_some(FontStyle::Italic),
+        // As behind a code block in the browse window.
+        background_color: s.code.then(|| color(k.row_hover)),
+        strikethrough: s.strike.then_some(StrikethroughStyle { thickness: px(1.), color: None }),
+        ..Default::default()
     }
 }
 
@@ -255,8 +288,7 @@ mod tests {
         assert_eq!(style("](x)"), ink(k.dim));
     }
 
-    /// The library joins overlapping styles in no order of its own: where two set the same thing, each character must
-    /// have one style, the inner one's.
+    /// See `Stretch`.
     #[gpui::test]
     fn no_two_styles_overlap_and_the_inner_one_wins(cx: &mut TestAppContext) {
         let (editor, cx) = rig(cx);
@@ -334,6 +366,25 @@ mod tests {
         assert!(!all_new(cx));
         press(cx, "escape");
         assert!(all_new(cx), "canceled, too");
+    }
+
+    /// The library stretches a style over what replaces the text it is in: here every one, over all of it.
+    #[gpui::test]
+    fn a_text_replaced_by_the_same_text_keeps_its_styles(cx: &mut TestAppContext) {
+        let (editor, cx) = rig(cx);
+        let text = "plain **b** plain";
+        load(&editor, cx, text);
+        let was = drawn(&editor, cx);
+        assert_eq!(was.len(), 3);
+        for stroke in ["a", "c", "v"] {
+            press(cx, &format!("secondary-{stroke}"));
+        }
+        assert_eq!((editor.read_with(cx, |e, cx| e.text(cx)).as_str(), drawn(&editor, cx)), (text, was.clone()), "pasted");
+        load(&editor, cx, text);
+        assert_eq!(drawn(&editor, cx), was, "loaded");
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.replace(0..text.len(), text, window, cx)));
+        cx.run_until_parked();
+        assert_eq!(drawn(&editor, cx), was, "put in by the editor");
     }
 
     /// A composition takes the styles of what it replaces with it. When it is taken back the text is as it was, and so

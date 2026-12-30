@@ -29,6 +29,8 @@ can't reach your notes, your settings or your Recycle Bin, and the script remove
   powershell -ExecutionPolicy Bypass -File handcheck.ps1 -Exe .\notrino-gpui.exe -Behavior always_on_top
   ```
   With `hide_on_click_away`, clicking away from the panel hides it; try that with text typed in the field.
+- **Markdown:** `-Look plain` starts with the text as typed, `-Look styled` (the default) with bold, code and tags shown;
+  Ctrl+Alt+Shift+M flips between the two.
 - `-Keep` leaves the sandbox (notes, settings, trace, output) and prints its folder; delete the folder when you're done.
   `-Notes 500` seeds fewer notes.
 

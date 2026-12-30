@@ -15,6 +15,7 @@ use gpui_component::input::{Paste, Redo, SelectAll, Undo};
 use gpui_component::Size;
 use notrino_app::panel::textkeys::{indent_item, row_span};
 
+use super::frames;
 use super::menu;
 use super::spelling::{self, Hook, Speller};
 use super::styling::{self, Look, Styler};
@@ -62,10 +63,13 @@ pub struct Editor {
     speller: Rc<Speller>,
     styler: Styler,
     md_look: Look,
-    /// The text has changed since the styles were set: they moved with it, and those of what went are gone.
+    /// The text has changed since the styles were set, or was replaced by the same: they moved with it, those of what
+    /// went are gone, and what replaced a styled text has its styles.
     unstyled: bool,
     /// Where the right button was last pressed, in the window.
     right_click: Point<Pixels>,
+    /// The misspelled word the menu was last opened on, and where it was.
+    offered: Option<(Range<usize>, SharedString)>,
     height: Pixels,
     /// What `content_h` answers, whatever the text.
     #[cfg(test)]
@@ -94,10 +98,14 @@ impl Editor {
                 .placeholder(placeholder)
                 .spell_checker(hook)
         });
+        speller.set_field(&field);
         let _subscriptions = [
             cx.observe_in(&field, window, |this, _, window, cx| this.note(window, cx)),
             cx.subscribe_in(&field, window, |this, _, ev: &InputEvent, window, cx| match ev {
-                InputEvent::Change => this.note(window, cx),
+                InputEvent::Change => {
+                    this.unstyled = true;
+                    this.note(window, cx);
+                }
                 InputEvent::Focus => cx.emit(EditorEvent::Focused),
                 InputEvent::Blur => cx.emit(EditorEvent::Blurred),
                 InputEvent::PressEnter { .. } => {}
@@ -116,6 +124,7 @@ impl Editor {
             md_look: styling::look_at_launch(),
             unstyled: false,
             right_click: Point::default(),
+            offered: None,
             height: px((FONT_PX * LINE_HEIGHT).round() + 2. * INSET_Y),
             #[cfg(test)]
             pinned_h: None,
@@ -131,7 +140,7 @@ impl Editor {
                 text.offset_utf16_to_offset(marked.start)..text.offset_utf16_to_offset(marked.end)
             });
             if self.speller.set_hold(&text, marked.clone()) {
-                ask_again(f, &self.speller, cx);
+                self.speller.ask_again(f, cx);
             }
             let Some(marked) = marked else {
                 return Seen { marked: None, text, selection: f.selected_range(), caret: f.cursor() };
@@ -190,7 +199,7 @@ impl Editor {
         if rewraps {
             let me = cx.weak_entity();
             window.defer(cx, move |window, cx| {
-                window.draw(cx).clear(cx);
+                frames::unshown(|| window.draw(cx).clear(cx));
                 if reveal {
                     let _ = me.update(cx, |e, cx| e.reveal_caret(cx));
                 }
@@ -212,7 +221,7 @@ impl Editor {
     pub fn set_spelling(&mut self, on: bool, cx: &mut Context<Self>) {
         if self.speller.is_on() != on {
             self.speller.set_on(on);
-            self.field.update(cx, |f, cx| ask_again(f, &self.speller, cx));
+            self.field.update(cx, |f, cx| self.speller.ask_again(f, cx));
         }
     }
 
@@ -268,12 +277,14 @@ impl Editor {
     /// `text`, with the caret at its end and nothing to undo.
     pub fn load(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let end = text.len();
+        self.speller.start_over();
         self.field.update(cx, |f, cx| {
             f.set_value(text.to_string(), window, cx);
             f.set_selected_range(end..end, cx);
         });
         self.reveal_caret(cx);
         let moved = self.look(window, cx);
+        self.unstyled = true;
         self.told = self.seen.text.clone();
         if moved {
             cx.emit(EditorEvent::Moved);
@@ -518,9 +529,11 @@ impl Editor {
         }
     }
 
-    /// The editor's right-click menu, as the field's last right-click opens it.
-    pub fn menu(&self, cx: &App) -> Vec<menu::Item> {
-        spelling::menu_items(self.word_clicked(cx).as_ref(), &self.speller, false)
+    /// The menu for the field's last right-click.
+    pub fn menu(&mut self, cx: &App) -> Vec<menu::Item> {
+        let word = self.word_clicked(cx);
+        self.offered = word.as_ref().map(|w| (w.range.clone(), w.word.clone()));
+        spelling::menu_items(word.as_ref(), &self.speller, false)
     }
 
     /// The misspelled word the last right-click was on. The library also takes a click in the space after a line for one
@@ -534,12 +547,16 @@ impl Editor {
         (at.size.height > line || at.contains(&self.right_click)).then_some(word)
     }
 
-    /// The misspelled word the menu was opened on, for what was picked there; without a menu, the one at the caret.
-    fn word_meant(&self, cx: &App) -> Option<(Range<usize>, String)> {
+    /// The misspelled word the menu was opened on, for what was picked there: none once other text stands in its place,
+    /// which can come in under an open menu. Without a menu, the one at the caret.
+    fn word_meant(&self, cx: &App) -> Option<(Range<usize>, SharedString)> {
         let text = self.text(cx);
-        let at = self.field.read(cx).context_menu_offset().unwrap_or(self.caret(cx));
-        let word = self.speller.check(&text).into_iter().find(|w| w.start <= at && at <= w.end)?;
-        Some((word.clone(), text[word].to_string()))
+        if let Some((at, word)) = self.offered.clone() {
+            return (text.get(at.clone()) == Some(&*word)).then_some((at, word));
+        }
+        let caret = self.caret(cx);
+        let word = self.speller.check(&text).into_iter().find(|w| w.start <= caret && caret <= w.end)?;
+        Some((word.clone(), text[word].to_string().into()))
     }
 
     /// A guess was picked. The library's own replaces what is being composed, and its undo leaves the word selected.
@@ -559,7 +576,7 @@ impl Editor {
         }
         if let Some((_, word)) = self.word_meant(cx) {
             self.speller.ignore(&word);
-            self.field.update(cx, |f, cx| ask_again(f, &self.speller, cx));
+            self.field.update(cx, |f, cx| self.speller.ask_again(f, cx));
         }
     }
 
@@ -588,11 +605,6 @@ impl Editor {
 /// is between two of these.
 fn end_undo_step(f: &mut TextareaState, cx: &mut Context<TextareaState>) {
     f.set_selected_range_with_direction(f.selected_range(), f.is_selection_reversed(), cx);
-}
-
-/// The library asks for a text's misspelled words once and keeps the answer. Given its checker anew, it asks again.
-fn ask_again(f: &mut TextareaState, speller: &Rc<Speller>, cx: &mut Context<TextareaState>) {
-    f.set_spell_checker(Some(Rc::new(Hook(speller.clone()))), cx);
 }
 
 impl Render for Editor {
@@ -642,7 +654,7 @@ impl Render for Editor {
                         // name it by its placeholder.
                         .aria_label("")
                         .context_menu(move |menu, _, cx| match me.upgrade() {
-                            Some(editor) => menu::build(editor.read(cx).menu(cx), menu),
+                            Some(editor) => menu::build(editor.update(cx, |e, cx| e.menu(cx)), menu),
                             None => menu,
                         })
                         .font_family(cx.global::<Fonts>().ui.clone())
@@ -1040,9 +1052,8 @@ mod tests {
             // As the menu does, with the word clicked.
             let there = r.field.read_with(r.cx, |f, _| f.range_to_bounds(&(word..word))).expect("drawn").center();
             crate::panel::spelling::tests::right_click(r.cx, there);
-            r.with(|e, window, cx| e.focus(window, cx));
             if r.get(|e, _| e.is_composing()) {
-                assert_eq!(menu::labels(&r.get(|e, cx| e.menu(cx)))[0].as_deref(), Some("Cut"), "no guess to pick");
+                assert_eq!(menu::labels(&r.with(|e, _, cx| e.menu(cx)))[0].as_deref(), Some("Cut"), "no guess to pick");
             }
             // An input method selects the part it is converting.
             r.cx.update(|window, cx| {

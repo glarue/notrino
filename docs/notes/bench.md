@@ -33,10 +33,13 @@ anything else is left alone, and the script says so.
 ### macOS
 ```zsh
 scripts/handcheck.sh [slint|gpui] [--keep] [--behavior normal|hide_on_click_away|always_on_top]
+    [--look plain|styled] [--opacity 50..100]
 ```
 `--behavior` sets the sandbox settings' `window_behavior` (default `normal`, the template's). The sandbox guard refuses
 `hide_on_click_away` (a focus blip would hide the panel and commit a waiting delete) unless the app's env has
 `NOTRINO_SANDBOX_HANDCHECK=1`, which only the two hand-check launchers set; the smoke run and the bench run never do.
+`--look` is how the GPUI app shows Markdown at first (default `styled`; ⌃⌥⌘M flips it), and `--opacity` the panel's
+opacity in percent (default 100; below it the card is see-through, over a blur).
 
 It builds the bench build, makes a sandbox with 2000 seeded notes, launches the app and prints
 `Press Ctrl+Opt+Cmd+J to open the panel. Quit Nōtrino from its menu-bar icon to finish.` When the app quits, the
@@ -51,7 +54,8 @@ cargo build -p notrino-gpui --release --features bench
 cargo build -p notrino-bench --release
 Copy-Item scripts\handcheck.ps1 target\release\
 powershell -ExecutionPolicy Bypass -File target\release\handcheck.ps1 -Exe target\release\notrino-gpui.exe `
-    [-Notes 2000] [-Keep] [-Behavior normal|hide_on_click_away|always_on_top] [-Bench [-Rounds 3] [-Cycles 20]]
+    [-Notes 2000] [-Keep] [-Behavior normal|hide_on_click_away|always_on_top] `
+    [-Look styled|plain] [-Bench [-Rounds 3] [-Cycles 20]]
 ```
 CI uploads the same files as the `notrino-gpui-win` artifact, with `docs/notes/handcheck-windows.md` (the steps for the
 person running it).
