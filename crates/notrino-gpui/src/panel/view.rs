@@ -830,7 +830,7 @@ impl Render for PanelView {
 pub(crate) mod tests {
     use super::*;
     use crate::dispatch::run_deferred;
-    use crate::panel::compose_ctl::tests::{current_draft, drafts, hooks, note_files, Heard, Held, NoScreen, Shades, DISCARDED, PROMPT};
+    use crate::panel::compose_ctl::tests::{current_draft, drafts, hooks, note_files, untouched, Heard, Held, NoScreen, Shades, DISCARDED, PROMPT};
     use crate::panel::compose_ctl::{Hooks, SaveHooks};
     use crate::panel::ops::FakePanel;
     use crate::panel::popup::HINT;
@@ -859,7 +859,7 @@ pub(crate) mod tests {
         let root = dir.path().join("notes");
         std::fs::create_dir(&root).expect("a notes folder");
         let mut st = AppState::open(Settings { root, ..settings }).expect("the app state");
-        st.capturer = Arc::new(NoScreen);
+        st.capturer = NoScreen::watched();
         f(&mut st);
         let (st, redraw, heard) = (Arc::new(st), Redraw::default(), Rc::new(Heard::default()));
         let hooks = Hooks { redraw: redraw.hook(), ..hooks(&heard) };
@@ -925,12 +925,14 @@ pub(crate) mod tests {
         cx.run_until_parked();
     }
 
-    /// Whatever the last change still has to do to the window, done.
+    /// Whatever the last change still has to do to the window, done. The test fails here if anything reached the
+    /// platform's screen (`untouched`).
     fn settle(cx: &mut VisualTestContext) {
         cx.run_until_parked();
         next_frame(cx);
         run_deferred();
         cx.run_until_parked();
+        untouched();
     }
 
     fn field(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Entity<TextareaState> {
@@ -3606,5 +3608,27 @@ pub(crate) mod tests {
         assert!(shots.asked.borrow().is_empty(), "no capture");
         assert!(ctl(&view, cx).compose().shot.is_none());
         assert_eq!(field_text(cx), "", "nor a letter");
+    }
+
+    /// Off the Mac neither the screenshot shortcut nor auto-screenshot (`screenshot_default`, set in the settings file)
+    /// starts a capture, nor does a show take the screen: no line says screenshots aren't supported here.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn off_the_mac_the_screenshot_shortcut_and_auto_screenshot_start_none(cx: &mut TestAppContext) {
+        use crate::panel::compose_ctl::tests::ShowJobs;
+        let (view, cx, _) = panel(cx);
+        let (st, ctl) = (state(&view, cx), ctl(&view, cx));
+        st.settings.set(Settings { screenshot_default: true, ..st.settings.get() });
+        let shots = shots_of(&view, cx, Shades::new(Duration::ZERO));
+        let show_jobs = ShowJobs::on(&ctl, Arc::new(Shades::new(Duration::ZERO)));
+        show(&view, cx);
+        assert!(ctl.compose().auto_shot, "on, as the settings have it");
+        ctl.shown(Some(42));
+        assert_eq!(show_jobs.run(), 1, "the app's lookup alone");
+        assert!(!ctl.request_shot(), "the screenshot shortcut");
+        settle(cx);
+        assert!(shots.asked.borrow().is_empty(), "no capture");
+        assert!(st.shots.take(Duration::ZERO).is_none(), "the screen untaken");
+        assert_eq!(ctl.compose().line(), None, "no line");
     }
 }

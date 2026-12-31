@@ -71,7 +71,8 @@ pub fn shot_chip(view: &PanelView, cx: &mut Context<PanelView>) -> impl IntoElem
             .border_1()
             .border_color(color(k.hairline))
             .overflow_hidden()
-            .child(img(ImageSource::Render(image)).w(px(w)).h(px(h)).object_fit(ObjectFit::Fill))
+            // Rounded itself: GPUI clips to a rectangle, and its corners would show past the hairline's.
+            .child(img(ImageSource::Render(image)).w(px(w)).h(px(h)).rounded(px(3.)).object_fit(ObjectFit::Fill))
     });
     let buttons = div()
         .flex_none()

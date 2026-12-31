@@ -354,6 +354,10 @@ impl PanelOps for PanelHost {
         self.focus.borrow_mut().restore()
     }
 
+    fn recorded_pid(&self) -> Option<i32> {
+        self.focus.borrow().recorded_pid()
+    }
+
     /// Puts `b` behind the card. `Blur` makes the blur view once, beside GPUI's view and below it (GPUI's layer draws
     /// the card over it), framed on the card's last rect; later, a change of `dark` changes its appearance. `None`
     /// removes and releases it, so at 100 none exists.

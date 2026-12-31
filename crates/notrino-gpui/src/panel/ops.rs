@@ -28,6 +28,10 @@ pub trait PanelOps {
     /// Remembers what had the keyboard before a show; `restore_front` gives it back (true if it had to).
     fn record_front(&self);
     fn restore_front(&self) -> bool;
+    /// The pid of the app `record_front` remembered. None off the Mac, where no app is looked up for a note.
+    fn recorded_pid(&self) -> Option<i32> {
+        None
+    }
     fn set_backdrop(&self, b: Backdrop);
     /// The card inside the window: its top, height and width (the blur is cut to it).
     fn set_card_rect(&self, top: f64, h: f64, w: f64);
@@ -105,6 +109,9 @@ pub trait PanelUi {
     /// The screenshot shortcut, once the panel shows: compose captures one unless it holds one already
     /// (`ComposeCtl::request_shot`).
     fn request_shot(&self);
+    /// The window is up, the app with the keyboard before it `front`: the show's work off the UI thread starts
+    /// (`ComposeCtl::shown`).
+    fn shown(&self, front: Option<i32>);
 }
 
 /// Both seams, each call logged by name.
@@ -259,5 +266,8 @@ impl PanelUi for std::rc::Rc<FakePanel> {
     }
     fn request_shot(&self) {
         self.log("request_shot".into());
+    }
+    fn shown(&self, front: Option<i32>) {
+        self.log(format!("shown {front:?}"));
     }
 }

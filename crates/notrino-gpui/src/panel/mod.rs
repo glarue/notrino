@@ -163,6 +163,10 @@ impl PanelUi for PanelUiHandle {
     fn request_shot(&self) {
         self.ctl.request_shot();
     }
+
+    fn shown(&self, front: Option<i32>) {
+        self.ctl.shown(front);
+    }
 }
 
 #[cfg(test)]

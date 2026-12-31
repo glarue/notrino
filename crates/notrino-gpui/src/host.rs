@@ -91,6 +91,7 @@ impl<P: PanelOps, U: PanelUi> Host for ShellHost<P, U> {
         self.panel.set_card_rect(0.0, card.h as f64, card.w as f64);
         trace::log("shown");
         self.ui.focus_field();
+        self.ui.shown(self.panel.recorded_pid());
     }
 
     fn raise(&mut self) {
@@ -243,7 +244,7 @@ mod tests {
         Shell::new(WindowBehavior::Normal).handle(Input::Hotkey, &mut r.host);
         let card = format!("{},{},640,240", want.x, want.y);
         let (fresh, at) = (format!("fresh_show {card} in 0,25,1440,850"), format!("show_at {card}"));
-        assert_eq!(r.panel.calls(), ["record_front", &fresh, &at, "set_card_rect 0,240,640", "focus_field", "set_dock Regular"]);
+        assert_eq!(r.panel.calls(), ["record_front", &fresh, &at, "set_card_rect 0,240,640", "focus_field", "shown None", "set_dock Regular"]);
     }
 
     /// Once the window is gone the input method drops what it composes, then the field.
@@ -395,6 +396,9 @@ mod tests {
         fn request_shot(&self) {
             self.ctl.request_shot();
         }
+        fn shown(&self, front: Option<i32>) {
+            self.ctl.shown(front);
+        }
     }
 
     /// Each step a test logs, with whether the index was marked closed by then.
@@ -434,6 +438,7 @@ mod tests {
             false
         }
         fn request_shot(&self) {}
+        fn shown(&self, _: Option<i32>) {}
     }
 
     /// The Slint app's `flush_before_exit`, as far as this phase has it: the I/O worker drained (a write held 50 ms
@@ -526,7 +531,7 @@ mod tests {
     }
 
     /// The screenshot shortcut shows the panel and asks compose for one; again, with one attached, it raises the panel
-    /// and asks for none.
+    /// and asks for none. Off the Mac it only shows the panel: screenshots are the Mac's alone.
     #[test]
     fn the_screenshot_shortcut_shows_the_panel_and_asks_compose_for_one() {
         let r = compose_rig();
@@ -535,6 +540,10 @@ mod tests {
         let mut shell = Shell::new(WindowBehavior::Normal);
         shell.handle(Input::ShotHotkey, &mut host);
         assert!(r.ctl.visible(), "shown");
+        if !cfg!(target_os = "macos") {
+            assert!(shots.asked.borrow().is_empty(), "none asked for");
+            return;
+        }
         assert_eq!(shots.asked.borrow().len(), 1);
         shots.land();
         assert!(r.ctl.compose().shot.is_some());

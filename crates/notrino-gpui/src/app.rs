@@ -117,6 +117,8 @@ impl PanelUi for NoPanelUi {
     }
     /// No panel to attach it to.
     fn request_shot(&self) {}
+    /// No panel to save a note from.
+    fn shown(&self, _: Option<i32>) {}
 }
 
 /// Where the compose controller's hooks to the menu-bar icon and the updater lead. `rest` fills it once they exist.
@@ -310,6 +312,7 @@ fn launch(st: Arc<AppState>, cx: &mut App) {
     let (ends, redraw) = (Rc::new(Ends::default()), Redraw::default());
     let ctl = ComposeCtl::new(st.clone(), ui_loop::ui(), ends.hooks(redraw.hook()));
     ctl.set_shot_runner(compose_ctl::screen_shots(st.clone(), ui_loop::ui()));
+    ctl.set_show_hooks(compose_ctl::show_hooks(&st));
     st.draft_writer.set_report(ctl.draft_report());
     st.draft_writer.start(&st);
     let compose = Composing { ctl: ctl.clone(), ends };

@@ -6,7 +6,8 @@
 //! A draft reopened into the box can be discarded (`discard`): it waits for the line's Undo for `UNDO_DELETE_MS`, and
 //! the wait over, a hide or Quit deletes it (`commit_waiting`).
 //! 📷, ⇧⌘S and the screenshot shortcut capture a screenshot off this thread (`ShotRunner`); it lands on the chip, unless a
-//! save claimed it meanwhile (`start_capture`).
+//! save claimed it meanwhile (`start_capture`). Each show takes the screen in the background and looks up the app that
+//! had the keyboard (`shown`). Screenshots are the Mac's alone.
 //! Notices go to the footer's line while the panel shows, and to the icon while it is hidden (`notify`). The view hands
 //! it the editor's text (`Editor::text`, which never holds what is being composed), and loads the text it gives back
 //! (`take_load`).
@@ -18,21 +19,26 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use notrino_app::appstate::AppState;
-use notrino_app::capture::Asked;
+use notrino_app::capture::{self, Asked};
 use notrino_app::error::{self, AppError, Notice, Op};
 use notrino_app::io_worker::Arrived;
 use notrino_app::panel::compose::{Compose, PanelTrash, Pending};
 use notrino_app::panel::discard::{self, Discarded};
 use notrino_app::panel::route::{self, Top};
-use notrino_app::platform::CaptureError;
+use notrino_app::platform::{self, CaptureError, ScreenCapture};
 use notrino_app::service::{self, Kept, Saved, Sent, ShotDto};
 use notrino_app::uiloop::{TimerGuard, Ui};
 use notrino_app::{attach, toast, trash_wait};
+use notrino_core::note::AppContext;
 use notrino_core::store::PictureSource;
 
 /// How often the tick runs while something is due (`Compose::needs_tick`): the autosave, a timed line's end, or a
 /// discard's.
 const TICK: Duration = Duration::from_millis(100);
+
+/// Screenshots are the Mac's alone. Elsewhere the screenshot shortcut, auto-screenshot and a show's precapture start
+/// none, so none fails to (the Windows screen answers each with "not supported").
+const SHOTS: bool = cfg!(target_os = "macos");
 
 /// The icon's pinned line, or none (`Hooks::pin`).
 pub type Pin = Rc<dyn Fn(Option<&str>)>;
@@ -87,6 +93,32 @@ pub fn screen_shots(st: Arc<AppState>, ui: Ui) -> ShotRunner {
     })
 }
 
+/// One of a show's jobs, for a thread other than the UI's.
+pub type Job = Box<dyn FnOnce() + Send>;
+
+/// Each show's work off the UI thread (`ComposeCtl::shown`), as the Slint app's `spawn_show_hooks` has it. The app's is
+/// `show_hooks`; a test's has a fake screen and a fake lookup, and holds each job until it runs it.
+pub struct ShowHooks {
+    /// The screen a show's precapture takes.
+    pub screen: Arc<dyn ScreenCapture>,
+    /// The app with this pid, for the saved note's `app_context:`.
+    pub app_context: Arc<dyn Fn(i32) -> Option<AppContext> + Send + Sync>,
+    /// Runs a job off the UI thread.
+    pub spawn: Rc<dyn Fn(Job)>,
+}
+
+/// The app's `ShowHooks`: the platform's screen (`st.capturer`) and lookup (`platform::app_context`), each job on a
+/// thread of its own.
+pub fn show_hooks(st: &AppState) -> ShowHooks {
+    ShowHooks {
+        screen: st.capturer.clone(),
+        app_context: Arc::new(platform::app_context),
+        spawn: Rc::new(|job| {
+            std::thread::spawn(job);
+        }),
+    }
+}
+
 /// A save of the panel's that came back on the I/O worker's thread: its number, the text and pictures it saved, and how
 /// it went. It waits for `land_came_back`.
 type CameBack = (u64, String, Vec<PictureSource>, Result<Saved, AppError>);
@@ -127,6 +159,12 @@ pub struct ComposeCtl {
     notes_new: Cell<bool>,
     /// Runs the screenshots (`set_shot_runner`). Until the app gives its own, none is taken.
     shot_runner: RefCell<ShotRunner>,
+    /// What each show starts off this thread (`set_show_hooks`). Until the app gives its own, nothing.
+    show_hooks: RefCell<Option<ShowHooks>>,
+    /// The shows so far.
+    shows: Cell<u64>,
+    /// The show up now, 0 while hidden: a show's job that starts after it ended does nothing.
+    live_show: Arc<AtomicU64>,
     me: Weak<ComposeCtl>,
     id: u64,
 }
@@ -154,6 +192,9 @@ impl ComposeCtl {
                 log::warn!("a screenshot was asked for before the app gave what takes them");
                 none_taken.post(Box::new(move || land(Err(CaptureError::Unsupported))));
             })),
+            show_hooks: RefCell::new(None),
+            shows: Cell::new(0),
+            live_show: Arc::default(),
             me: me.clone(),
             id,
         });
@@ -185,7 +226,7 @@ impl ComposeCtl {
     /// A new show: blank, or the text a dismissal the drafts folder refused kept (`Compose::reset_for_show`), which
     /// `take_load` gives. An update ready since the last show says so, once, for its time; never over another line
     /// (a blocked one stays up until it clears): it waits, untaken, for a show with none. With auto-screenshot on
-    /// (`screenshot_default`) and none attached, one is captured as 📷 would.
+    /// (`screenshot_default`) and none attached, one is captured as 📷 would, on the Mac.
     pub fn fresh_show(&self) {
         self.visible.set(true);
         self.top.set(Top::Compose);
@@ -199,9 +240,45 @@ impl ComposeCtl {
         self.set_load();
         self.render();
         self.kick(); // the ready line's end
-        if self.compose.borrow().auto_shot_wanted() {
+        if SHOTS && self.compose.borrow().auto_shot_wanted() {
             self.start_capture(false);
         }
+    }
+
+    /// The window is up, and `front` is the pid of the app that had the keyboard before it: the show's work off this
+    /// thread starts, as the Slint app's `spawn_show_hooks` does. A precapture takes the screen as it is now
+    /// (`capture::precapture`: with `precapture` on and Screen Recording allowed already), so 📷 attaches it at once;
+    /// none when a screenshot came back with the draft, the one pending. The app is looked up for the note's
+    /// `app_context:`. Each is dropped if the show ended first.
+    pub fn shown(&self, front: Option<i32>) {
+        let gen = self.shows.get() + 1;
+        self.shows.set(gen);
+        self.live_show.store(gen, Ordering::SeqCst);
+        let shot_gen = self.st.show_ctx_begin(gen);
+        let hooks = self.show_hooks.borrow();
+        let Some(h) = hooks.as_ref() else { return };
+        let attached = self.compose.borrow().shot.is_some();
+        if SHOTS && !attached {
+            let (st, screen, live) = (self.st.clone(), h.screen.clone(), self.live_show.clone());
+            (h.spawn)(Box::new(move || {
+                if live.load(Ordering::SeqCst) == gen {
+                    capture::precapture(&st.shots, &*screen, st.settings.get().precapture, shot_gen, chrono::Local::now().fixed_offset());
+                }
+            }));
+        }
+        if let Some(pid) = front {
+            let (st, lookup) = (self.st.clone(), h.app_context.clone());
+            (h.spawn)(Box::new(move || {
+                if let Some(ctx) = lookup(pid) {
+                    st.show_ctx.set(gen, ctx); // dropped if the show ended or another began
+                }
+            }));
+        }
+    }
+
+    /// What each show starts off this thread from here on.
+    pub fn set_show_hooks(&self, h: ShowHooks) {
+        *self.show_hooks.borrow_mut() = Some(h);
     }
 
     /// The editor's committed text changed to `text`: the autosave is due 300 ms from now (`Compose::on_edit`).
@@ -230,6 +307,7 @@ impl ComposeCtl {
     /// as the Slint app's hidden editor keeps it. The show's screenshot and context go.
     pub fn hidden(&self, text: &str) {
         self.visible.set(false);
+        self.live_show.store(0, Ordering::SeqCst);
         self.commit_waiting();
         self.top.set(Top::Compose);
         self.compose.borrow_mut().text = text.to_string();
@@ -425,20 +503,20 @@ impl ComposeCtl {
     }
 
     /// The screenshot shortcut: the Slint app's `Ctl::request_shot`, compose's part. One is captured unless one is
-    /// attached already. True when a capture started.
+    /// attached already, on the Mac. True when a capture started.
     pub fn request_shot(self: &Rc<Self>) -> bool {
-        if self.compose.borrow().shot.is_some() {
+        if !SHOTS || self.compose.borrow().shot.is_some() {
             return false;
         }
         self.start_capture(false);
         true
     }
 
-    /// The ⋯ menu's Auto-screenshot: on or off for this show; turned on with none attached, one is captured.
+    /// The ⋯ menu's Auto-screenshot (the Mac's): on or off for this show; turned on with none attached, one is captured.
     pub fn toggle_auto_shot(self: &Rc<Self>) {
         let on = self.compose.borrow_mut().toggle_auto_shot();
         self.render();
-        if on && self.compose.borrow().auto_shot_wanted() {
+        if SHOTS && on && self.compose.borrow().auto_shot_wanted() {
             self.start_capture(false);
         }
     }
@@ -894,6 +972,18 @@ pub(crate) mod tests {
         pub(crate) ctl: Rc<ComposeCtl>,
         pub(crate) heard: Rc<Heard>,
         pub(crate) _d: tempfile::TempDir,
+        pub(crate) _screen: Untouched,
+    }
+
+    /// A rig's: fails the test at its end if the test reached the platform's screen (`untouched`).
+    pub(crate) struct Untouched;
+
+    impl Drop for Untouched {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                untouched();
+            }
+        }
     }
 
     /// A controller over a temporary notes folder (its draft writer inline: it writes on the caller's thread) and a
@@ -905,12 +995,12 @@ pub(crate) mod tests {
     pub(crate) fn rig_with(f: impl FnOnce(&mut AppState)) -> Rig {
         let d = tempfile::tempdir().unwrap();
         let mut st = AppState::open(Settings { root: d.path().to_path_buf(), ..Default::default() }).unwrap();
-        st.capturer = Arc::new(NoScreen);
+        st.capturer = NoScreen::watched();
         f(&mut st);
         let (st, ml, heard) = (Arc::new(st), ManualLoop::new(), Rc::new(Heard::default()));
         let ctl = ComposeCtl::new(st.clone(), ml.ui(), hooks(&heard));
         hear_saves(&ctl, &heard);
-        Rig { st, ml, ctl, heard, _d: d }
+        Rig { st, ml, ctl, heard, _d: d, _screen: Untouched }
     }
 
     /// The save hooks tell `heard`'s shell: "begin" and "end" for the gate, "saved" when the panel lets go.
@@ -1118,7 +1208,7 @@ pub(crate) mod tests {
         assert_eq!(*r.heard.pins.borrow(), [Some(toast::DRAFTS_WAITING.into()), None]);
         assert!(r.ctl.compose().can_restore(), "the drafts listed again");
         assert_eq!(drafts(&r.st), ["waiting"]);
-        let Rig { st, ml, ctl, heard, _d } = r;
+        let Rig { st, ml, ctl, heard, _d, _screen } = r;
         let hook = ctl.notes_hook();
         drop(ctl);
         waits(&st, "again");
@@ -1293,13 +1383,14 @@ pub(crate) mod tests {
     /// `TraySwitch`. Returns the rig, the toaster and what the switch's sink heard.
     fn waiting_icon() -> (Rig, Rc<toast::Toaster>, Rc<RefCell<Vec<bool>>>) {
         let d = tempfile::tempdir().unwrap();
-        let st = Arc::new(AppState::open(Settings { root: d.path().to_path_buf(), ..Default::default() }).unwrap());
-        let ml = ManualLoop::new();
+        let mut st = AppState::open(Settings { root: d.path().to_path_buf(), ..Default::default() }).unwrap();
+        st.capturer = NoScreen::watched();
+        let (st, ml) = (Arc::new(st), ManualLoop::new());
         let (toaster, log) = toaster_on(&ml);
         let (heard, pin) = (Rc::new(Heard::default()), toaster.clone());
         let hooks = Hooks { pin: Rc::new(move |line| pin.pin(line)), ..hooks(&heard) };
         let ctl = ComposeCtl::new(st.clone(), ml.ui(), hooks);
-        (Rig { st, ml, ctl, heard, _d: d }, toaster, log)
+        (Rig { st, ml, ctl, heard, _d: d, _screen: Untouched }, toaster, log)
     }
 
     /// Drafts waiting in memory (the drafts folder refused them) don't keep the panel up: the panel's own text is kept
@@ -2061,19 +2152,58 @@ pub(crate) mod tests {
 
     // --- screenshots (the Slint app's, compose's part; a note's is 2b's)
 
-    /// The screen no test may reach (`rig_with` sets it): a capture or a permission prompt from it fails the test.
-    pub(crate) struct NoScreen;
+    /// The screen no test may reach, in place of the platform's (`rig_with` and the view's rig set it). It counts what
+    /// it is asked and answers as no screen would: a panic would fail nothing, since `Shots` makes a capturer's panic a
+    /// failed capture. `untouched` fails the test once anything was asked.
+    #[derive(Default)]
+    pub(crate) struct NoScreen(std::sync::atomic::AtomicUsize);
+
+    thread_local! {
+        /// The `NoScreen`s made on this thread: a test's, since each test runs on a thread of its own.
+        static NO_SCREENS: RefCell<Vec<Arc<NoScreen>>> = const { RefCell::new(Vec::new()) };
+    }
+
+    impl NoScreen {
+        /// A new one, which `untouched` checks from here on.
+        pub(crate) fn watched() -> Arc<NoScreen> {
+            let s = Arc::new(NoScreen::default());
+            NO_SCREENS.with(|l| l.borrow_mut().push(s.clone()));
+            s
+        }
+
+        fn asked(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Fails the test when anything was asked of one of its `NoScreen`s. The compose rig checks at its end; the view's,
+    /// whose windows outlive the test, at each `settle`.
+    pub(crate) fn untouched() {
+        let asked: usize = NO_SCREENS.with(|l| l.borrow().iter().map(|s| s.0.load(Ordering::SeqCst)).sum());
+        assert_eq!(asked, 0, "a test reached the platform's screen ({asked} calls): give the controller a `Held`");
+    }
 
     impl ScreenCapture for NoScreen {
         fn permission(&self) -> Permission {
-            Permission::Granted
+            self.asked();
+            Permission::Denied
         }
         fn request_permission(&self) -> Permission {
-            panic!("a test asked for screen recording")
+            self.asked();
+            Permission::Denied
         }
         fn capture(&self) -> Result<notrino_core::image::Frame, CaptureError> {
-            panic!("a test reached for the screen: give the controller a `Held`")
+            self.asked();
+            Err(CaptureError::Unsupported)
         }
+    }
+
+    /// A test that reaches the app state's screen fails, though `Shots` makes a capturer's panic a failed capture.
+    #[test]
+    #[should_panic(expected = "reached the platform's screen")]
+    fn a_test_that_reaches_the_screen_fails() {
+        let r = rig();
+        let _ = r.st.shots.capture(&*r.st.capturer, false, now());
     }
 
     /// A fake screen whose captures each have a shade of their own, the first taken `first` after it is asked for: tells
@@ -2418,6 +2548,7 @@ pub(crate) mod tests {
     /// compose does, but takes no other (`Shots::capture_asked` waits for the one under way and gives it back): the chip
     /// shows that one. Once it landed, a press takes it off, and the next takes another. (The Slint app's test presses
     /// on a note being edited, whose screenshots are 2b's.)
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_second_press_while_one_runs_starts_nothing() {
         let r = rig();
@@ -2429,6 +2560,7 @@ pub(crate) mod tests {
         std::thread::sleep(ms(30)); // under way
         r.ctl.toggle_shot();
         r.ctl.request_shot();
+        assert_eq!(shots.asked.borrow().len(), 3, "each asks again");
         shots.start();
         shots.land();
         assert_eq!(screen.captures.load(Ordering::SeqCst), 1, "one screenshot taken");
@@ -2441,6 +2573,7 @@ pub(crate) mod tests {
         assert!(r.ctl.compose().shot.is_some());
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn the_screenshot_hotkey_captures_only_without_a_shot() {
         let r = rig();
@@ -2454,6 +2587,7 @@ pub(crate) mod tests {
 
     /// Auto-screenshot on (`screenshot_default`): a show captures one as 📷 would. Turned off and on again by the ⋯
     /// menu's row, it captures only while none is attached.
+    #[cfg(target_os = "macos")]
     #[test]
     fn auto_screenshot_captures_at_the_show_and_when_turned_on_with_none_attached() {
         let r = rig_with(|st| st.settings.set(Settings { screenshot_default: true, ..st.settings.get() }));
@@ -2533,5 +2667,141 @@ pub(crate) mod tests {
         r.ml.run_posted();
         assert_eq!(line(&r.ctl).0.as_deref(), Some("Screenshots aren't supported here · notes save without them"));
         assert!(r.ctl.compose().shot.is_none());
+    }
+
+    // --- each show's work off the UI thread (the Slint app's `spawn_show_hooks`)
+
+    /// A show's jobs (`ShowHooks`), each held until the test runs it, over a fake screen and a lookup that knows one app:
+    /// pid 42, PyCharm.
+    pub(crate) struct ShowJobs {
+        jobs: Rc<RefCell<Vec<Job>>>,
+        /// The pids looked up.
+        pub(crate) looked_up: Arc<Mutex<Vec<i32>>>,
+    }
+
+    impl ShowJobs {
+        /// What `ctl`'s shows start from here on, from `screen`.
+        pub(crate) fn on(ctl: &ComposeCtl, screen: Arc<dyn ScreenCapture>) -> ShowJobs {
+            let (jobs, looked_up) = (Rc::<RefCell<Vec<_>>>::default(), Arc::new(Mutex::new(Vec::new())));
+            let (j, l) = (jobs.clone(), looked_up.clone());
+            ctl.set_show_hooks(ShowHooks {
+                screen,
+                app_context: Arc::new(move |pid| {
+                    l.lock().unwrap().push(pid);
+                    (pid == 42).then(|| AppContext { app: "PyCharm".into(), bundle: Some("com.jetbrains.pycharm".into()), window: None })
+                }),
+                spawn: Rc::new(move |job| j.borrow_mut().push(job)),
+            });
+            ShowJobs { jobs, looked_up }
+        }
+
+        /// Runs each job started so far, on a thread of its own, as the app does. How many there were.
+        pub(crate) fn run(&self) -> usize {
+            let jobs = self.jobs.take();
+            let n = jobs.len();
+            for job in jobs {
+                std::thread::spawn(job).join().unwrap();
+            }
+            n
+        }
+    }
+
+    fn taken(screen: &Shades) -> usize {
+        screen.n.load(Ordering::SeqCst)
+    }
+
+    /// Each show takes the screen as it is then, in the background (`precapture`, on by default): 📷 attaches that one at
+    /// once, and takes no other. With `precapture` off, a show takes none, and 📷 takes its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn each_show_takes_the_screen_so_the_camera_attaches_it_at_once() {
+        let r = rig();
+        let screen = Arc::new(Shades::new(Duration::ZERO));
+        let (show, shots) = (ShowJobs::on(&r.ctl, screen.clone()), Held::over(&r.ctl, &r.st, screen.clone()));
+        r.ctl.fresh_show();
+        r.ctl.shown(None);
+        assert_eq!((show.run(), taken(&screen)), (1, 1), "the show took it");
+        r.ctl.toggle_shot();
+        shots.take();
+        assert!(r.ctl.compose().shot.is_some(), "on the chip");
+        assert_eq!(taken(&screen), 1, "the show's: no other taken");
+        r.ctl.hidden("");
+        r.st.settings.set(Settings { precapture: false, ..r.st.settings.get() });
+        r.ctl.fresh_show();
+        r.ctl.shown(None);
+        show.run();
+        assert_eq!(taken(&screen), 1, "off: the show takes none");
+        r.ctl.toggle_shot();
+        shots.take();
+        assert_eq!(taken(&screen), 2, "📷 takes its own");
+    }
+
+    /// A show whose draft brought its screenshot back takes none: that one is pending, and a precapture would replace it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_show_whose_draft_brought_a_screenshot_back_takes_none() {
+        let r = rig();
+        let screen = Arc::new(Shades::new(Duration::ZERO));
+        let (show, shots) = (ShowJobs::on(&r.ctl, screen.clone()), Held::over(&r.ctl, &r.st, screen.clone()));
+        r.ctl.fresh_show();
+        r.ctl.toggle_shot();
+        shots.take();
+        r.ctl.edited("keep this");
+        block_dismissed_drafts(&r.st);
+        r.ctl.hidden("keep this");
+        let kept = r.ctl.compose().retained.as_ref().and_then(|k| k.shot.clone()).expect("held for the next show");
+        r.ctl.fresh_show();
+        assert!(r.ctl.compose().shot.is_some(), "the draft brought it back");
+        r.ctl.shown(Some(42));
+        assert_eq!(show.run(), 1, "the app's lookup alone");
+        assert_eq!(taken(&screen), 1, "no other taken");
+        assert_eq!(r.st.shots.take(Duration::ZERO).map(|s| s.thumb), Some(kept.thumb), "the one brought back is pending");
+    }
+
+    /// The app that had the keyboard before the show is looked up off this thread, and the note saved has it.
+    #[test]
+    fn the_app_with_the_keyboard_before_the_show_is_saved_with_the_note() {
+        let r = rig_with(|st| st.settings.set(Settings { precapture: false, ..st.settings.get() }));
+        let show = ShowJobs::on(&r.ctl, Arc::new(Shades::new(Duration::ZERO)));
+        r.ctl.fresh_show();
+        r.ctl.shown(Some(42));
+        assert!(r.st.show_ctx.current().is_none(), "not on this thread");
+        show.run();
+        assert_eq!(*show.looked_up.lock().unwrap(), [42]);
+        r.ctl.edited("a");
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        land(&r);
+        let files = note_files(r._d.path());
+        assert_eq!(files.len(), 1);
+        let file = std::fs::read_to_string(&files[0]).unwrap();
+        assert!(file.contains("app_context:") && file.contains("PyCharm"), "{file}");
+    }
+
+    /// A show's jobs that run after it ended do nothing: no screen taken, no app kept, whether the panel hid first or
+    /// another show began. Without the app's hooks a show starts none.
+    #[test]
+    fn a_show_that_ended_takes_no_screen_and_keeps_no_app() {
+        let r = rig();
+        r.ctl.fresh_show();
+        r.ctl.shown(Some(42));
+        r.ctl.hidden("");
+        let screen = Arc::new(Shades::new(Duration::ZERO));
+        let show = ShowJobs::on(&r.ctl, screen.clone());
+        assert_eq!(show.run(), 0, "none started without the app's hooks");
+        r.ctl.fresh_show();
+        r.ctl.shown(Some(42));
+        r.ctl.hidden("");
+        show.run();
+        assert!(r.st.show_ctx.current().is_none() && r.st.shots.take(Duration::ZERO).is_none(), "hidden first");
+        assert_eq!(taken(&screen), 0);
+        r.ctl.fresh_show();
+        r.ctl.shown(Some(42));
+        r.ctl.hidden("");
+        r.ctl.fresh_show();
+        r.ctl.shown(None);
+        show.run();
+        assert!(r.st.show_ctx.current().is_none(), "another show began first: that app isn't this one's");
+        assert_eq!(taken(&screen), usize::from(SHOTS), "only the live show's precapture took the screen");
     }
 }
