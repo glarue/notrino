@@ -223,7 +223,10 @@ impl Drops {
             tell(Input::GivingFrontBack);
             defer_native(move || {
                 ops.restore_drag_front();
-                ops.raise();
+                // A hide may have run since the check above.
+                if ctl.visible() {
+                    ops.raise();
+                }
                 let _ = raised.send(());
             });
         });
@@ -258,7 +261,10 @@ pub(crate) mod tests {
     use futures::channel::oneshot;
     use gpui::{point, px, ClipboardEntry, Entity, FileDropEvent, Image, Modifiers, Pixels, Point, TestAppContext};
     use gpui::VisualTestContext;
+    use notrino_app::shell::fakes::FakeHost;
+    use notrino_app::shell::Shell;
     use notrino_core::store::PictureSource;
+    use notrino_core::WindowBehavior;
     use std::sync::Arc;
 
     // --- the stand-ins
@@ -753,6 +759,51 @@ pub(crate) mod tests {
         ops.front.set("Finder");
         ops.restore_front();
         assert_eq!(ops.front.get(), "Safari");
+    }
+
+    /// A hide lands after the drop was taken, between the check that the panel shows and the restore and raise that
+    /// follow: the app in front is given back all the same, the hidden panel isn't raised, and the shell's guard comes
+    /// down at that hide (its `order_out`), before the guard's own end arrives.
+    #[gpui::test]
+    fn a_hide_between_a_drops_check_and_its_raise_raises_nothing(cx: &mut TestAppContext) {
+        let (view, ops, cx, raised) = panel_in_a_window_raising(cx);
+        ops.key.set(true);
+        let src = tempfile::tempdir().unwrap();
+        let at = on_card(&view, cx);
+        drag_in(cx, at, &[file(&src, "b.png")]);
+        drag_to(cx, at + point(px(5.), px(0.)));
+        run_deferred();
+        ops.calls.take();
+        drop_at(cx, at);
+        // The shell's hide (an Esc), deferred right behind the drop's first call.
+        let (o, c, r) = (ops.clone(), ctl(&view, cx), raised.clone());
+        defer_native(move || {
+            r.borrow_mut().push(Input::Esc);
+            o.hide();
+            c.hidden("");
+        });
+        run_deferred();
+        let touch = ["hide", "restore_drag_front", "raise"];
+        let calls: Vec<String> = ops.calls.take().into_iter().filter(|c| touch.contains(&c.as_str())).collect();
+        let want = if cfg!(target_os = "macos") { vec!["hide", "restore_drag_front"] } else { vec!["hide"] };
+        assert_eq!(calls, want, "no raise of the hidden panel");
+        settle(cx);
+        let mut shell = Shell::new(WindowBehavior::HideOnClickAway);
+        let mut host = FakeHost::default();
+        shell.handle(Input::Hotkey, &mut host);
+        for i in raised.borrow().iter() {
+            shell.handle(*i, &mut host);
+            if *i == Input::Esc {
+                assert!(!shell.visible && !shell.giving_front_back, "down at the hide");
+            }
+        }
+        let heard = if cfg!(target_os = "macos") {
+            vec![Input::GivingFrontBack, Input::Esc, Input::FrontGivenBack]
+        } else {
+            vec![Input::Esc]
+        };
+        assert_eq!(*raised.borrow(), heard);
+        assert!(!shell.giving_front_back);
     }
 
     /// Files that come into the window and leave arm nothing: a click after them attaches nothing, and the next drag's
