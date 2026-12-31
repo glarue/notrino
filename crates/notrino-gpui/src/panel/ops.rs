@@ -102,6 +102,9 @@ pub trait PanelUi {
     fn flush_drafts(&self) -> usize;
     /// The panel's text is only in memory: the last hide's dismissal could keep it nowhere.
     fn text_kept_nowhere(&self) -> bool;
+    /// The screenshot shortcut, once the panel shows: compose captures one unless it holds one already
+    /// (`ComposeCtl::request_shot`).
+    fn request_shot(&self);
 }
 
 /// Both seams, each call logged by name.
@@ -253,5 +256,8 @@ impl PanelUi for std::rc::Rc<FakePanel> {
     }
     fn text_kept_nowhere(&self) -> bool {
         false
+    }
+    fn request_shot(&self) {
+        self.log("request_shot".into());
     }
 }

@@ -5,6 +5,8 @@
 //! lets the panel go at once (`save`); the save lands later, through the loop (`land_came_back`), and says how it went.
 //! A draft reopened into the box can be discarded (`discard`): it waits for the line's Undo for `UNDO_DELETE_MS`, and
 //! the wait over, a hide or Quit deletes it (`commit_waiting`).
+//! 📷, ⇧⌘S and the screenshot shortcut capture a screenshot off this thread (`ShotRunner`); it lands on the chip, unless a
+//! save claimed it meanwhile (`start_capture`).
 //! Notices go to the footer's line while the panel shows, and to the icon while it is hidden (`notify`). The view hands
 //! it the editor's text (`Editor::text`, which never holds what is being composed), and loads the text it gives back
 //! (`take_load`).
@@ -16,13 +18,14 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use notrino_app::appstate::AppState;
+use notrino_app::capture::Asked;
 use notrino_app::error::{self, AppError, Notice, Op};
 use notrino_app::io_worker::Arrived;
 use notrino_app::panel::compose::{Compose, PanelTrash, Pending};
 use notrino_app::panel::discard::{self, Discarded};
 use notrino_app::panel::route::{self, Top};
 use notrino_app::platform::CaptureError;
-use notrino_app::service::{self, Kept, Saved, Sent};
+use notrino_app::service::{self, Kept, Saved, Sent, ShotDto};
 use notrino_app::uiloop::{TimerGuard, Ui};
 use notrino_app::{attach, toast, trash_wait};
 use notrino_core::store::PictureSource;
@@ -60,6 +63,28 @@ impl Default for SaveHooks {
     fn default() -> Self {
         SaveHooks { gate: Rc::new(|_| {}), saved: Rc::new(|| {}) }
     }
+}
+
+/// What a capture's result does (`ComposeCtl::shot_landed`). It may be carried to another thread, but it does its part
+/// only on the controller's own: anywhere else it finds no controller, and does nothing.
+pub type ShotLand = Box<dyn FnOnce(Result<ShotDto, CaptureError>) + Send>;
+
+/// Runs one capture of the screenshot compose asked for, off the UI thread, and hands its result to the `ShotLand` on
+/// the UI thread. `retake`: a new one, not the pending one. The `Asked` is shared with a save that may claim the capture
+/// meanwhile (`Compose::claim_capture`), so the capture must go through it (`Shots::capture_asked`). The app's is
+/// `screen_shots`; a test's takes a fake screen.
+pub type ShotRunner = Rc<dyn Fn(Arc<Asked>, bool, ShotLand)>;
+
+/// The app's `ShotRunner`: each capture on a thread of its own (it can take seconds), from the screen
+/// (`service::capture_asked_logic`), its result back through the loop.
+pub fn screen_shots(st: Arc<AppState>, ui: Ui) -> ShotRunner {
+    Rc::new(move |asked: Arc<Asked>, retake, land: ShotLand| {
+        let (st, ui) = (st.clone(), ui.clone());
+        std::thread::spawn(move || {
+            let r = service::capture_asked_logic(&st, &asked, retake, chrono::Local::now().fixed_offset());
+            ui.post(Box::new(move || land(r)));
+        });
+    })
 }
 
 /// A save of the panel's that came back on the I/O worker's thread: its number, the text and pictures it saved, and how
@@ -100,6 +125,8 @@ pub struct ComposeCtl {
     clock: Cell<Option<DateTime<FixedOffset>>>,
     /// The notes changed since the view last asked (`take_notes_changed`).
     notes_new: Cell<bool>,
+    /// Runs the screenshots (`set_shot_runner`). Until the app gives its own, none is taken.
+    shot_runner: RefCell<ShotRunner>,
     me: Weak<ComposeCtl>,
     id: u64,
 }
@@ -108,6 +135,7 @@ impl ComposeCtl {
     /// Hidden, blank, with nothing due.
     pub fn new(st: Arc<AppState>, ui: Ui, hooks: Hooks) -> Rc<Self> {
         let id = IDS.fetch_add(1, Ordering::Relaxed);
+        let none_taken = ui.clone();
         let ctl = Rc::new_cyclic(|me| ComposeCtl {
             st,
             ui,
@@ -122,6 +150,10 @@ impl ComposeCtl {
             came_back: Arc::default(),
             clock: Cell::new(None),
             notes_new: Cell::new(false),
+            shot_runner: RefCell::new(Rc::new(move |_, _, land: ShotLand| {
+                log::warn!("a screenshot was asked for before the app gave what takes them");
+                none_taken.post(Box::new(move || land(Err(CaptureError::Unsupported))));
+            })),
             me: me.clone(),
             id,
         });
@@ -152,7 +184,8 @@ impl ComposeCtl {
 
     /// A new show: blank, or the text a dismissal the drafts folder refused kept (`Compose::reset_for_show`), which
     /// `take_load` gives. An update ready since the last show says so, once, for its time; never over another line
-    /// (a blocked one stays up until it clears): it waits, untaken, for a show with none.
+    /// (a blocked one stays up until it clears): it waits, untaken, for a show with none. With auto-screenshot on
+    /// (`screenshot_default`) and none attached, one is captured as 📷 would.
     pub fn fresh_show(&self) {
         self.visible.set(true);
         self.top.set(Top::Compose);
@@ -166,6 +199,9 @@ impl ComposeCtl {
         self.set_load();
         self.render();
         self.kick(); // the ready line's end
+        if self.compose.borrow().auto_shot_wanted() {
+            self.start_capture(false);
+        }
     }
 
     /// The editor's committed text changed to `text`: the autosave is due 300 ms from now (`Compose::on_edit`).
@@ -365,6 +401,74 @@ impl ComposeCtl {
             // A note's delete is 2b's: nothing here starts one.
             Pending::Note { .. } => log::warn!("a note's delete waited in the panel, which has no note view to delete from"),
         }
+    }
+
+    /// What runs the screenshots from here on.
+    pub fn set_shot_runner(&self, r: ShotRunner) {
+        *self.shot_runner.borrow_mut() = r;
+    }
+
+    /// 📷, ⇧⌘S and the chip's ×: the Slint app's `Ctl::toggle_shot`, compose's part. With a screenshot attached it goes
+    /// (`Compose::toggle_shot`, which then captures nothing), and the box may hold nothing now: a reopened draft is
+    /// over. Else one is captured (`start_capture`).
+    pub fn toggle_shot(self: &Rc<Self>) {
+        if self.compose.borrow().shot.is_none() {
+            return self.start_capture(false);
+        }
+        self.compose.borrow_mut().toggle_shot(&self.st, self.now());
+        self.render();
+    }
+
+    /// The chip's ↻: another screenshot, in place of the one attached.
+    pub fn retake(self: &Rc<Self>) {
+        self.start_capture(true);
+    }
+
+    /// The screenshot shortcut: the Slint app's `Ctl::request_shot`, compose's part. One is captured unless one is
+    /// attached already. True when a capture started.
+    pub fn request_shot(self: &Rc<Self>) -> bool {
+        if self.compose.borrow().shot.is_some() {
+            return false;
+        }
+        self.start_capture(false);
+        true
+    }
+
+    /// The ⋯ menu's Auto-screenshot: on or off for this show; turned on with none attached, one is captured.
+    pub fn toggle_auto_shot(self: &Rc<Self>) {
+        let on = self.compose.borrow_mut().toggle_auto_shot();
+        self.render();
+        if on && self.compose.borrow().auto_shot_wanted() {
+            self.start_capture(false);
+        }
+    }
+
+    /// The Slint app's `Ctl::start_capture`: a screenshot for this show, off this thread (`ShotRunner`). It lands on the
+    /// chip of the show it was asked in (`shot_landed`), unless a save claimed it meanwhile (`Compose::claim_capture`):
+    /// then it is that save's, never the chip's nor pending.
+    fn start_capture(&self, retake: bool) {
+        let asked = self.compose.borrow_mut().capture_asked();
+        let seq = self.compose.borrow().show_seq();
+        let (id, mine) = (self.id, asked.clone());
+        let land: ShotLand = Box::new(move |r| {
+            if let Some(c) = live(id) {
+                c.shot_landed(seq, &mine, r);
+            }
+        });
+        let run = self.shot_runner.borrow().clone();
+        run(asked, retake, land);
+    }
+
+    /// A capture asked for in show `seq` is back: on the chip, or its failure said (`Compose::apply_capture`: nothing for
+    /// one from an earlier show, and Screen Recording turned off once a session). Nothing when a save claimed it: it has
+    /// it, or says it went without.
+    fn shot_landed(&self, seq: u64, asked: &Asked, r: Result<ShotDto, CaptureError>) {
+        if asked.claimed() {
+            return;
+        }
+        self.compose.borrow_mut().apply_capture(seq, r, self.ui.now());
+        self.render();
+        self.kick();
     }
 
     /// Text the editor is to hold now (a show's, or the text a refused dismissal kept), once.
@@ -738,8 +842,10 @@ fn log_notice(n: &Notice) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use notrino_app::capture::fakes::FakeCapture;
     use notrino_app::error::READY_HINT_MS;
     use notrino_app::panel::compose::{LineAction, AUTOSAVE_DELAY};
+    use notrino_app::platform::{Permission, ScreenCapture};
     use notrino_app::service::Unsaved;
     use notrino_app::trash_wait::UNDO_DELETE_MS;
     use notrino_app::uiloop::{ManualLoop, UiLoop};
@@ -799,6 +905,7 @@ pub(crate) mod tests {
     pub(crate) fn rig_with(f: impl FnOnce(&mut AppState)) -> Rig {
         let d = tempfile::tempdir().unwrap();
         let mut st = AppState::open(Settings { root: d.path().to_path_buf(), ..Default::default() }).unwrap();
+        st.capturer = Arc::new(NoScreen);
         f(&mut st);
         let (st, ml, heard) = (Arc::new(st), ManualLoop::new(), Rc::new(Heard::default()));
         let ctl = ComposeCtl::new(st.clone(), ml.ui(), hooks(&heard));
@@ -1950,5 +2057,481 @@ pub(crate) mod tests {
         assert_eq!(parked(&r.st), None);
         assert!(r.ctl.discard_shown(), "still the draft, to discard once the folder takes it");
         r.st.allow_drafts();
+    }
+
+    // --- screenshots (the Slint app's, compose's part; a note's is 2b's)
+
+    /// The screen no test may reach (`rig_with` sets it): a capture or a permission prompt from it fails the test.
+    pub(crate) struct NoScreen;
+
+    impl ScreenCapture for NoScreen {
+        fn permission(&self) -> Permission {
+            Permission::Granted
+        }
+        fn request_permission(&self) -> Permission {
+            panic!("a test asked for screen recording")
+        }
+        fn capture(&self) -> Result<notrino_core::image::Frame, CaptureError> {
+            panic!("a test reached for the screen: give the controller a `Held`")
+        }
+    }
+
+    /// A fake screen whose captures each have a shade of their own, the first taken `first` after it is asked for: tells
+    /// one screenshot from another.
+    pub(crate) struct Shades {
+        n: std::sync::atomic::AtomicUsize,
+        first: Duration,
+    }
+
+    impl Shades {
+        pub(crate) fn new(first: Duration) -> Shades {
+            Shades { n: Default::default(), first }
+        }
+    }
+
+    impl ScreenCapture for Shades {
+        fn permission(&self) -> Permission {
+            Permission::Granted
+        }
+        fn request_permission(&self) -> Permission {
+            Permission::Granted
+        }
+        fn capture(&self) -> Result<notrino_core::image::Frame, CaptureError> {
+            let i = self.n.fetch_add(1, Ordering::SeqCst);
+            if i == 0 {
+                std::thread::sleep(self.first);
+            }
+            Ok(notrino_core::image::Frame { width: 2, height: 2, rgba: vec![(10 + 40 * i) as u8; 16].into() })
+        }
+    }
+
+    /// A fake screen Screen Recording isn't allowed on, nor will be when asked.
+    fn denied() -> FakeCapture {
+        FakeCapture { perm: Mutex::new(Permission::Denied), after_request: Permission::Denied, ..FakeCapture::granted() }
+    }
+
+    /// A fake screen whose captures Screen Recording, turned off since, refuses (`CaptureError::Revoked`).
+    struct TurnedOff;
+
+    impl ScreenCapture for TurnedOff {
+        fn permission(&self) -> Permission {
+            Permission::Granted
+        }
+        fn request_permission(&self) -> Permission {
+            Permission::Granted
+        }
+        fn capture(&self) -> Result<notrino_core::image::Frame, CaptureError> {
+            Err(CaptureError::Revoked)
+        }
+    }
+
+    /// A capture asked for and not taken yet: its handle, whether it is a retake, and where its result goes.
+    type Ask = (Arc<Asked>, bool, ShotLand);
+
+    /// A capture under way on a thread of its own, and where its result goes.
+    type Taking = (std::thread::JoinHandle<Result<ShotDto, CaptureError>>, ShotLand);
+
+    /// The screenshots a controller asks for (`ShotRunner`), each held until the test takes it: here (`take`), or on a
+    /// thread of its own (`start`), whose result lands here once the test waits for it (`join`), as the app's loop lands
+    /// it. Each is taken from `screen`, a fake, never the real screen, as the app's runner takes one
+    /// (`service::capture_asked_logic`, with `screen` for `st.capturer`).
+    pub(crate) struct Held {
+        st: Arc<AppState>,
+        screen: Arc<dyn ScreenCapture>,
+        waiting: RefCell<Vec<Ask>>,
+        running: RefCell<Vec<Taking>>,
+        /// Each capture asked for: whether it was a retake.
+        pub(crate) asked: RefCell<Vec<bool>>,
+    }
+
+    impl Held {
+        /// What takes `ctl`'s screenshots from here on, from `screen`.
+        pub(crate) fn on(ctl: &ComposeCtl, st: &Arc<AppState>, screen: impl ScreenCapture + 'static) -> Rc<Held> {
+            Held::over(ctl, st, Arc::new(screen))
+        }
+
+        /// `on`, with a screen the test keeps too.
+        pub(crate) fn over(ctl: &ComposeCtl, st: &Arc<AppState>, screen: Arc<dyn ScreenCapture>) -> Rc<Held> {
+            let held = Rc::new(Held { st: st.clone(), screen, waiting: RefCell::default(), running: RefCell::default(), asked: RefCell::default() });
+            let h = held.clone();
+            ctl.set_shot_runner(Rc::new(move |asked, retake, land| {
+                h.asked.borrow_mut().push(retake);
+                h.waiting.borrow_mut().push((asked, retake, land));
+            }));
+            held
+        }
+
+        /// Takes each screenshot waiting, here, and lands it.
+        pub(crate) fn take(&self) {
+            for (asked, retake, land) in self.waiting.take() {
+                land(capture(&self.st, &*self.screen, &asked, retake));
+            }
+        }
+
+        /// Starts taking each screenshot waiting, each on a thread of its own.
+        pub(crate) fn start(&self) {
+            for (asked, retake, land) in self.waiting.take() {
+                let (st, screen) = (self.st.clone(), self.screen.clone());
+                let t = std::thread::spawn(move || capture(&st, &*screen, &asked, retake));
+                self.running.borrow_mut().push((t, land));
+            }
+        }
+
+        /// Waits for those `start` started, and lands each, in the order they were asked for.
+        pub(crate) fn join(&self) {
+            for (t, land) in self.running.take() {
+                land(t.join().unwrap());
+            }
+        }
+
+        /// Those started and waiting, taken and landed.
+        pub(crate) fn land(&self) {
+            self.join();
+            self.take();
+        }
+    }
+
+    fn capture(st: &AppState, screen: &dyn ScreenCapture, asked: &Asked, retake: bool) -> Result<ShotDto, CaptureError> {
+        st.shots.capture_asked(asked, screen, retake, now()).map(|s| ShotDto::from(&s))
+    }
+
+    /// The screenshots the notes under `root` hold, by the note's first line, in its order.
+    fn screenshots_by_note(root: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        for p in note_files(root) {
+            let body = notrino_core::frontmatter::parse(&std::fs::read_to_string(&p).unwrap()).unwrap().body;
+            let Some(at) = body.find("](") else { continue };
+            let end = body[at..].find(')').map_or(body.len(), |e| at + e);
+            let png = std::fs::read(p.parent().unwrap().join(&body[at + 2..end])).unwrap();
+            out.push((body.lines().next().unwrap_or_default().to_string(), png));
+        }
+        out.sort();
+        out
+    }
+
+    /// The panel's dismissed drafts, newest first.
+    fn kept(st: &AppState) -> Vec<service::DraftDto> {
+        service::list_drafts_logic(st).unwrap()
+    }
+
+    /// A finished screenshot is taken as the save goes: the hide that follows clears the pending one, and the note has
+    /// it all the same.
+    #[test]
+    fn a_save_with_a_screenshot_takes_it_before_the_hide() {
+        let r = rig();
+        let shots = Held::on(&r.ctl, &r.st, FakeCapture::granted());
+        r.ctl.fresh_show();
+        r.ctl.toggle_shot();
+        shots.land();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        assert!(r.st.shots.take(Duration::ZERO).is_none(), "taken by the save, none pending");
+        drop(hold);
+        land(&r);
+        assert_eq!(r.heard.said(), ["Saved"], "not \"no screenshot\"");
+        let f = notes_created(r._d.path());
+        assert!(f.len() == 1 && f[0].0.contains("screen-"), "{f:?}");
+    }
+
+    /// 📷 pressed just before ⌘↩, the capture still being taken (slow here): the save claims it, the hide leaves it
+    /// alone, and the note has it once the capture finished.
+    #[test]
+    fn a_capture_in_flight_at_save_is_claimed_not_dropped() {
+        let r = rig();
+        let shots = Held::on(&r.ctl, &r.st, FakeCapture { delay: ms(200), ..FakeCapture::granted() });
+        r.ctl.fresh_show();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        r.ctl.toggle_shot();
+        shots.start();
+        std::thread::sleep(ms(50)); // the capture is under way
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        shots.join();
+        drop(hold);
+        land(&r);
+        assert_eq!(r.heard.said(), ["Saved"], "not \"no screenshot\"");
+        let f = notes_created(r._d.path());
+        assert!(f.len() == 1 && f[0].0.contains("screen-"), "{f:?}");
+    }
+
+    /// I1: a claimed capture whose save fails after the hide comes back with the text: the kept draft has it, nothing is
+    /// left pending for the next show, and ⌥⌘Z brings back both.
+    // Unix only: it moves the notes folder with the rig's index open in it, which Windows refuses (a file is open).
+    #[cfg(unix)]
+    #[test]
+    fn a_claimed_capture_whose_save_fails_after_the_hide_comes_back_with_its_draft() {
+        let r = rig();
+        let shots = Held::on(&r.ctl, &r.st, Shades::new(ms(200)));
+        r.ctl.fresh_show();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        r.ctl.toggle_shot();
+        shots.start();
+        std::thread::sleep(ms(50)); // under way
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        shots.land();
+        let away = r._d.path().with_extension("away");
+        std::fs::rename(r._d.path(), &away).unwrap();
+        drop(hold);
+        land(&r);
+        std::fs::rename(&away, r._d.path()).unwrap();
+        assert_eq!(r.heard.said(), ["Notes folder isn't available · text kept · ⌥⌘Z to restore"]);
+        let kept = kept(&r.st);
+        assert!(kept.len() == 1 && kept[0].text.trim() == "a" && kept[0].has_screenshot, "{kept:?}");
+        assert!(r.st.shots.take(Duration::ZERO).is_none(), "nothing pending for the next show");
+        r.ctl.fresh_show();
+        assert!(r.ctl.restore(""));
+        assert_eq!(r.ctl.take_load().as_deref(), Some("a"));
+        assert!(r.ctl.compose().shot.is_some(), "with its screenshot");
+    }
+
+    /// I3: a claimed screenshot is its save's, even while that save waits behind a held worker and the panel opens again,
+    /// its precapture and 📷 taking screenshots of their own: each note has its own.
+    #[test]
+    fn a_claimed_screenshot_is_its_saves_while_the_next_show_takes_its_own() {
+        let r = rig();
+        let screen: Arc<dyn ScreenCapture> = Arc::new(Shades::new(ms(200)));
+        let shots = Held::over(&r.ctl, &r.st, screen.clone());
+        r.ctl.fresh_show();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        r.ctl.toggle_shot();
+        shots.start();
+        std::thread::sleep(ms(50)); // under way
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        shots.land();
+        r.ctl.fresh_show();
+        assert!(notrino_app::capture::precapture(&r.st.shots, &*screen, true, r.st.shots.gen(), now()), "the new show's precapture");
+        r.ctl.toggle_shot();
+        shots.land();
+        assert!(r.ctl.compose().shot.is_some(), "the new show's chip");
+        r.ctl.edited("b");
+        r.ctl.save("b");
+        hide_after_save(&r, "b");
+        drop(hold);
+        land(&r);
+        assert_eq!(r.heard.said(), ["Saved", "Saved"], "neither went without");
+        let by_note = screenshots_by_note(r._d.path());
+        assert_eq!(by_note.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert_ne!(by_note[0].1, by_note[1].1, "each has its own");
+    }
+
+    /// Review B3: a save that took the screenshot stalls (the notes folder stops answering mid-save: blocked here right
+    /// after it took the screenshot), the hide follows, then the save fails. The hide kept the text as a dismissed draft
+    /// with the screenshot the save took (so a quit or a crash meanwhile loses neither); the copy the failed save hands
+    /// back is dropped, nothing says the screenshot is lost, the icon says how to get it back, and a restore brings back
+    /// the text with the screenshot pending again.
+    #[test]
+    fn a_late_save_that_fails_after_a_hide_gives_its_screenshot_back() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let r = rig_with(|st| {
+            // The save waits in its job for `go`: on the I/O worker's own thread.
+            st.io = notrino_app::io_worker::IoWorker::new();
+            st.timeouts.save = ms(20);
+            *st.shot_taken_hook.lock().unwrap() = Some(Box::new(move || {
+                let _ = wait.recv();
+            }));
+        });
+        let shots = Held::on(&r.ctl, &r.st, FakeCapture::granted());
+        r.ctl.fresh_show();
+        r.ctl.toggle_shot();
+        shots.land();
+        r.ctl.edited("a");
+        let (seq, late) = r.ctl.compose.borrow_mut().save(&r.st, now()).expect("sent");
+        // Once it runs, the save fails: its year folder can't be made.
+        std::fs::write(r._d.path().join(now().format("%Y").to_string()), "in the way").unwrap();
+        assert!(r.ctl.release("a"));
+        r.ctl.hidden("a");
+        assert!(kept(&r.st)[0].has_screenshot, "the hide kept the save's too");
+        go.send(()).unwrap();
+        r.ctl.late_saved(seq, "a".into(), vec![], late.wait());
+        assert!(note_files(r._d.path()).is_empty());
+        let kept = kept(&r.st);
+        assert!(kept.len() == 1 && kept[0].text.trim() == "a" && kept[0].has_screenshot, "its draft has it: {kept:?}");
+        assert_eq!(r.heard.said(), ["Note couldn't be saved · text kept · ⌥⌘Z to restore"], "nothing says it is lost");
+        r.ctl.fresh_show();
+        assert_eq!(r.ctl.take_load(), None, "blank");
+        assert!(r.ctl.restore(""));
+        assert_eq!(r.ctl.take_load().as_deref().map(str::trim), Some("a"));
+        assert!(r.ctl.compose().shot.is_some());
+        assert!(r.st.shots.take(Duration::ZERO).is_some(), "pending again: a save attaches it");
+    }
+
+    /// Final review I2: a screenshot alone (no text), its save failing after the hide: the hide's draft kept the
+    /// screenshot the save took, so the icon's way back is true, and ⌥⌘Z brings the screenshot back.
+    // Unix only: it moves the notes folder with the rig's index open in it, which Windows refuses (a file is open).
+    #[cfg(unix)]
+    #[test]
+    fn a_screenshot_alone_whose_save_fails_after_the_hide_comes_back_with_restore() {
+        let r = rig();
+        let shots = Held::on(&r.ctl, &r.st, FakeCapture::granted());
+        r.ctl.fresh_show();
+        r.ctl.toggle_shot();
+        shots.land();
+        let hold = r.st.io.hold();
+        r.ctl.save("");
+        hide_after_save(&r, "");
+        let away = r._d.path().with_extension("away");
+        std::fs::rename(r._d.path(), &away).unwrap();
+        drop(hold);
+        land(&r);
+        std::fs::rename(&away, r._d.path()).unwrap();
+        assert_eq!(r.heard.said(), ["Notes folder isn't available · text kept · ⌥⌘Z to restore"]);
+        let kept = kept(&r.st);
+        assert!(kept.len() == 1 && kept[0].has_screenshot, "{kept:?}");
+        r.ctl.fresh_show();
+        assert!(r.ctl.restore(""));
+        assert!(r.ctl.compose().shot.is_some(), "the screenshot is back");
+        assert!(r.st.shots.take(Duration::ZERO).is_some(), "pending again: a save attaches it");
+    }
+
+    /// Final review I2 (T6 M9): a save not landed by its limit (100 ms here) with the panel hidden, but no kept draft
+    /// holds what it saves (a screenshot alone, which the drafts folder refused at the hide: the hide holds it for the
+    /// next show). The icon promises no ⌥⌘Z: the panel's own line waits for the next show, which brings it back.
+    #[test]
+    fn the_stuck_line_promises_no_restore_without_a_kept_draft() {
+        let r = rig_with(|st| st.timeouts.save = ms(100));
+        let shots = Held::on(&r.ctl, &r.st, FakeCapture::granted());
+        r.ctl.fresh_show();
+        r.ctl.toggle_shot();
+        shots.land();
+        r.st.refuse_drafts();
+        let hold = r.st.io.hold();
+        r.ctl.save("");
+        hide_after_save(&r, "");
+        std::thread::sleep(ms(150));
+        service::poll_stalled();
+        assert!(r.heard.said().iter().all(|t| !t.contains("⌥⌘Z")), "{:?}", r.heard.said());
+        assert_eq!(r.ctl.compose().line(), Some("Notes folder isn't responding · text kept here"));
+        assert!(r.ctl.compose().retained.as_ref().is_some_and(|k| k.shot.is_some()), "the next show brings it back");
+        drop(hold);
+        land(&r);
+        r.st.allow_drafts();
+    }
+
+    /// One screenshot at a time: a press, or the shortcut, while one is being taken asks again, as the Slint app's
+    /// compose does, but takes no other (`Shots::capture_asked` waits for the one under way and gives it back): the chip
+    /// shows that one. Once it landed, a press takes it off, and the next takes another. (The Slint app's test presses
+    /// on a note being edited, whose screenshots are 2b's.)
+    #[test]
+    fn a_second_press_while_one_runs_starts_nothing() {
+        let r = rig();
+        let screen = Arc::new(FakeCapture { delay: ms(100), ..FakeCapture::granted() });
+        let shots = Held::over(&r.ctl, &r.st, screen.clone());
+        r.ctl.fresh_show();
+        r.ctl.toggle_shot();
+        shots.start();
+        std::thread::sleep(ms(30)); // under way
+        r.ctl.toggle_shot();
+        r.ctl.request_shot();
+        shots.start();
+        shots.land();
+        assert_eq!(screen.captures.load(Ordering::SeqCst), 1, "one screenshot taken");
+        assert!(r.ctl.compose().shot.is_some(), "on the chip");
+        r.ctl.toggle_shot();
+        assert!(r.ctl.compose().shot.is_none(), "taken off");
+        r.ctl.toggle_shot();
+        shots.land();
+        assert_eq!(screen.captures.load(Ordering::SeqCst), 2, "once it landed, another");
+        assert!(r.ctl.compose().shot.is_some());
+    }
+
+    #[test]
+    fn the_screenshot_hotkey_captures_only_without_a_shot() {
+        let r = rig();
+        let shots = Held::on(&r.ctl, &r.st, FakeCapture::granted());
+        assert!(r.ctl.request_shot());
+        assert_eq!(*shots.asked.borrow(), [false]);
+        r.ctl.compose.borrow_mut().shot = Some(ShotDto { thumb: String::new(), captured: String::new() });
+        assert!(!r.ctl.request_shot());
+        assert_eq!(shots.asked.borrow().len(), 1, "none started");
+    }
+
+    /// Auto-screenshot on (`screenshot_default`): a show captures one as 📷 would. Turned off and on again by the ⋯
+    /// menu's row, it captures only while none is attached.
+    #[test]
+    fn auto_screenshot_captures_at_the_show_and_when_turned_on_with_none_attached() {
+        let r = rig_with(|st| st.settings.set(Settings { screenshot_default: true, ..st.settings.get() }));
+        let shots = Held::on(&r.ctl, &r.st, FakeCapture::granted());
+        r.ctl.fresh_show();
+        assert_eq!(*shots.asked.borrow(), [false], "as 📷 would");
+        shots.land();
+        assert!(r.ctl.compose().shot.is_some());
+        r.ctl.toggle_auto_shot();
+        r.ctl.toggle_auto_shot();
+        assert_eq!(shots.asked.borrow().len(), 1, "one is attached");
+        r.ctl.toggle_shot();
+        r.ctl.toggle_auto_shot();
+        assert!(!r.ctl.compose().auto_shot);
+        r.ctl.toggle_auto_shot();
+        assert_eq!(shots.asked.borrow().len(), 2, "none attached: one is taken");
+        r.ctl.hidden("");
+        r.st.settings.set(Settings { screenshot_default: false, ..r.st.settings.get() });
+        r.ctl.fresh_show();
+        assert_eq!(shots.asked.borrow().len(), 2, "off: the show takes none");
+    }
+
+    /// A capture that fails says so in the panel's line, and the next press tries again. (The Slint app's test captures
+    /// for a note being edited: 2b's.)
+    #[test]
+    fn a_failed_capture_says_so() {
+        let r = rig();
+        let shots = Held::on(&r.ctl, &r.st, denied());
+        r.ctl.fresh_show();
+        r.ctl.toggle_shot();
+        shots.land();
+        assert_eq!(line(&r.ctl).0.as_deref(), Some("Screen recording isn't allowed · allow it in System Settings"));
+        assert!(r.ctl.compose().shot.is_none());
+        r.ctl.toggle_shot();
+        assert_eq!(shots.asked.borrow().len(), 2, "the next press tries again");
+    }
+
+    /// A failure from an earlier show says nothing: the panel hid and showed again before the capture failed.
+    #[test]
+    fn a_failed_capture_from_an_earlier_show_says_nothing() {
+        let r = rig();
+        let shots = Held::on(&r.ctl, &r.st, denied());
+        r.ctl.fresh_show();
+        r.ctl.toggle_shot();
+        r.ctl.hidden("");
+        r.ctl.fresh_show();
+        shots.land();
+        assert_eq!(line(&r.ctl), (None, false), "nothing in the new show");
+        assert!(r.heard.said().is_empty(), "nor on the icon: {:?}", r.heard.said());
+    }
+
+    /// Screen Recording turned off: the capture says so once a session; later ones don't say it again.
+    #[test]
+    fn a_revoked_capture_is_said_once_per_session() {
+        const OFF: &str = "Screen recording was turned off · turn it on in System Settings";
+        let r = rig();
+        let shots = Held::on(&r.ctl, &r.st, TurnedOff);
+        r.ctl.fresh_show();
+        r.ctl.toggle_shot();
+        shots.land();
+        assert_eq!(line(&r.ctl).0.as_deref(), Some(OFF));
+        r.ctl.hidden("");
+        r.ctl.fresh_show();
+        assert_eq!(line(&r.ctl), (None, false), "the last show's line is over");
+        r.ctl.toggle_shot();
+        shots.land();
+        assert_eq!(line(&r.ctl), (None, false), "said once a session");
+        assert!(r.heard.said().is_empty(), "nor on the icon: {:?}", r.heard.said());
+    }
+
+    /// Before the app gives what takes them, a screenshot asked for takes none: it says they aren't supported here.
+    #[test]
+    fn without_a_runner_no_screenshot_is_taken() {
+        let r = rig();
+        r.ctl.fresh_show();
+        r.ctl.toggle_shot();
+        r.ml.run_posted();
+        assert_eq!(line(&r.ctl).0.as_deref(), Some("Screenshots aren't supported here · notes save without them"));
+        assert!(r.ctl.compose().shot.is_none());
     }
 }

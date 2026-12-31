@@ -40,6 +40,9 @@ global-hotkey = "0.9"
 tray-icon = "0.26"
 raw-window-handle = "0.6"
 velopack = "=1.2.161"
+# The screenshot's thumbnail, a PNG data URL, decoded for GPUI (`panel::chips`), at notrino-core's versions.
+image = { version = "0.25", default-features = false, features = ["png"] }
+base64 = "0.22"
 
 # The panel host (`panel::host::macos`), at notrino-app's versions.
 [target.'cfg(target_os = "macos")'.dependencies]

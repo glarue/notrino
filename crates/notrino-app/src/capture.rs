@@ -9,6 +9,13 @@ use crate::platform::{CaptureError, Permission, ScreenCapture};
 
 pub const THUMB_W: u32 = 320;
 
+/// Fits a thumbnail inside the chip's 160x64 box like the WebKit panel: never upscaled, aspect kept.
+pub fn fit_thumb(w: u32, h: u32) -> (f32, f32) {
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    let s = (160.0 / w).min(64.0 / h).min(1.0);
+    ((w * s).round(), (h * s).round())
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingShot {
     pub png: Arc<notrino_core::pagebuf::PageBuf>,
@@ -465,6 +472,13 @@ mod tests {
 
     fn now() -> DateTime<FixedOffset> {
         chrono::Local::now().fixed_offset()
+    }
+
+    #[test]
+    fn thumb_fits_the_chip_box() {
+        assert_eq!(fit_thumb(320, 200), (102.0, 64.0));
+        assert_eq!(fit_thumb(2, 2), (2.0, 2.0));
+        assert_eq!(fit_thumb(400, 50), (160.0, 20.0));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! the popup at its caret (`popup`), what it keeps of the text (`compose_ctl`), the window's growth (`room`), the
 //! trace's frame events, the two seams the shell host drives it through (`ops`), and the native window on this system
 //! (`host`).
+pub mod chips;
 pub mod compose_ctl;
 pub mod editor;
 pub mod footer;
@@ -157,6 +158,10 @@ impl PanelUi for PanelUiHandle {
 
     fn text_kept_nowhere(&self) -> bool {
         self.ctl.text_kept_nowhere()
+    }
+
+    fn request_shot(&self) {
+        self.ctl.request_shot();
     }
 }
 

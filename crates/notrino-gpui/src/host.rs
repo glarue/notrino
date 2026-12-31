@@ -163,7 +163,7 @@ impl<P: PanelOps, U: PanelUi> Host for ShellHost<P, U> {
     }
 
     fn request_shot(&mut self) {
-        log::info!("the screenshot button isn't ported yet (phase 2)");
+        self.ui.request_shot();
     }
 
     fn show_viewer(&mut self) -> bool {
@@ -191,7 +191,7 @@ impl<P: PanelOps, U: PanelUi> Host for ShellHost<P, U> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::panel::compose_ctl::tests::{current_draft, drafts, note_files, rig as compose_rig, rig_with as compose_rig_with, waits};
+    use crate::panel::compose_ctl::tests::{current_draft, drafts, note_files, rig as compose_rig, rig_with as compose_rig_with, waits, Held};
     use crate::panel::compose_ctl::ComposeCtl;
     use crate::panel::ops::FakePanel;
     use notrino_app::panel::compose::AUTOSAVE_DELAY;
@@ -392,6 +392,9 @@ mod tests {
         fn text_kept_nowhere(&self) -> bool {
             self.ctl.text_kept_nowhere()
         }
+        fn request_shot(&self) {
+            self.ctl.request_shot();
+        }
     }
 
     /// Each step a test logs, with whether the index was marked closed by then.
@@ -430,6 +433,7 @@ mod tests {
         fn text_kept_nowhere(&self) -> bool {
             false
         }
+        fn request_shot(&self) {}
     }
 
     /// The Slint app's `flush_before_exit`, as far as this phase has it: the I/O worker drained (a write held 50 ms
@@ -519,6 +523,24 @@ mod tests {
         assert!(warned.iter().all(|w| !w.contains("lost")), "{warned:?}");
         assert!(r.st.unsaved.lock().unwrap().is_empty());
         assert!(drafts(&r.st).iter().any(|t| t == "waiting"), "written");
+    }
+
+    /// The screenshot shortcut shows the panel and asks compose for one; again, with one attached, it raises the panel
+    /// and asks for none.
+    #[test]
+    fn the_screenshot_shortcut_shows_the_panel_and_asks_compose_for_one() {
+        let r = compose_rig();
+        let shots = Held::on(&r.ctl, &r.st, notrino_app::capture::fakes::FakeCapture::granted());
+        let (mut host, _) = host_over(r.st.clone(), Typed::new(&r.ctl));
+        let mut shell = Shell::new(WindowBehavior::Normal);
+        shell.handle(Input::ShotHotkey, &mut host);
+        assert!(r.ctl.visible(), "shown");
+        assert_eq!(shots.asked.borrow().len(), 1);
+        shots.land();
+        assert!(r.ctl.compose().shot.is_some());
+        shell.handle(Input::ShotHotkey, &mut host);
+        assert_eq!(shots.asked.borrow().len(), 1, "one is attached");
+        assert!(host.panel.calls().contains(&"raise".to_string()), "{:?}", host.panel.calls());
     }
 
     /// ⌘↩ in the panel the host drives: the save is sent, and the panel lets go as the Shell has it for `Input::Saved`

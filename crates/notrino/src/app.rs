@@ -1091,13 +1091,6 @@ fn sync_rows(model: &slint::VecModel<crate::TagItem>, items: Vec<crate::TagItem>
     }
 }
 
-/// Fits a thumbnail inside the chip's 160x64 box like the WebKit panel: never upscaled, aspect kept.
-pub fn fit_thumb(w: u32, h: u32) -> (f32, f32) {
-    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
-    let s = (160.0 / w).min(64.0 / h).min(1.0);
-    ((w * s).round(), (h * s).round())
-}
-
 fn decode_thumb(shot: &ShotDto) -> Option<(slint::Image, f32, f32)> {
     use base64::Engine;
     let b64 = shot.thumb.strip_prefix("data:image/png;base64,")?;
@@ -1105,7 +1098,7 @@ fn decode_thumb(shot: &ShotDto) -> Option<(slint::Image, f32, f32)> {
     let img = image::load_from_memory(&bytes).ok()?.into_rgba8();
     let (w, h) = img.dimensions();
     let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(img.as_raw(), w, h);
-    let (fw, fh) = fit_thumb(w, h);
+    let (fw, fh) = crate::capture::fit_thumb(w, h);
     Some((slint::Image::from_rgba8(buf), fw, fh))
 }
 
@@ -4587,13 +4580,6 @@ pub(crate) mod key_tests {
         }
         ui.set_save_label("Save edit".into());
         assert!(button(&ui, "Save edit"));
-    }
-
-    #[test]
-    fn thumb_fits_the_chip_box() {
-        assert_eq!(fit_thumb(320, 200), (102.0, 64.0));
-        assert_eq!(fit_thumb(2, 2), (2.0, 2.0));
-        assert_eq!(fit_thumb(400, 50), (160.0, 20.0));
     }
 
     // ---- editing through the real `Ctl` wiring ----

@@ -1,7 +1,7 @@
-//! The panel's view: the card at the window's bottom, with the editor and the footer, and what it draws over itself (the
-//! popup, the line's bubble, the prompt a discard asks first). Its inputs go to the shell through `raise`. The card is
-//! as tall as `Room` lets it be, and the view tells the room what its text wants. What is typed goes to the compose
-//! controller (`ComposeCtl`), which keeps it.
+//! The panel's view: the card at the window's bottom, with the editor, the screenshot chip and the footer, and what it
+//! draws over itself (the popup, the line's bubble, the prompt a discard asks first). Its inputs go to the shell through
+//! `raise`. The card is as tall as `Room` lets it be, and the view tells the room what its text wants. What is typed
+//! goes to the compose controller (`ComposeCtl`), which keeps it.
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use gpui::{canvas, deferred, div, prelude::*, px, AnyElement, App, Context, Div, Entity};
 use gpui::{FocusHandle, Focusable, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Size};
-use gpui::{Subscription, Window};
+use gpui::{RenderImage, Subscription, Window};
 use gpui_component::input::{Redo, Undo};
 use gpui_component::native_menu::NativeMenu;
 use notrino_app::appstate::AppState;
@@ -22,6 +22,7 @@ use notrino_app::spell::SpellChecker;
 use notrino_app::theme::tokens::Tokens;
 use notrino_core::Settings;
 
+use super::chips::{self, CHIP_H};
 use super::compose_ctl::ComposeCtl;
 use super::editor::{Editor, EditorEvent};
 use super::footer::{self, Measured, FORMAT_BAR_H};
@@ -37,7 +38,7 @@ use crate::dispatch::defer_native;
 use crate::fonts::Fonts;
 use crate::keys::{self, LineButton, NewNote, OpenBrowse, OpenMenu, OpenRecent, OpenSearch, OpenSettings, QuitApp};
 use crate::keys::{PopupAccept, PopupClose, PopupDown, PopupUp, RestoreDraft, Save, SwitchMode, ToggleFormatBar};
-use crate::keys::{ConfirmNo, Discard, ToggleSpelling};
+use crate::keys::{ConfirmNo, Discard, Screenshot, ToggleAutoShot, ToggleSpelling};
 use crate::settings::{MotionGlobal, SettingsGlobal};
 use crate::theme::{color, ThemeGlobal, FONT_PX};
 
@@ -117,6 +118,8 @@ pub struct PanelView {
     asking: Option<Asking>,
     /// The prompt's keyboard: while it asks, the keys go to it and not to the editor.
     confirm_focus: FocusHandle,
+    /// The screenshot's thumbnail, as its data URL and as the chip draws it (`sync_thumb`).
+    thumb: Option<(String, Option<Arc<RenderImage>>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -181,6 +184,7 @@ impl PanelView {
             popup,
             asking: None,
             confirm_focus: cx.focus_handle(),
+            thumb: None,
             _subscriptions,
         }
     }
@@ -226,6 +230,7 @@ impl PanelView {
         } else {
             self.load_if_any(window, cx);
         }
+        self.fit(cx); // the chip came or went
         cx.notify();
     }
 
@@ -337,6 +342,32 @@ impl PanelView {
         });
         self.deps.ctl.hidden(&text);
         self.load_from_ctl(window, cx);
+        // A hidden window may draw nothing until the next show.
+        self.sync_thumb(window, cx);
+    }
+
+    /// The thumbnail for the screenshot compose holds: made once per screenshot (`chips::thumb`), and the last one freed
+    /// as it goes or changes (GPUI frees no image it is handed).
+    fn sync_thumb(&mut self, window: &mut Window, cx: &mut App) {
+        let c = self.deps.ctl.compose();
+        let want = c.shot.as_ref();
+        if want.map(|s| &s.thumb) == self.thumb.as_ref().map(|(t, _)| t) {
+            return;
+        }
+        if let Some((_, Some(old))) = self.thumb.take() {
+            cx.drop_image(old, Some(window));
+        }
+        self.thumb = want.map(|s| (s.thumb.clone(), chips::thumb(s)));
+    }
+
+    /// The chip's thumbnail, if the screenshot's decoded.
+    pub(super) fn thumb_image(&self) -> Option<Arc<RenderImage>> {
+        self.thumb.as_ref().and_then(|(_, i)| i.clone())
+    }
+
+    /// The chip shows: compose holds a screenshot.
+    fn chip_shows(&self) -> bool {
+        self.deps.ctl.compose().shot.is_some()
     }
 
     /// The committed text: what a hide keeps, and what Quit writes.
@@ -389,9 +420,9 @@ impl PanelView {
         }
     }
 
-    /// What the card holds besides the editor: the padding and the footer, and Aa's bar while it shows.
+    /// What the card holds besides the editor: the padding and the footer, and the chip and Aa's bar while they show.
     fn chrome_h(&self) -> i32 {
-        CHROME_H + if self.format_bar { FORMAT_BAR_H } else { 0 }
+        CHROME_H + if self.chip_shows() { CHIP_H } else { 0 } + if self.format_bar { FORMAT_BAR_H } else { 0 }
     }
 
     /// Asks for the card its text wants. The same again costs nothing.
@@ -673,6 +704,7 @@ fn card(k: &Tokens) -> Div {
 
 impl Render for PanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_thumb(window, cx);
         let theme = cx.global::<ThemeGlobal>();
         let k = theme.tokens.see_through(theme.card_alpha);
         let ui_font = cx.global::<Fonts>().ui.clone();
@@ -684,6 +716,7 @@ impl Render for PanelView {
         // the footer forgets the trash button.
         let anchor = self.measured.trash.get().or(self.measured.more.get());
         let footer = footer::footer(self, cx);
+        let chip = self.chip_shows().then(|| chips::shot_chip(self, cx));
         let window_w = window.viewport_size().width;
         let bubble = self.bubble.as_ref().filter(|b| self.room.has_room(b.claim)).zip(self.measured.line.get()).map(|(b, line)| {
             let at = prompt::place(b.size, line, window_w);
@@ -765,6 +798,8 @@ impl Render for PanelView {
             .on_action(cx.listener(|this, _: &OpenMenu, window, cx| this.open_menu(window, cx)))
             .on_action(cx.listener(|this, _: &LineButton, window, cx| this.line_button(window, cx)))
             .on_action(cx.listener(|this, _: &Discard, window, cx| this.ask_discard(window, cx)))
+            .on_action(cx.listener(|this, _: &Screenshot, _, _| this.deps.ctl.toggle_shot()))
+            .on_action(cx.listener(|this, _: &ToggleAutoShot, _, _| this.deps.ctl.toggle_auto_shot()))
             // Call 1: bound, and nothing yet.
             .on_action(|_: &OpenSearch, _, _| {})
             .on_action(|_: &OpenRecent, _, _| {})
@@ -782,6 +817,7 @@ impl Render for PanelView {
             .text_size(px(FONT_PX))
             .text_color(color(k.fg))
             .child(self.editor.clone())
+            .children(chip)
             .child(footer)
             .children(footer::corner_mark(cx))
             .child(after.absolute().size_0());
@@ -794,7 +830,7 @@ impl Render for PanelView {
 pub(crate) mod tests {
     use super::*;
     use crate::dispatch::run_deferred;
-    use crate::panel::compose_ctl::tests::{current_draft, drafts, hooks, note_files, Heard, DISCARDED, PROMPT};
+    use crate::panel::compose_ctl::tests::{current_draft, drafts, hooks, note_files, Heard, Held, NoScreen, Shades, DISCARDED, PROMPT};
     use crate::panel::compose_ctl::{Hooks, SaveHooks};
     use crate::panel::ops::FakePanel;
     use crate::panel::popup::HINT;
@@ -823,6 +859,7 @@ pub(crate) mod tests {
         let root = dir.path().join("notes");
         std::fs::create_dir(&root).expect("a notes folder");
         let mut st = AppState::open(Settings { root, ..settings }).expect("the app state");
+        st.capturer = Arc::new(NoScreen);
         f(&mut st);
         let (st, redraw, heard) = (Arc::new(st), Redraw::default(), Rc::new(Heard::default()));
         let hooks = Hooks { redraw: redraw.hook(), ..hooks(&heard) };
@@ -2310,10 +2347,12 @@ pub(crate) mod tests {
     }
 
     /// The Slint app's test of the panel's keys, the new note's: ⌘Z on a blank box restores, and with text it is the
-    /// editor's undo; ⌘B and ⌘I wrap; ⌘↩ saves, with no newline. (Its ⌃⇧S is Task 13's.)
+    /// editor's undo; ⌘B and ⌘I wrap; ⇧⌘S attaches a screenshot and takes it off (the Mac's alone: elsewhere it does
+    /// nothing); ⌘↩ saves, with no newline.
     #[gpui::test]
     fn compose_shortcuts_fire_their_callbacks(cx: &mut TestAppContext) {
         let (view, cx, s) = saving_panel(cx, |st| seed_draft(st, "kept"));
+        let shots = Held::on(&s.ctl, &s.st, notrino_app::capture::fakes::FakeCapture::granted());
         keys(cx, "secondary-z");
         assert_eq!(editor_text(&view, cx), "kept", "a blank box: ⌘Z restores");
         type_text(cx, " abc");
@@ -2323,6 +2362,16 @@ pub(crate) mod tests {
         assert_eq!(editor_text(&view, cx), "**kept**");
         keys(cx, "secondary-i");
         assert_eq!(editor_text(&view, cx), "***kept***");
+        let mac = cfg!(target_os = "macos");
+        keys(cx, "secondary-shift-s");
+        shots.take();
+        settle(cx);
+        assert_eq!(s.ctl.compose().shot.is_some(), mac, "⇧⌘S attaches one");
+        keys(cx, "secondary-shift-s");
+        settle(cx);
+        assert!(s.ctl.compose().shot.is_none(), "and takes it off");
+        assert_eq!(shots.asked.borrow().len(), usize::from(mac));
+        assert_eq!(editor_text(&view, cx), "***kept***", "nothing typed");
         cmd_return(cx);
         let notes = note_files(s.st.store.root());
         assert_eq!(notes.len(), 1);
@@ -3420,5 +3469,142 @@ pub(crate) mod tests {
         land(&s, cx);
         s.st.allow_drafts();
         assert_eq!(s.notes(), 1);
+    }
+
+    // --- the screenshot chip
+
+    /// The screenshots `view`'s controller asks for, held for the test, taken from `screen` (a fake).
+    fn shots_of(view: &Entity<PanelView>, cx: &mut VisualTestContext, screen: impl notrino_app::platform::ScreenCapture + 'static) -> Rc<Held> {
+        Held::on(&ctl(view, cx), &state(view, cx), screen)
+    }
+
+    /// The screenshots asked for, taken and landed, and the view drawn with them.
+    fn shots_shown(shots: &Held, cx: &mut VisualTestContext) {
+        shots.land();
+        settle(cx);
+    }
+
+    /// The thumbnail the chip draws, if it draws one.
+    fn thumb_id(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Option<gpui::ImageId> {
+        view.read_with(cx, |v, _| v.thumb_image().map(|i| i.id))
+    }
+
+    /// 📷 (the Mac's alone; elsewhere the controller is asked as a restore's screenshot would come): the chip shows under
+    /// the editor with the thumbnail, ↻ and ×, and the card asks for its 70 px. ↻ takes another, with an image of its
+    /// own; × takes it off, its image freed, and the 70 px are given back.
+    #[gpui::test]
+    fn the_chip_shows_with_retake_and_remove_and_the_card_asks_for_70_more(cx: &mut TestAppContext) {
+        let (view, ops, cx) = panel_in_a_window(cx);
+        let shots = shots_of(&view, cx, Shades::new(Duration::ZERO));
+        settle(cx);
+        assert!(find(cx, "Retake").is_none());
+        #[cfg(target_os = "macos")]
+        click(cx, "Attach screenshot");
+        #[cfg(not(target_os = "macos"))]
+        ctl(&view, cx).toggle_shot();
+        shots_shown(&shots, cx);
+        assert_eq!(ops.at.get(), Rect { y: 740 - 310, h: 310, ..CARD });
+        assert!(find(cx, "Screenshot").is_some_and(|f| f.role == "Image"), "the thumbnail");
+        assert!(find(cx, "Retake").is_some() && find(cx, "Remove screenshot").is_some());
+        let first = thumb_id(&view, cx).expect("an image");
+        click(cx, "Retake");
+        assert_eq!(*shots.asked.borrow(), [false, true], "a retake");
+        shots_shown(&shots, cx);
+        let second = thumb_id(&view, cx).expect("an image");
+        assert_ne!(first, second, "the new one's own");
+        click(cx, "Remove screenshot");
+        settle(cx);
+        assert!(find(cx, "Retake").is_none() && find(cx, "Screenshot").is_none());
+        assert!(ctl(&view, cx).compose().shot.is_none());
+        assert_eq!(thumb_id(&view, cx), None, "its image freed");
+        assert_eq!(ops.at.get(), CARD, "the 70 px given back");
+    }
+
+    /// A hide keeps the screenshot with the text as a dismissed draft, and the chip goes with them. The next show is
+    /// blank; ⌘Z there brings back both, the screenshot on the chip and pending again.
+    #[gpui::test]
+    fn a_hide_keeps_the_screenshot_with_its_draft_and_a_restore_brings_it_back(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        let shots = shots_of(&view, cx, notrino_app::capture::fakes::FakeCapture::granted());
+        let st = state(&view, cx);
+        type_text(cx, "with a screenshot");
+        ctl(&view, cx).toggle_shot();
+        shots_shown(&shots, cx);
+        assert!(find(cx, "Screenshot").is_some());
+        hide(&view, cx);
+        let kept = notrino_app::service::list_drafts_logic(&st).unwrap();
+        assert!(kept.len() == 1 && kept[0].has_screenshot, "{kept:?}");
+        assert_eq!(thumb_id(&view, cx), None, "the chip's image freed");
+        show(&view, cx);
+        settle(cx);
+        assert!(find(cx, "Retake").is_none(), "a new show is blank");
+        keys(cx, "secondary-z");
+        settle(cx);
+        assert_eq!(field_text(cx), "with a screenshot");
+        assert!(find(cx, "Screenshot").is_some() && find(cx, "Retake").is_some(), "the screenshot is back on the chip");
+        assert!(st.shots.take(Duration::ZERO).is_some(), "pending again: a save attaches it");
+    }
+
+    /// ⌘↩ with a screenshot alone saves a note that holds it, and the panel hides.
+    #[gpui::test]
+    fn a_screenshot_alone_can_be_saved(cx: &mut TestAppContext) {
+        let (view, cx, s) = saving_panel(cx, |_| {});
+        let shots = Held::on(&s.ctl, &s.st, notrino_app::capture::fakes::FakeCapture::granted());
+        assert!(!s.ctl.can_save(), "nothing to save yet");
+        #[cfg(target_os = "macos")]
+        click(cx, "Attach screenshot");
+        #[cfg(not(target_os = "macos"))]
+        s.ctl.toggle_shot();
+        shots_shown(&shots, cx);
+        assert_eq!(editor_text(&view, cx), "");
+        cmd_return(cx);
+        assert_eq!(s.shell.take(), ["begin", "end", "saved"], "saved and hidden");
+        land(&s, cx);
+        let notes = note_files(s.st.store.root());
+        assert_eq!(notes.len(), 1);
+        let body = notrino_core::frontmatter::parse(&std::fs::read_to_string(&notes[0]).unwrap()).unwrap().body;
+        assert!(body.contains("screen-"), "{body}");
+        assert_eq!(s.heard.said(), ["Saved"]);
+    }
+
+    /// The ⋯ menu's Auto-screenshot (the Mac's alone) turns it on, with its check mark, and takes one: none was
+    /// attached. Picked again, it is off.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn auto_screenshot_toggles(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        let shots = shots_of(&view, cx, notrino_app::capture::fakes::FakeCapture::granted());
+        let checked = |view: &Entity<PanelView>, cx: &mut VisualTestContext| {
+            let items = view.read_with(cx, |v, _| v.relist_drafts_and_menu_items());
+            items.iter().any(|i| matches!(i, Item::Row { label, checked: Some(true), .. } if label == "Auto-screenshot"))
+        };
+        let ctl = ctl(&view, cx);
+        assert!(!ctl.compose().auto_shot_wanted() && !checked(&view, cx));
+        pick(&view, cx, "Auto-screenshot");
+        assert!(ctl.compose().auto_shot);
+        assert!(checked(&view, cx), "a check mark when on");
+        assert_eq!(*shots.asked.borrow(), [false], "one taken: none was attached");
+        pick(&view, cx, "Auto-screenshot");
+        assert!(!ctl.compose().auto_shot && !ctl.compose().auto_shot_wanted());
+        assert!(!checked(&view, cx));
+    }
+
+    /// Off the Mac there are no screenshots: no camera, no Auto-screenshot row, and Ctrl+Shift+S does nothing.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    fn off_the_mac_there_is_no_screenshot_button_row_or_key(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        let shots = shots_of(&view, cx, notrino_app::capture::fakes::FakeCapture::granted());
+        assert!(find(cx, "Attach screenshot").is_none());
+        let items = view.read_with(cx, |v, _| v.relist_drafts_and_menu_items());
+        assert!(!menu::labels(&items).into_iter().flatten().any(|l| l == "Auto-screenshot"));
+        keys(cx, "secondary-shift-s");
+        settle(cx);
+        assert!(shots.asked.borrow().is_empty(), "no capture");
+        assert!(ctl(&view, cx).compose().shot.is_none());
+        assert_eq!(field_text(cx), "", "nor a letter");
     }
 }

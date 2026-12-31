@@ -77,7 +77,6 @@ pub fn menu_items(c: &Compose, top: Top, mac: bool) -> Vec<Item> {
         Item::row(row("Restore draft", "alt-cmd-z"), RestoreDraft).enabled(c.can_restore_new_note()),
         Item::row(row("New note", "cmd-n"), NewNote),
     ];
-    // Task 13 makes the row act.
     if mac {
         items.push(Item::row("Auto-screenshot", ToggleAutoShot).checked(c.auto_shot));
     }
@@ -126,11 +125,14 @@ pub fn footer(view: &PanelView, cx: &mut Context<PanelView>) -> impl IntoElement
                 .child(keep_bounds(move |b| t.trash.set(Some(b)))),
         );
     }
-    // Task 13 makes the camera act.
+    // Pressed while a screenshot is attached: then it takes it off.
     if mac {
+        let on = c.shot.is_some();
         row = row.child(
             icon_button("camera", "Attach screenshot", tip("Attach screenshot", "cmd-shift-s"), CAMERA, &k)
-                .hover(|s| s.bg(color(k.hover))),
+                .when(on, |b| b.bg(color(k.pressed)))
+                .when(!on, |b| b.hover(|s| s.bg(color(k.hover))))
+                .on_click(cx.listener(|v, _, _, _| v.ctl().toggle_shot())),
         );
     }
     row = row
@@ -416,7 +418,7 @@ impl Render for Tip {
     }
 }
 
-fn tip_view(text: SharedString, cx: &mut App) -> AnyView {
+pub(super) fn tip_view(text: SharedString, cx: &mut App) -> AnyView {
     cx.new(|_| Tip(text)).into()
 }
 

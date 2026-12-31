@@ -1,6 +1,7 @@
 //! The pixel seam: the buffer the decoders (`picture_decode`, `thumbs`) fill is the UI's own, named by a type parameter,
 //! so a picture goes from its file to the screen without a copy in between.
 
+use rgb::bytemuck::allocation::cast_vec;
 use rgb::bytemuck::{cast_slice, cast_slice_mut};
 
 /// One pixel: 8-bit red, green, blue and alpha. The type Slint calls `Rgba8Pixel`.
@@ -29,6 +30,13 @@ pub struct VecPixels {
     width: u32,
     height: u32,
     px: Vec<Rgba8>,
+}
+
+impl VecPixels {
+    /// The pixels as bytes, red first, in the same allocation.
+    pub fn into_vec(self) -> Vec<u8> {
+        cast_vec(self.px)
+    }
 }
 
 impl Pixels for VecPixels {
@@ -84,5 +92,11 @@ mod tests {
         b.make_mut_slice()[0].a = 9;
         b.make_mut_bytes()[4] = 0;
         assert_eq!(b.as_bytes(), [1, 2, 3, 9, 0, 6, 7, 8]);
+    }
+
+    #[test]
+    fn into_vec_gives_the_bytes_red_first() {
+        let b = VecPixels::clone_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8], 2, 1);
+        assert_eq!(b.into_vec(), [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }

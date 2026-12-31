@@ -27,7 +27,7 @@ use tray_icon::TrayIcon;
 
 use crate::dispatch::{self, dispatch_later, Job, Queue};
 use crate::host::ShellHost;
-use crate::panel::compose_ctl::{ComposeCtl, Hooks, SaveHooks};
+use crate::panel::compose_ctl::{self, ComposeCtl, Hooks, SaveHooks};
 #[cfg(any(windows, test))]
 use crate::panel::host::windows::{stale, Activation};
 use crate::panel::host::PanelHost;
@@ -115,6 +115,8 @@ impl PanelUi for NoPanelUi {
     fn text_kept_nowhere(&self) -> bool {
         self.0.text_kept_nowhere()
     }
+    /// No panel to attach it to.
+    fn request_shot(&self) {}
 }
 
 /// Where the compose controller's hooks to the menu-bar icon and the updater lead. `rest` fills it once they exist.
@@ -307,6 +309,7 @@ fn launch(st: Arc<AppState>, cx: &mut App) {
     // writer writes on its own thread.
     let (ends, redraw) = (Rc::new(Ends::default()), Redraw::default());
     let ctl = ComposeCtl::new(st.clone(), ui_loop::ui(), ends.hooks(redraw.hook()));
+    ctl.set_shot_runner(compose_ctl::screen_shots(st.clone(), ui_loop::ui()));
     st.draft_writer.set_report(ctl.draft_report());
     st.draft_writer.start(&st);
     let compose = Composing { ctl: ctl.clone(), ends };

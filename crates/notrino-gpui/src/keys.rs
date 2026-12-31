@@ -6,8 +6,8 @@ actions!(
     [
         QuitApp, Save, RowStart, RowEnd, SelectRowStart, SelectRowEnd, DeleteToRowStart, ItemIndent, ItemOutdent, Bold,
         Italic, NoKey, IgnoreSpelling, ToggleSpelling, AttachPicture, NewNote, OpenSettings, OpenBrowse, OpenSearch,
-        OpenRecent, SwitchMode, RestoreDraft, ToggleFormatBar, OpenMenu, LineButton, ToggleAutoShot, PopupUp, PopupDown,
-        PopupAccept, PopupClose, Discard, ConfirmNo
+        OpenRecent, SwitchMode, RestoreDraft, ToggleFormatBar, OpenMenu, LineButton, ToggleAutoShot, Screenshot, PopupUp,
+        PopupDown, PopupAccept, PopupClose, Discard, ConfirmNo
     ]
 );
 
@@ -44,6 +44,10 @@ pub fn bind_panel(cx: &mut App) {
         KeyBinding::new(k("alt-cmd-z", "ctrl-alt-z"), RestoreDraft, Some(PANEL)),
         KeyBinding::new(k("shift-cmd-backspace", "ctrl-shift-backspace"), Discard, Some(PANEL)),
     ]);
+    // Screenshots are the Mac's alone.
+    if cfg!(target_os = "macos") {
+        cx.bind_keys([KeyBinding::new("shift-cmd-s", Screenshot, Some(PANEL))]);
+    }
     bind_editor(cx);
     cx.bind_keys([KeyBinding::new(k("cmd-f", "ctrl-f"), OpenSearch, Some(FIELD))]);
     bind_popup(cx);
