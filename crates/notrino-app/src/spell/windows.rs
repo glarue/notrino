@@ -10,7 +10,8 @@ use std::thread;
 use ::windows::core::{HSTRING, PWSTR};
 use ::windows::Win32::Foundation::S_OK;
 use ::windows::Win32::Globalization::{
-    GetUserPreferredUILanguages, ISpellChecker, ISpellCheckerFactory, SpellCheckerFactory, MUI_LANGUAGE_NAME,
+    GetUserPreferredUILanguages, ISpellChecker, ISpellCheckerFactory, SpellCheckerFactory, CORRECTIVE_ACTION,
+    CORRECTIVE_ACTION_DELETE, MUI_LANGUAGE_NAME,
 };
 use ::windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -113,6 +114,16 @@ fn user_languages() -> Vec<String> {
 }
 
 fn check(c: &ISpellChecker, text: &str) -> Vec<Range<usize>> {
+    errors(c, text)
+        .into_iter()
+        // A repeated word ("the the"), which it would delete, is no misspelling: as on the Mac.
+        .filter(|(_, action)| *action != CORRECTIVE_ACTION_DELETE)
+        .filter_map(|(units, _)| utf16_to_utf8(text, units))
+        .collect()
+}
+
+/// What the system's checker finds in `text`: each error's UTF-16 range, and what it would do about it.
+fn errors(c: &ISpellChecker, text: &str) -> Vec<(Range<usize>, CORRECTIVE_ACTION)> {
     let Ok(errors) = (unsafe { c.Check(&HSTRING::from(text)) }) else { return Vec::new() };
     let mut out = Vec::new();
     loop {
@@ -123,8 +134,8 @@ fn check(c: &ISpellChecker, text: &str) -> Vec<Range<usize>> {
         }
         let Some(error) = error else { break };
         let (Ok(start), Ok(len)) = (unsafe { error.StartIndex() }, unsafe { error.Length() }) else { continue };
-        let units = start as usize..start as usize + len as usize;
-        out.extend(utf16_to_utf8(text, units));
+        let action = unsafe { error.CorrectiveAction() }.unwrap_or_default();
+        out.push((start as usize..start as usize + len as usize, action));
     }
     out
 }
@@ -245,6 +256,19 @@ mod tests {
         assert_eq!(flagged(&s, t), ["tset"]);
         let g = s.guesses(t, 19..23);
         assert!(g.iter().any(|w| w == "test"), "{g:?}");
+    }
+
+    #[test]
+    fn a_doubled_word_is_no_misspelling() {
+        let Some(s) = WinSpell::new() else {
+            eprintln!("no speller on this machine");
+            return;
+        };
+        let t = "I saw the the cat";
+        // The system's checker does flag the second "the", to be deleted: leaving it out is ours to do.
+        let found = s.ask(move |c| errors(c, t)).unwrap();
+        assert!(found.iter().any(|(_, action)| *action == CORRECTIVE_ACTION_DELETE), "{found:?}");
+        assert_eq!(s.misspelled(t), Vec::<Range<usize>>::new());
     }
 
     #[test]

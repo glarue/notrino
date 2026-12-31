@@ -3735,6 +3735,16 @@ pub(crate) fn connect_updates(u: &Rc<UpdateCtl>, sc: &Rc<SettingsCtl>) {
     UPDATES.with(|x| *x.borrow_mut() = Some(u.clone()));
 }
 
+/// The panel's spell checker: `spell::system()`'s, but none on Windows.
+fn spell_checker() -> Box<dyn crate::spell::SpellChecker> {
+    // The Slint app was never checked with Windows squiggles.
+    if cfg!(windows) {
+        Box::new(crate::spell::none::NoSpell)
+    } else {
+        crate::spell::system()
+    }
+}
+
 /// This run's updater: Velopack's (none in a development build), for the bundle where it runs (outside a bundle,
 /// where it is), its record beside `settings.toml`, checking on its own as the setting says. Its Restart quits through
 /// Quit once the update is handed off, and its Move to Applications (macOS, from a bundle) once the moved copy started
@@ -3810,7 +3820,7 @@ pub fn run(st: AppState) -> Result<(), slint::PlatformError> {
         dispatch(Input::AboutClosed);
         slint::CloseRequestResponse::KeepWindowShown
     });
-    let ctl = Ctl::new(st.clone(), &panel, crate::spell::system(), &MotionConfig::load(&user_path()));
+    let ctl = Ctl::new(st.clone(), &panel, spell_checker(), &MotionConfig::load(&user_path()));
     ctl.history.set_recorder(crate::motion::record::Recorder::from_env());
     if std::env::var_os("NOTRINO_TUNE").is_some_and(|v| v == "1") {
         ctl.history.enable_tune(user_path());
@@ -4583,6 +4593,13 @@ pub(crate) mod key_tests {
     }
 
     // ---- editing through the real `Ctl` wiring ----
+
+    /// Off Windows the panel's checker is `spell::system()`'s, as before: the Mac's checks, Linux's `NoSpell` doesn't.
+    /// On Windows it is `NoSpell`, though the system's would check.
+    #[test]
+    fn the_slint_app_checks_spelling_on_the_mac_only() {
+        assert_eq!(spell_checker().available(), cfg!(target_os = "macos"));
+    }
 
     /// Flags "Ths" and suggests "This".
     struct FakeSpell;
