@@ -145,6 +145,9 @@ impl LineAction {
 pub struct Compose {
     pub text: String,
     pub has_drafts: bool,
+    /// One of the drafts listed is a new note's (it has no note of its own): the only kind the GPUI panel's compose
+    /// restores while it has no note view.
+    pub has_new_note_drafts: bool,
     pub shot: Option<ShotDto>,
     /// The attached pictures, one chip each, in the order attached: a file by its path, pasted data in memory, until a
     /// save copies them into the note. They follow the screenshot: kept with a dismissed draft, back with a restore.
@@ -980,13 +983,25 @@ impl Compose {
 
     /// Lists the drafts for the ↺ button.
     pub fn refresh_drafts(&mut self, st: &AppState) {
-        self.has_drafts = service::list_drafts_logic(st).map(|v| !v.is_empty()).unwrap_or(false);
+        let listed = service::list_drafts_logic(st).unwrap_or_default();
+        self.has_drafts = !listed.is_empty();
+        self.has_new_note_drafts = listed.iter().any(|d| d.target.is_none());
     }
 
     /// ↺ and the ⋯ menu's Restore draft have a draft to bring back: one listed (`has_drafts`), or the one a discard
     /// waiting for its Undo parked (Restore draft on an empty box is that Undo, as ⌘Z there is: `Ctl::restore_draft`).
     pub fn can_restore(&self) -> bool {
-        self.has_drafts || matches!(self.trash, Some(PanelTrash { what: Pending::Draft { .. }, .. }))
+        self.has_drafts || self.discard_waits()
+    }
+
+    /// `can_restore` for a new note's draft alone (`has_new_note_drafts`), or the discard's.
+    pub fn can_restore_new_note(&self) -> bool {
+        self.has_new_note_drafts || self.discard_waits()
+    }
+
+    /// A discard waits for its Undo: its parked entry is what a restore brings back first.
+    fn discard_waits(&self) -> bool {
+        matches!(self.trash, Some(PanelTrash { what: Pending::Draft { .. }, .. }))
     }
 }
 

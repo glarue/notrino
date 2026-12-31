@@ -144,6 +144,12 @@ impl Room {
         s.sizer.rest().top - s.ceiling
     }
 
+    /// What `c` claims now, if anything.
+    #[cfg(test)]
+    pub fn claim(&self, c: Claim) -> Option<i32> {
+        self.s.borrow().claims.iter().find(|(had, _)| *had == c).map(|(_, px)| *px)
+    }
+
     /// Changes where the window should be, and sees to it in one deferred step (`step`). One exception: a smaller window
     /// whose resize draws nothing waits for the frame that draws the card smaller, or the old picture would show without
     /// its top. Which way it goes depends on where the window is now; `sizer::Change` goes by where it last should have

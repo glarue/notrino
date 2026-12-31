@@ -4,8 +4,8 @@
 use std::cell::Cell;
 use std::sync::OnceLock;
 
-use gpui::{canvas, div, prelude::*, px, svg, AnyView, App, Bounds, Context, Div, Pixels, Role, SharedString, Stateful};
-use gpui::{WeakEntity, Window};
+use gpui::{canvas, div, point, prelude::*, px, svg, AnyView, App, Bounds, Context, Div, Pixels, Point, Role};
+use gpui::{SharedString, Stateful, WeakEntity, Window};
 use notrino_app::panel::compose::Compose;
 use notrino_app::panel::route::{self, Top};
 use notrino_app::theme::color::Rgba;
@@ -30,24 +30,48 @@ const ICON: f32 = 20.0;
 const LINE_PX: f32 = 12.0;
 /// The mark's height; it is 62 wide for every 72 of it.
 const MARK_H: f32 = 16.0;
+/// About how tall the system draws a menu's row and separator, and the space at its top and bottom together: only the
+/// system knows, and `menu_at` places the menu by them.
+const MENU_ROW_H: f32 = 22.0;
+const MENU_SEPARATOR_H: f32 = 11.0;
+const MENU_PAD_Y: f32 = 10.0;
 
 /// What the last frame measured of the footer, in the window: the line's slot (between the left buttons and Close),
-/// the line, and whether the line is cut. A change draws again.
+/// the line, whether the line is cut, the line's button, and ⋯. A change of the slot or the cut draws again.
 #[derive(Default)]
 pub struct Measured {
     pub slot: Cell<Option<Bounds<Pixels>>>,
     pub line: Cell<Option<Bounds<Pixels>>>,
     pub cut: Cell<bool>,
+    pub button: Cell<Option<Bounds<Pixels>>>,
+    pub more: Cell<Option<Bounds<Pixels>>>,
+}
+
+/// A canvas the size of what it is in, that keeps its bounds in `cell` as each frame lays it out.
+fn keep_bounds(cell: impl Fn(Bounds<Pixels>) + 'static) -> impl IntoElement {
+    canvas(move |bounds, _, _| cell(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full()
+}
+
+/// Where the ⋯ menu opens, its top left in the window, as the Slint app places it (`app.slint`'s `menu-y`): at the left
+/// of ⋯ (`button`), 4 px above it, or 4 px below when the screen has no room above for it (`room_above`: from the
+/// button's top up to the work area's). The system draws `items`, so their height is a guess (`MENU_ROW_H`).
+pub fn menu_at(items: &[Item], button: Bounds<Pixels>, room_above: Pixels) -> Point<Pixels> {
+    let rows = items.iter().filter(|i| matches!(i, Item::Row { .. })).count();
+    let h = px(MENU_PAD_Y + rows as f32 * MENU_ROW_H + (items.len() - rows) as f32 * MENU_SEPARATOR_H);
+    match h + px(4.) > room_above {
+        true => point(button.left(), button.bottom() + px(4.)),
+        false => point(button.left(), button.top() - px(4.) - h),
+    }
 }
 
 /// The ⋯ menu's rows, as the Slint app's `OverflowMenu` has them, with `keys::label`'s keys (`mac`: as the Mac writes
-/// them). Recent and Browse are off (call 1); Restore is on while a draft can come back. Auto-screenshot is the Mac's
-/// alone. Task 12 adds the last row, by `top`.
+/// them). Recent and Browse are off (call 1); Restore is on while a new note's draft can come back (call 2).
+/// Auto-screenshot is the Mac's alone. Task 12 adds the last row, by `top`.
 pub fn menu_items(c: &Compose, _top: Top, mac: bool) -> Vec<Item> {
     let row = |name: &str, key: &str| format!("{name} {}", keys::label_for(key, mac));
     let mut items = vec![
         Item::row(row("Recent notes", "alt-up"), OpenRecent).enabled(false),
-        Item::row(row("Restore draft", "alt-cmd-z"), RestoreDraft).enabled(c.can_restore()),
+        Item::row(row("Restore draft", "alt-cmd-z"), RestoreDraft).enabled(c.can_restore_new_note()),
         Item::row(row("New note", "cmd-n"), NewNote),
     ];
     // Task 13 makes the row act.
@@ -55,8 +79,8 @@ pub fn menu_items(c: &Compose, _top: Top, mac: bool) -> Vec<Item> {
         items.push(Item::row("Auto-screenshot", ToggleAutoShot).checked(c.auto_shot));
     }
     items.push(Item::Separator);
-    items.push(Item::row(row("Settings…", "cmd-,"), OpenSettings));
     items.push(Item::row(row("Browse notes", "cmd-shift-b"), OpenBrowse).enabled(false));
+    items.push(Item::row(row("Settings…", "cmd-,"), OpenSettings));
     items
 }
 
@@ -66,6 +90,7 @@ pub fn footer(view: &PanelView, cx: &mut Context<PanelView>) -> impl IntoElement
     let k = theme.tokens.see_through(theme.card_alpha);
     let ctl = view.ctl().clone();
     let c = ctl.compose();
+    let m = view.measured().clone();
     let mac = cfg!(target_os = "macos");
     let tip = |name: &str, key: &str| format!("{name} {}", keys::label(key));
     let mut row = div().flex_none().h(px(FOOTER_H as f32)).pt(px(GAP)).flex().gap(px(GAP));
@@ -76,8 +101,10 @@ pub fn footer(view: &PanelView, cx: &mut Context<PanelView>) -> impl IntoElement
         .child(icon_button("browse", "Browse notes", tip("Browse notes", "cmd-shift-b"), BROWSE, &k).opacity(0.4))
         .child(
             text_button("more", "More actions", "More", "⋯", &k)
+                .relative()
                 .hover(|s| s.bg(color(k.hover)))
-                .on_click(cx.listener(|v, ev: &gpui::ClickEvent, window, cx| v.open_menu(ev.position(), window, cx))),
+                .on_click(cx.listener(|v, _, window, cx| v.open_menu(window, cx)))
+                .child(keep_bounds(move |b| m.more.set(Some(b)))),
         );
     // Task 12: the trash button. Task 13 makes the camera act.
     if mac {
@@ -99,7 +126,7 @@ pub fn footer(view: &PanelView, cx: &mut Context<PanelView>) -> impl IntoElement
                 .when(!view.format_bar(), |b| b.hover(|s| s.bg(color(k.hover))))
                 .on_click(cx.listener(|v, _, _, cx| v.toggle_format_bar(cx))),
         );
-    if c.can_restore() {
+    if c.can_restore_new_note() {
         row = row.child(
             icon_button("restore", "Restore draft", tip("Restore last draft", "cmd-z"), UNDO, &k)
                 .hover(|s| s.bg(color(k.hover)))
@@ -187,10 +214,13 @@ fn line_slot(view: &PanelView, c: &Compose, k: &Tokens, cx: &mut Context<PanelVi
                 .on_click(cx.listener(|v, _, window, cx| v.toggle_bubble(window, cx))),
             false => text.role(Role::Label).named(shown),
         });
+        let at = m.clone();
+        m.button.set(None);
         if let Some(action) = c.line_button() {
             slot = slot.child(
                 div()
                     .id("line-button")
+                    .relative()
                     .role(Role::Button)
                     .named(action.label())
                     .flex_none()
@@ -205,12 +235,14 @@ fn line_slot(view: &PanelView, c: &Compose, k: &Tokens, cx: &mut Context<PanelVi
                     .text_size(px(LINE_PX))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .on_click(cx.listener(|v, _, _, cx| v.line_button(cx)))
-                    .child(action.label()),
+                    .child(action.label())
+                    .child(keep_bounds(move |b| at.button.set(Some(b)))),
             );
         }
     } else {
         m.cut.set(false);
         m.line.set(None);
+        m.button.set(None);
     }
     let footer_mark = cx.global::<SettingsGlobal>().0.mark_place == MarkPlace::Footer;
     let (w, slot_at) = (MARK_H * 62. / 72., m.slot.get());
@@ -378,16 +410,30 @@ mod tests {
     fn the_menu_lists_its_rows_and_turns_off_what_cant_run() {
         let mut c = Compose::default();
         let mac = menu_items(&c, Top::Compose, true);
-        let rows = ["Recent notes ⌥↑", "Restore draft ⌥⌘Z", "New note ⌘N", "Auto-screenshot", "Settings… ⌘,", "Browse notes ⇧⌘B"];
+        let rows = ["Recent notes ⌥↑", "Restore draft ⌥⌘Z", "New note ⌘N", "Auto-screenshot", "Browse notes ⇧⌘B", "Settings… ⌘,"];
         assert_eq!(labels(&mac), rows);
+        assert!(matches!(mac[4], Item::Separator), "before Browse");
         assert!(!enabled(&mac, "Recent notes ⌥↑") && !enabled(&mac, "Browse notes ⇧⌘B"));
         assert!(!enabled(&mac, "Restore draft ⌥⌘Z"), "no drafts");
         assert!(enabled(&mac, "New note ⌘N") && enabled(&mac, "Settings… ⌘,") && enabled(&mac, "Auto-screenshot"));
         c.has_drafts = true;
+        assert!(!enabled(&menu_items(&c, Top::Compose, true), "Restore draft ⌥⌘Z"), "only a note's draft");
+        c.has_new_note_drafts = true;
         assert!(enabled(&menu_items(&c, Top::Compose, true), "Restore draft ⌥⌘Z"));
         let other = labels(&menu_items(&c, Top::Compose, false));
         assert!(!other.iter().any(|l| l == "Auto-screenshot"), "{other:?}");
         assert!(other.contains(&"Recent notes Alt+↑".to_string()) && other.contains(&"New note Ctrl+N".to_string()), "{other:?}");
+    }
+
+    /// Above ⋯ with 4 px between, or below when the screen has no room above for the menu's guessed height.
+    #[test]
+    fn the_menu_opens_above_its_button_or_below_without_room() {
+        use gpui::{bounds, size};
+        let items = menu_items(&Compose::default(), Top::Compose, true);
+        let h = 10. + 6. * 22. + 11.;
+        let button = bounds(point(px(150.), px(500.)), size(px(28.), px(27.)));
+        assert_eq!(menu_at(&items, button, px(h + 4.)), point(px(150.), px(500. - 4. - h)));
+        assert_eq!(menu_at(&items, button, px(h + 3.)), point(px(150.), px(527. + 4.)));
     }
 
     /// Each brand file's colors go with its own shapes: the strokes in one, the dot in another.

@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{canvas, div, prelude::*, px, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseDownEvent};
-use gpui::{Pixels, Point, Size, Subscription, Window};
+use gpui::{canvas, div, prelude::*, px, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton};
+use gpui::{MouseDownEvent, Pixels, Point, Size, Subscription, Window};
 use gpui_component::input::Undo;
 use gpui_component::native_menu::NativeMenu;
 use notrino_app::appstate::AppState;
@@ -453,29 +453,41 @@ impl PanelView {
         }
     }
 
-    /// The ⋯ menu's rows, with the drafts listed again first, so that Restore is right.
-    pub(super) fn menu_items(&self) -> Vec<Item> {
+    /// The drafts listed again, which draws the footer again, and then the ⋯ menu's rows: Restore is right as it opens.
+    pub(super) fn relist_drafts_and_menu_items(&self) -> Vec<Item> {
         let ctl = &self.deps.ctl;
         ctl.refresh_drafts();
         footer::menu_items(&ctl.compose(), ctl.top(), cfg!(target_os = "macos"))
     }
 
-    /// The ⋯ menu, the system's, at `at`. It runs from a task of its own (`NativeMenu::show`); a row picked comes back
-    /// as its action, to the keyboard's element, and on to the card.
-    pub(super) fn open_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        menu::build(self.menu_items(), NativeMenu::new()).show(at, window, cx);
+    /// The ⋯ menu, the system's, at its button (`menu_at`); nothing before the button is drawn. It runs from a task of
+    /// its own (`NativeMenu::show`); a row picked comes back as its action, to the keyboard's element, and on to the card.
+    pub(super) fn open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.relist_drafts_and_menu_items();
+        if let Some(at) = self.menu_at(&items, window) {
+            menu::build(items, NativeMenu::new()).show(at, window, cx);
+        }
     }
 
-    /// A click on the cut line: the bubble opens with the line whole, or closes. It asks for its room above the card
-    /// first and is drawn once the window has it (`bubble_ready`).
+    /// Where the ⋯ menu of `items` opens, at ⋯ as the last frame drew it (`footer::menu_at`), with the room above it up
+    /// to the work area's top.
+    fn menu_at(&self, items: &[Item], window: &Window) -> Option<Point<Pixels>> {
+        let button = self.measured.more.get()?;
+        let card_top = window.viewport_size().height - px(self.room.card_h() as f32);
+        Some(footer::menu_at(items, button, button.top() - card_top + px(self.room.room_above() as f32)))
+    }
+
+    /// A click on the cut line: the bubble opens with the line whole (or closes). It claims the room it reaches past the
+    /// card's top first (none in a card with room) and is drawn once the window has it (`bubble_ready`).
     pub(super) fn toggle_bubble(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_bubble(cx) {
             return;
         }
-        let Some(text) = self.deps.ctl.compose().line_full() else { return };
+        let (Some(text), Some(line)) = (self.deps.ctl.compose().line_full(), self.measured.line.get()) else { return };
         let bubble = Bubble { text: text.into() };
         let size = bubble.size(cx.global::<Fonts>().ui.clone(), window);
-        let claim = f32::from(size.height + px(super::prompt::GAP)).ceil() as i32;
+        let card_top = window.viewport_size().height - px(self.room.card_h() as f32);
+        let claim = Bubble::reach(size, line.top() - card_top);
         self.room.claim_above(Claim::Popup, claim, cx);
         self.bubble = Some(Open { bubble, size, claim });
         cx.notify();
@@ -496,10 +508,16 @@ impl PanelView {
         self.room.card_top() >= claim.min(self.room.room_above())
     }
 
-    /// A press outside the bubble closes it; one on the line is the line's (its click closes it).
-    fn pressed_out_of_bubble(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
-        if !self.measured.line.get().is_some_and(|l| l.contains(&ev.position)) {
-            self.close_bubble(cx);
+    /// A press while the bubble is open, which nothing under it gets (the Slint app's catcher under its popups): a left
+    /// one closes the bubble, and does what the line's button does when it is on it.
+    fn pressed_under_bubble(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        let on_button = self.measured.button.get().is_some_and(|b| b.contains(&ev.position));
+        self.close_bubble(cx);
+        if on_button {
+            self.line_button(cx);
         }
     }
 
@@ -539,7 +557,18 @@ impl Render for PanelView {
         let bubble = self.bubble.as_ref().filter(|b| self.bubble_ready(b.claim)).zip(self.measured.line.get()).map(|(b, line)| {
             let at = Bubble::place(b.size, line, window.viewport_size().width);
             let error = self.deps.ctl.compose().line_is_error();
-            b.bubble.render(at, b.size, error, &k).on_mouse_down_out(cx.listener(|this, ev, _, cx| this.pressed_out_of_bubble(ev, cx)))
+            b.bubble.render(at, b.size, error, &k)
+        });
+        // Over the card and under the bubble, for as long as it is open. The wheel still scrolls the text.
+        let catcher = self.bubble.is_some().then(|| {
+            div().absolute().top_0().left_0().size_full().block_mouse_except_scroll().on_any_mouse_down(cx.listener(
+                |this, ev, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.pressed(ev, cx);
+                    this.pressed_under_bubble(ev, cx);
+                },
+            ))
         });
         let (view, frames) = (cx.weak_entity(), self.frames.clone());
         // Painted last in every frame. A text's first layout tells how it wraps to no observer, so the room is asked
@@ -570,7 +599,7 @@ impl Render for PanelView {
             .on_action(cx.listener(Self::new_note))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(|this, _: &ToggleFormatBar, _, cx| this.toggle_format_bar(cx)))
-            .on_action(cx.listener(|this, _: &OpenMenu, window, cx| this.open_menu(window.mouse_position(), window, cx)))
+            .on_action(cx.listener(|this, _: &OpenMenu, window, cx| this.open_menu(window, cx)))
             .on_action(cx.listener(|this, _: &LineButton, _, cx| this.line_button(cx)))
             // Call 1: bound, and nothing yet.
             .on_action(|_: &OpenSearch, _, _| {})
@@ -593,7 +622,7 @@ impl Render for PanelView {
             .children(footer::corner_mark(cx))
             .child(after.absolute().size_0());
         // The window is larger than the card while something has room above it, and on Windows as the card shrinks.
-        div().size_full().flex().flex_col().justify_end().child(card).children(bubble)
+        div().size_full().flex().flex_col().justify_end().child(card).children(catcher).children(bubble)
     }
 }
 
@@ -680,9 +709,14 @@ pub(crate) mod tests {
 
     /// What the shell host's show asks: `fresh_show`, then `focus_field`.
     fn show(view: &Entity<PanelView>, cx: &mut VisualTestContext) {
+        show_on(view, cx, CARD, WORK);
+    }
+
+    /// `show`, with the card at `card` in the work area `work`.
+    fn show_on(view: &Entity<PanelView>, cx: &mut VisualTestContext, card: Rect, work: Rect) {
         cx.update(|window, cx| {
             view.update(cx, |v, cx| {
-                v.fresh_show(CARD, WORK, window, cx);
+                v.fresh_show(card, work, window, cx);
                 v.focus_field(window, cx);
             })
         });
@@ -1714,12 +1748,28 @@ pub(crate) mod tests {
 
     /// The bubble showing `LONG`, if it is drawn.
     fn bubble(cx: &mut VisualTestContext) -> Option<testrig::Found> {
-        by_role(cx, "Tooltip").into_iter().find(|f| f.label == LONG)
+        bubble_of(cx, LONG)
+    }
+
+    /// The bubble showing `text`, if it is drawn.
+    fn bubble_of(cx: &mut VisualTestContext, text: &str) -> Option<testrig::Found> {
+        by_role(cx, "Tooltip").into_iter().find(|f| f.label == text)
+    }
+
+    /// The room the bubble claims above the card, if it claims any.
+    fn claim(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Option<i32> {
+        view.read_with(cx, |v, _| v.room.claim(Claim::Popup))
+    }
+
+    /// The card's top in the window.
+    fn card_top(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Pixels {
+        let h = view.read_with(cx, |v, _| v.room.card_h());
+        cx.update(|window, _| window.viewport_size().height) - px(h as f32)
     }
 
     /// The ⋯ menu's row `label` picked: the system hands its action to the keyboard's element (`NativeMenu`).
     fn pick(view: &Entity<PanelView>, cx: &mut VisualTestContext, label: &str) {
-        let items = view.read_with(cx, |v, _| v.menu_items());
+        let items = view.read_with(cx, |v, _| v.relist_drafts_and_menu_items());
         let action = items.into_iter().find_map(|i| match i {
             Item::Row { label: l, action, enabled: true, .. } if l == label => Some(action),
             _ => None,
@@ -1731,7 +1781,7 @@ pub(crate) mod tests {
 
     /// Whether the ⋯ menu's row `label` is on.
     fn row_on(view: &Entity<PanelView>, cx: &mut VisualTestContext, label: &str) -> bool {
-        let items = view.read_with(cx, |v, _| v.menu_items());
+        let items = view.read_with(cx, |v, _| v.relist_drafts_and_menu_items());
         items.iter().any(|i| matches!(i, Item::Row { label: l, enabled: true, .. } if l == label))
     }
 
@@ -1816,6 +1866,8 @@ pub(crate) mod tests {
         let mode = Some(notrino_core::drafts::DraftMode::Edit);
         assert!(service::dismiss_logic(&st, Some("an edit"), Some(&note), mode, None, None, &[], now).entry.is_some());
         show(&view, cx);
+        assert!(find(cx, "Restore draft").is_none(), "no ↺ for it");
+        assert!(!row_on(&view, cx, &format!("Restore draft {}", keys::label("alt-cmd-z"))), "nor the menu's row");
         assert!(!ctl(&view, cx).restore(""));
         keys(cx, "alt-secondary-z secondary-z");
         assert_eq!(field_text(cx), "");
@@ -1823,8 +1875,10 @@ pub(crate) mod tests {
         assert!(listed.len() == 1 && listed[0].target.is_some(), "still listed: {listed:?}");
     }
 
+    /// Before it is drawn, the bubble claims only how far it reaches past the card's top (the Slint app's `over-top`):
+    /// over a card with room, nothing, and the window stays as it is.
     #[gpui::test]
-    fn only_a_cut_line_opens_in_full_and_takes_its_room_first(cx: &mut TestAppContext) {
+    fn only_a_cut_line_opens_in_full_and_claims_only_its_reach(cx: &mut TestAppContext) {
         let (view, cx, raised) = panel(cx);
         let ops = FakePanel::new();
         let o = ops.clone();
@@ -1837,22 +1891,41 @@ pub(crate) mod tests {
         assert_eq!(find(cx, "Saved").map(|f| f.role).as_deref(), Some("Label"), "a short line is no button");
         say(&view, cx, notrino_app::error::Notice::Blocked(LONG.into()));
         assert_eq!(find(cx, LONG).map(|f| f.role).as_deref(), Some("Button"), "named by its whole text");
+        ops.calls.take();
         click(cx, LONG);
-        assert!(bubble(cx).is_none(), "not before the window has the room");
-        assert_eq!(ops.at.get(), CARD);
-        run_deferred();
-        let grown = ops.at.get();
-        assert!(grown.h > CARD.h && grown.y + grown.h == CARD.y + CARD.h, "claimed above the card: {grown:?}");
+        assert_eq!(claim(&view, cx), Some(0), "nothing reaches past the card's top");
         settle(cx);
-        let b = bubble(cx).expect("drawn once the window has its room");
+        assert_eq!((ops.at.get(), ops.calls.take()), (CARD, vec![]), "no resize");
+        let b = bubble(cx).expect("drawn at once");
         let line = find(cx, LONG).and_then(|f| f.bounds).expect("the line");
         let at = testrig::bounds_at(cx, LONG, "bubble").expect("the bubble's bounds");
-        assert!(at.bottom() <= line.top() && at.top() >= px(0.), "above the line: {at:?} {line:?} {b:?}");
+        let top = card_top(&view, cx);
+        assert!(at.bottom() <= line.top() && at.top() >= top, "above the line, over the card: {at:?} {line:?} {b:?}");
         keys(cx, "escape");
         settle(cx);
         assert!(bubble(cx).is_none(), "Esc closes the bubble");
         assert!(raised.borrow().is_empty(), "and only the bubble: {:?}", raised.borrow());
-        assert_eq!(ops.at.get(), CARD, "its room given back");
+        assert_eq!((claim(&view, cx), ops.at.get()), (None, CARD), "its claim given back");
+    }
+
+    /// In a card the screen leaves short, the bubble claims what reaches past the card's top. There is no room above to
+    /// grow into, so it is drawn at once.
+    #[gpui::test]
+    fn in_a_short_card_the_bubble_claims_its_reach(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show_on(&view, cx, Rect { y: WORK.y, h: 100, ..CARD }, WORK);
+        settle(cx);
+        let text = "The notes folder isn't responding, so the text stays here until it does. ".repeat(4);
+        let text = text.trim();
+        say(&view, cx, notrino_app::error::Notice::Blocked(text.into()));
+        click(cx, text);
+        let claimed = claim(&view, cx).expect("a claim");
+        settle(cx);
+        let at = testrig::bounds_at(cx, text, "bubble").expect("drawn: there is no more room to wait for");
+        let line = find(cx, text).and_then(|f| f.bounds).expect("the line");
+        let reach = f32::from(at.size.height + px(4.) - (line.top() - card_top(&view, cx))).ceil() as i32;
+        assert!(reach > 0, "{at:?} {line:?}");
+        assert_eq!(claimed, reach);
     }
 
     #[gpui::test]
@@ -1896,24 +1969,91 @@ pub(crate) mod tests {
         assert_eq!(*raised.borrow(), [Input::Esc]);
     }
 
-    /// A press anywhere outside the bubble closes it, and the press does what it does there.
+    /// A press outside the bubble closes it and goes no further (the Slint app's catcher under its popups): Save doesn't
+    /// save, × doesn't close, the caret stays, and one on the bubble or the line only closes it too. The next press does
+    /// what it does.
     #[gpui::test]
-    fn a_press_outside_the_bubble_closes_it(cx: &mut TestAppContext) {
-        let (view, cx, raised) = panel(cx);
-        show(&view, cx);
+    fn a_press_outside_the_bubble_only_closes_it(cx: &mut TestAppContext) {
+        let (view, cx, s) = saving_panel(cx, |_| {});
+        type_text(cx, "abc");
         say(&view, cx, notrino_app::error::Notice::Blocked(LONG.into()));
-        click(cx, LONG);
-        settle(cx);
-        assert!(bubble(cx).is_some());
-        click(cx, "Close");
+        let open = |cx: &mut VisualTestContext| {
+            click(cx, LONG);
+            settle(cx);
+            assert!(bubble(cx).is_some(), "open");
+        };
+        let text_start = gpui::point(px(PAD as f32 + 1.), card_top(&view, cx) + px(PAD_TOP as f32 + 6.));
+        let field_start = |cx: &mut VisualTestContext| {
+            cx.simulate_click(text_start, Modifiers::none());
+            settle(cx);
+        };
+        open(cx);
+        click(cx, "Save");
+        run_deferred();
         settle(cx);
         assert!(bubble(cx).is_none());
-        assert_eq!(*raised.borrow(), [Input::Close]);
+        assert_eq!((s.notes(), s.shell.borrow().len(), field_text(cx)), (0, 0, "abc".to_string()), "nothing saved");
+        open(cx);
+        click(cx, "Close");
+        settle(cx);
+        assert!(bubble(cx).is_none() && s.raised.borrow().is_empty(), "× did nothing: {:?}", s.raised.borrow());
+        open(cx);
+        field_start(cx);
+        assert!(bubble(cx).is_none());
+        assert_eq!(caret(&view, cx), 3, "the caret stays");
+        open(cx);
+        testrig::click_at(cx, LONG, "bubble");
+        settle(cx);
+        assert!(bubble(cx).is_none(), "a press on the bubble closes it");
+        open(cx);
         click(cx, LONG);
         settle(cx);
-        click(cx, LONG);
+        assert!(bubble(cx).is_none(), "a second press on the line closes it");
+        field_start(cx);
+        assert_eq!(caret(&view, cx), 0, "with the bubble closed, a press goes where it lands");
+        click(cx, "Close");
+        assert_eq!(*s.raised.borrow(), [Input::Close]);
+    }
+
+    /// Under the bubble, the line's own button does what it does, in the same press: the bubble closes, and Restart
+    /// restarts.
+    #[gpui::test]
+    fn the_lines_button_acts_through_the_bubble(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        show(&view, cx);
+        let ready = "Nōtrino 0.1.1 is ready, with a long list of what changed since the last one";
+        say(&view, cx, notrino_app::error::Notice::Ready(ready.into()));
+        click(cx, ready);
         settle(cx);
-        assert!(bubble(cx).is_none(), "a second click on the line closes it");
+        assert!(bubble_of(cx, ready).is_some(), "{:#?}", tree(cx));
+        click(cx, "Restart");
+        settle(cx);
+        assert!(bubble_of(cx, ready).is_none());
+        assert_eq!(*raised.borrow(), [Input::RestartToUpdate]);
+    }
+
+    /// ⋯ opens the menu at its button, wherever the click lands on it: above it, or below it in a card the screen leaves
+    /// no room above.
+    #[gpui::test]
+    fn the_menu_opens_at_its_button(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        let at = |cx: &mut VisualTestContext| {
+            let more = find(cx, "More actions").and_then(|f| f.bounds).expect("⋯");
+            let at = cx.update(|window, cx| {
+                view.update(cx, |v, _| {
+                    let items = v.relist_drafts_and_menu_items();
+                    v.menu_at(&items, window)
+                })
+            });
+            (more, at.expect("⋯ was drawn"))
+        };
+        show(&view, cx);
+        let (more, menu) = at(cx);
+        assert!(menu.x == more.left() && menu.y < more.top() - px(100.), "above ⋯: {menu:?} {more:?}");
+        show_on(&view, cx, Rect { y: WORK.y, h: 100, ..CARD }, WORK);
+        settle(cx);
+        let (more, menu) = at(cx);
+        assert_eq!(menu, gpui::point(more.left(), more.bottom() + px(4.)), "below ⋯");
     }
 
     /// The mark's selector: it is drawn from the brand file for the card's polarity.
