@@ -109,6 +109,9 @@ impl PanelUi for NoPanelUi {
     fn land_came_back(&self) {
         self.0.land_came_back();
     }
+    fn attaching(&self) -> bool {
+        self.0.compose().attaching()
+    }
     fn flush_drafts(&self) -> usize {
         self.0.flush_drafts("")
     }

@@ -39,10 +39,11 @@ impl<P: PanelOps, U: PanelUi> ShellHost<P, U> {
         ShellHost { st, panel, ui, update, placement, screens, quit, quit_done: false }
     }
 
-    /// Once, the Queue's `after_quit`, in the Slint app's order (its `flush_before_exit`): waits for what the I/O worker
-    /// was sent (`st.io.drain(st.timeouts.save)`); the panel's saves that came back land (`PanelUi::land_came_back`);
-    /// waits for the draft writer (`st.draft_writer.flush(st.timeouts.draft)`); then the panel's due autosave is written
-    /// after it, so that direct write is the newest, and the drafts waiting in memory get one more try
+    /// Once, the Queue's `after_quit`, in the Slint app's order (its `flush_before_exit`): waits for what the I/O
+    /// worker was sent (`st.io.drain(st.timeouts.save)`); the panel's saves that came back land
+    /// (`PanelUi::land_came_back`), and one carrying pictures still out is left to its draft (`PanelUi::attaching`,
+    /// logged); waits for the draft writer (`st.draft_writer.flush(st.timeouts.draft)`); then the panel's due autosave
+    /// is written after it, so that direct write is the newest, and the drafts waiting in memory get one more try
     /// (`PanelUi::flush_drafts`). Quit is never refused: what is still only in memory goes with the process, and the
     /// log says so (never the text). Then the index is marked closed (`appstate::mark_index_closed`) and `quit` runs.
     pub fn finish_quit(&mut self) {
@@ -54,6 +55,9 @@ impl<P: PanelOps, U: PanelUi> ShellHost<P, U> {
             log::warn!("quit with a write still out on the notes folder: what it saves stays in its draft");
         }
         self.ui.land_came_back();
+        if self.ui.attaching() {
+            log::warn!("quit while a save carrying pictures is still out: the draft its hide kept stays");
+        }
         if !self.st.draft_writer.flush(self.st.timeouts.draft) {
             log::warn!("quit with a draft autosave still being written: the draft written before it stays");
         }
@@ -387,6 +391,9 @@ mod tests {
         fn land_came_back(&self) {
             self.ctl.land_came_back();
         }
+        fn attaching(&self) -> bool {
+            self.ctl.compose().attaching()
+        }
         fn flush_drafts(&self) -> usize {
             self.ctl.flush_drafts(&self.text.borrow())
         }
@@ -429,6 +436,10 @@ mod tests {
         fn land_came_back(&self) {
             (self.step)("land_came_back");
             self.hold.take();
+        }
+        fn attaching(&self) -> bool {
+            (self.step)("attaching");
+            false
         }
         fn flush_drafts(&self) -> usize {
             (self.step)("flush_drafts");
@@ -474,7 +485,8 @@ mod tests {
             }
             got.push(name);
         }
-        assert_eq!(got, ["drain", "land_came_back", "writer_flush", "flush_drafts", "index_closed", "quit"]);
+        let order = ["drain", "land_came_back", "attaching", "writer_flush", "flush_drafts", "index_closed", "quit"];
+        assert_eq!(got, order);
     }
 
     /// Quit waits for the draft writer: an autosave handed just before, its write held a while, is on disk once it

@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{canvas, deferred, div, prelude::*, px, AnyElement, App, Context, Div, DragMoveEvent, Entity, ExternalPaths};
-use gpui::{FocusHandle, Focusable, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Size};
+use gpui::{canvas, deferred, div, prelude::*, px, AnyElement, App, Context, DispatchPhase, Div, DragMoveEvent, Entity};
+use gpui::{ExternalPaths, FocusHandle, Focusable, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent};
+use gpui::{Pixels, Point, Size};
 use gpui::{RenderImage, Subscription, Window};
 use gpui_component::input::{Redo, Undo};
 use gpui_component::native_menu::NativeMenu;
@@ -131,8 +132,8 @@ pub struct PanelView {
     confirm_focus: FocusHandle,
     /// The screenshot's thumbnail, as its data URL and as the chip draws it (`sync_thumb`).
     thumb: Option<(String, Option<Arc<RenderImage>>)>,
-    /// Files dragged over the card.
-    drops: Drops,
+    /// Files dragged into the window, and their drop (`intake::Drops`).
+    drops: Rc<Drops>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -208,7 +209,7 @@ impl PanelView {
             asking: None,
             confirm_focus: cx.focus_handle(),
             thumb: None,
-            drops: Drops::default(),
+            drops: Rc::default(),
             _subscriptions,
         }
     }
@@ -842,8 +843,6 @@ impl Render for PanelView {
             .on_action(cx.listener(|this, _: &Screenshot, _, _| this.deps.ctl.toggle_shot()))
             .on_action(cx.listener(|this, _: &ToggleAutoShot, _, _| this.deps.ctl.toggle_auto_shot()))
             .on_action(cx.listener(Self::attach_picture))
-            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, _| this.drops.moved(ev, &this.ops)))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| this.drops.dropped(paths, &this.deps.ctl, &this.ops)))
             // Call 1: bound, and nothing yet.
             .on_action(|_: &OpenSearch, _, _| {})
             .on_action(|_: &OpenRecent, _, _| {})
@@ -866,8 +865,33 @@ impl Render for PanelView {
             .child(footer)
             .children(footer::corner_mark(cx))
             .child(after.absolute().size_0());
+        // Files dropped anywhere in the window (`intake::Drops`): GPUI makes the drop a mouse-up, which a listener on
+        // the whole window sees, whatever is under the pointer and whatever came last, a key or a move.
+        let (drops, ctl, ops) = (self.drops.clone(), self.deps.ctl.clone(), self.ops.clone());
+        let drop_in = canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && cx.has_active_drag() {
+                        drops.submitted(&ctl, &ops);
+                    }
+                })
+            },
+        );
         // The window is larger than the card while something has room above it, and on Windows as the card shrinks.
-        div().size_full().flex().flex_col().justify_end().child(card).children(catcher).children(bubble).children(popup)
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, cx| {
+                this.drops.moved(ev.drag(cx), &this.ops);
+            }))
+            .child(drop_in.absolute().size_0())
+            .child(card)
+            .children(catcher)
+            .children(bubble)
+            .children(popup)
     }
 }
 
@@ -1948,7 +1972,7 @@ pub(crate) mod tests {
     // --- the footer, the ⋯ menu, the panel's keys, restore, and the line with its bubble
 
     /// The view's app state.
-    fn state(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Arc<AppState> {
+    pub(crate) fn state(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Arc<AppState> {
         view.read_with(cx, |v, _| v.deps.st.clone())
     }
 
@@ -2901,7 +2925,7 @@ pub(crate) mod tests {
     }
 
     /// The Slint app's tags: #work in two notes, #home and #wine in one each.
-    fn seed_tags(st: &AppState) {
+    pub(crate) fn seed_tags(st: &AppState) {
         for (i, t) in ["a #work", "b #work", "c #home", "d #wine"].iter().enumerate() {
             save_note(st, t, chrono::Local::now().fixed_offset() - chrono::Duration::seconds(60 - i as i64));
         }
@@ -2917,17 +2941,17 @@ pub(crate) mod tests {
     const GC_LINK: &str = "[GC windows](../../../2026/11/2026-11-05/0942-gc-windows.md)";
 
     /// The popup as the view has it: its rows stay after it closes.
-    #[derive(Debug)]
-    struct Shown {
-        open: bool,
-        labels: Vec<String>,
+    #[derive(Debug, PartialEq)]
+    pub(crate) struct Shown {
+        pub(crate) open: bool,
+        pub(crate) labels: Vec<String>,
         details: Vec<String>,
         selected: usize,
         wide: bool,
         hint: bool,
     }
 
-    fn popup_of(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Shown {
+    pub(crate) fn popup_of(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Shown {
         view.read_with(cx, |v, _| {
             let p = v.popup.list();
             Shown {

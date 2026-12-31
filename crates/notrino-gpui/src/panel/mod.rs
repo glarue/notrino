@@ -152,6 +152,10 @@ impl PanelUi for PanelUiHandle {
         self.ctl.land_came_back();
     }
 
+    fn attaching(&self) -> bool {
+        self.ctl.compose().attaching()
+    }
+
     fn flush_drafts(&self) -> usize {
         let text = self.text("flush_drafts");
         self.ctl.flush_drafts(&text)

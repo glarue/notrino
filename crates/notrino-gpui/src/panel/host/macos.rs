@@ -32,13 +32,16 @@ const FLOATING: isize = 3;
 /// The blur's mask has the card's corners.
 const CARD_RADIUS: f64 = crate::panel::CARD_RADIUS as f64;
 
-/// The panel's NSWindow, GPUI's view in it, what had the keyboard before a show, and the blur under the card.
+/// The panel's NSWindow, GPUI's view in it, what had the keyboard before a show and before a drag of files, and the
+/// blur under the card.
 pub struct PanelHost {
     win: Retained<NSWindow>,
     /// GPUI's view: the window's first responder, with the blur under it.
     view: Retained<NSView>,
     mtm: MainThreadMarker,
     focus: RefCell<Focus>,
+    /// The app files were dragged from (`record_drag_front`): apart from the show's, which the hide gives back.
+    drag_focus: RefCell<Focus>,
     /// The blur under the card, below full opacity (`set_backdrop`); none at 100.
     blur: RefCell<Option<Blur>>,
     /// The card's last rect from `set_card_rect` (top, height, width): a blur view made later starts on it.
@@ -216,7 +219,8 @@ impl PanelHost {
         // GPUI (`performKeyEquivalent:`), but no text input context is active and typed text is lost.
         win.makeFirstResponder(Some(&view));
         win.orderOut(None);
-        Some(PanelHost { win, view, mtm, focus: RefCell::default(), blur: RefCell::new(None), card: Cell::new(None) })
+        let (focus, drag_focus) = (RefCell::default(), RefCell::default());
+        Some(PanelHost { win, view, mtm, focus, drag_focus, blur: RefCell::new(None), card: Cell::new(None) })
     }
 
     /// Calls `on_resign` when the panel stops being key or the app resigns active, and `on_key` when the panel becomes
@@ -356,6 +360,19 @@ impl PanelOps for PanelHost {
 
     fn recorded_pid(&self) -> Option<i32> {
         self.focus.borrow().recorded_pid()
+    }
+
+    fn record_drag_front(&self) {
+        self.drag_focus.borrow_mut().record();
+    }
+
+    /// The restore deactivates this app first: only when an app was remembered, or this one, in front at the drag,
+    /// would be left inactive.
+    fn restore_drag_front(&self) {
+        let mut drag = self.drag_focus.borrow_mut();
+        if drag.recorded_pid().is_some() {
+            drag.restore();
+        }
     }
 
     /// Puts `b` behind the card. `Blur` makes the blur view once, beside GPUI's view and below it (GPUI's layer draws

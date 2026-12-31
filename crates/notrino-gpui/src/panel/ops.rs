@@ -32,6 +32,12 @@ pub trait PanelOps {
     fn recorded_pid(&self) -> Option<i32> {
         None
     }
+    /// Remembers the app in front as files dragged from it come over the window: a record of the drag's own, so the
+    /// show's (`record_front`), which the hide gives back, stands. Nothing off the Mac.
+    fn record_drag_front(&self) {}
+    /// After a drop, which made this app the active one (GPUI's): the app `record_drag_front` remembered is the active
+    /// one again. Nothing when it remembered none (this app was in front), and off the Mac.
+    fn restore_drag_front(&self) {}
     fn set_backdrop(&self, b: Backdrop);
     /// The card inside the window: its top, height and width (the blur is cut to it).
     fn set_card_rect(&self, top: f64, h: f64, w: f64);
@@ -101,6 +107,9 @@ pub trait PanelUi {
     /// Quit's, once the I/O worker is drained: the saves that came back but haven't landed land, with no event loop left
     /// to run their hop.
     fn land_came_back(&self);
+    /// A save carrying pictures is still out on the copy thread (`Compose::attaching`): at quit, once the saves that
+    /// came back landed, the draft its hide kept is all that holds it.
+    fn attaching(&self) -> bool;
     /// Quit's, once the draft writer is done: a due draft autosave is written now, and the drafts waiting in memory get
     /// another try. How many still wait.
     fn flush_drafts(&self) -> usize;
@@ -119,6 +128,11 @@ pub trait PanelUi {
 pub struct FakePanel {
     pub calls: std::cell::RefCell<Vec<String>>,
     pub key: Cell<bool>,
+    /// The app in front, as a test names it. `record_front` and `record_drag_front` each remember it in a record of
+    /// their own, and `restore_front` and `restore_drag_front` each bring their own back, once.
+    pub front: Cell<&'static str>,
+    shown_front: Cell<Option<&'static str>>,
+    drag_front: Cell<Option<&'static str>>,
     pub at: Cell<Rect>,
     /// What `PanelUi::release` answers.
     pub lets_go: Cell<bool>,
@@ -140,6 +154,9 @@ impl FakePanel {
         std::rc::Rc::new(FakePanel {
             calls: Default::default(),
             key: Cell::new(false),
+            front: Cell::new(""),
+            shown_front: Cell::new(None),
+            drag_front: Cell::new(None),
             at: Cell::new(Rect { x: 0, y: 0, w: 0, h: 0 }),
             lets_go: Cell::new(true),
             draws: Cell::new(false),
@@ -209,11 +226,25 @@ impl PanelOps for FakePanel {
         self.log(format!("set_dock {p:?}"));
     }
     fn record_front(&self) {
+        self.shown_front.set(Some(self.front.get()));
         self.log("record_front".into());
     }
     fn restore_front(&self) -> bool {
+        if let Some(app) = self.shown_front.take() {
+            self.front.set(app);
+        }
         self.log("restore_front".into());
         false
+    }
+    fn record_drag_front(&self) {
+        self.drag_front.set(Some(self.front.get()));
+        self.log("record_drag_front".into());
+    }
+    fn restore_drag_front(&self) {
+        if let Some(app) = self.drag_front.take() {
+            self.front.set(app);
+        }
+        self.log("restore_drag_front".into());
     }
     fn set_backdrop(&self, b: Backdrop) {
         self.log(format!("set_backdrop {b:?}"));
@@ -256,6 +287,9 @@ impl PanelUi for std::rc::Rc<FakePanel> {
     }
     fn land_came_back(&self) {
         self.log("land_came_back".into());
+    }
+    fn attaching(&self) -> bool {
+        false
     }
     fn flush_drafts(&self) -> usize {
         self.log("flush_drafts".into());
