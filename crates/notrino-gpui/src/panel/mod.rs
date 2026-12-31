@@ -1,13 +1,14 @@
 //! The panel: its GPUI window (`open`) and view, the editor in it (`editor`) with its spelling, menu and Markdown styles,
-//! the popup at its caret (`popup`), what it keeps of the text (`compose_ctl`), the window's growth (`room`), the
-//! trace's frame events, the two seams the shell host drives it through (`ops`), and the native window on this system
-//! (`host`).
+//! the popup at its caret (`popup`), what it keeps of the text (`compose_ctl`), the pictures coming in (`intake`) and
+//! their chips (`chips`), the window's growth (`room`), the trace's frame events, the two seams the shell host drives it
+//! through (`ops`), and the native window on this system (`host`).
 pub mod chips;
 pub mod compose_ctl;
 pub mod editor;
 pub mod footer;
 pub mod frames;
 pub mod host;
+pub mod intake;
 pub mod menu;
 pub mod ops;
 pub mod popup;

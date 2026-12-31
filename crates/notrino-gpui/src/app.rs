@@ -316,7 +316,10 @@ fn launch(st: Arc<AppState>, cx: &mut App) {
     st.draft_writer.set_report(ctl.draft_report());
     st.draft_writer.start(&st);
     let compose = Composing { ctl: ctl.clone(), ends };
-    let deps = PanelDeps::new(st.clone(), ctl, redraw, notrino_core::Settings::default_path(), notrino_app::spell::system());
+    let settings_file = notrino_core::Settings::default_path();
+    let deps = PanelDeps::new(st.clone(), ctl, redraw, settings_file, notrino_app::spell::system());
+    // The system's dialog and clipboard for pictures: only here, never in a test.
+    let deps = deps.with_ways_in(panel::intake::system());
     // GPUI opens the window on the loop's next turn; its native host and the rest follow once it exists. Without a
     // panel (or a native host for it) the rest is built all the same, over no window, so the menu-bar icon and Quit
     // still work.

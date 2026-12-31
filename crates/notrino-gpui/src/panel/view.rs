@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{canvas, deferred, div, prelude::*, px, AnyElement, App, Context, Div, Entity};
+use gpui::{canvas, deferred, div, prelude::*, px, AnyElement, App, Context, Div, DragMoveEvent, Entity, ExternalPaths};
 use gpui::{FocusHandle, Focusable, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Size};
 use gpui::{RenderImage, Subscription, Window};
 use gpui_component::input::{Redo, Undo};
@@ -22,11 +22,12 @@ use notrino_app::spell::SpellChecker;
 use notrino_app::theme::tokens::Tokens;
 use notrino_core::Settings;
 
-use super::chips::{self, CHIP_H};
+use super::chips::{self, CHIP_H, PICTURE_H};
 use super::compose_ctl::ComposeCtl;
 use super::editor::{Editor, EditorEvent};
 use super::footer::{self, Measured, FORMAT_BAR_H};
 use super::frames::{self, Frames};
+use super::intake::{self, Drops, WaysIn};
 use super::menu::{self, Item};
 use super::ops::{NullPanel, PanelOps};
 use super::popup::{AtCaret, CaretPopup};
@@ -38,7 +39,7 @@ use crate::dispatch::defer_native;
 use crate::fonts::Fonts;
 use crate::keys::{self, LineButton, NewNote, OpenBrowse, OpenMenu, OpenRecent, OpenSearch, OpenSettings, QuitApp};
 use crate::keys::{PopupAccept, PopupClose, PopupDown, PopupUp, RestoreDraft, Save, SwitchMode, ToggleFormatBar};
-use crate::keys::{ConfirmNo, Discard, Screenshot, ToggleAutoShot, ToggleSpelling};
+use crate::keys::{AttachPicture, ConfirmNo, Discard, Screenshot, ToggleAutoShot, ToggleSpelling};
 use crate::settings::{MotionGlobal, SettingsGlobal};
 use crate::theme::{color, ThemeGlobal, FONT_PX};
 
@@ -53,6 +54,8 @@ pub struct PanelDeps {
     redraw: Redraw,
     settings: SettingsStore,
     speller: Rc<Speller>,
+    /// Where pictures come in from (`with_ways_in`).
+    ways: Rc<RefCell<WaysIn>>,
 }
 
 impl PanelDeps {
@@ -66,7 +69,15 @@ impl PanelDeps {
         }
         let now = st.settings.get();
         let speller = Speller::new(checker, now.spell_check);
-        PanelDeps { settings: SettingsStore::new(now, settings_path, Box::new(Panel)), st, ctl, redraw, speller }
+        let ways = Rc::new(RefCell::new(WaysIn::none()));
+        PanelDeps { settings: SettingsStore::new(now, settings_path, Box::new(Panel)), st, ctl, redraw, speller, ways }
+    }
+
+    /// Pictures come in from `w`'s dialog and clipboard: the system's, given at launch (`intake::system`). Until then,
+    /// from none (`WaysIn::none`).
+    pub fn with_ways_in(self, w: WaysIn) -> PanelDeps {
+        *self.ways.borrow_mut() = w;
+        self
     }
 }
 
@@ -120,6 +131,8 @@ pub struct PanelView {
     confirm_focus: FocusHandle,
     /// The screenshot's thumbnail, as its data URL and as the chip draws it (`sync_thumb`).
     thumb: Option<(String, Option<Arc<RenderImage>>)>,
+    /// Files dragged over the card.
+    drops: Drops,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -146,6 +159,16 @@ impl PanelView {
         let speller = deps.speller.clone();
         let editor = cx.new(|cx| Editor::new(pause, placeholder.into(), speller.clone(), window, cx));
         let field = editor.read(cx).field().clone();
+        let (ctl, ways, attach_ctl) = (deps.ctl.clone(), deps.ways.clone(), deps.ctl.clone());
+        editor.update(cx, |e, _| {
+            e.set_pictures(
+                Rc::new(move |item| {
+                    let ways = ways.borrow().clone();
+                    intake::on_paste(&ctl, &ways, item)
+                }),
+                Rc::new(move || attach_ctl.picked_for().is_some()),
+            )
+        });
         // The system's checker takes its time over the first word it is asked for: not at the first key.
         cx.foreground_executor().spawn(async move { speller.warm_up() }).detach();
         let _subscriptions = vec![
@@ -185,6 +208,7 @@ impl PanelView {
             asking: None,
             confirm_focus: cx.focus_handle(),
             thumb: None,
+            drops: Drops::default(),
             _subscriptions,
         }
     }
@@ -297,6 +321,18 @@ impl PanelView {
 
     pub fn ctl(&self) -> &Rc<ComposeCtl> {
         &self.deps.ctl
+    }
+
+    /// Pictures come in from `w` from here on (`PanelDeps::with_ways_in`).
+    #[cfg(test)]
+    pub(crate) fn set_ways_in(&self, w: WaysIn) {
+        *self.deps.ways.borrow_mut() = w;
+    }
+
+    /// "Attach Picture…": the dialog, from its own task (`intake::attach_picture`).
+    fn attach_picture(&mut self, _: &AttachPicture, window: &mut Window, cx: &mut Context<Self>) {
+        let ways = self.deps.ways.borrow().clone();
+        intake::attach_picture(&self.deps.ctl, ways, self.raise.clone(), window, cx);
     }
 
     /// Kept for the view's life (the window's): `panel::open` keeps the system light/dark observer here.
@@ -420,9 +456,10 @@ impl PanelView {
         }
     }
 
-    /// What the card holds besides the editor: the padding and the footer, and the chip and Aa's bar while they show.
+    /// What the card holds besides the editor: the padding and the footer, and the chips and Aa's bar while they show.
     fn chrome_h(&self) -> i32 {
-        CHROME_H + if self.chip_shows() { CHIP_H } else { 0 } + if self.format_bar { FORMAT_BAR_H } else { 0 }
+        let pictures = PICTURE_H * self.deps.ctl.compose().pictures.len() as i32;
+        CHROME_H + if self.chip_shows() { CHIP_H } else { 0 } + pictures + if self.format_bar { FORMAT_BAR_H } else { 0 }
     }
 
     /// Asks for the card its text wants. The same again costs nothing.
@@ -717,6 +754,10 @@ impl Render for PanelView {
         let anchor = self.measured.trash.get().or(self.measured.more.get());
         let footer = footer::footer(self, cx);
         let chip = self.chip_shows().then(|| chips::shot_chip(self, cx));
+        let pictures = chips::picture_chips(self, cx);
+        if !cx.has_active_drag() {
+            self.drops.ended();
+        }
         let window_w = window.viewport_size().width;
         let bubble = self.bubble.as_ref().filter(|b| self.room.has_room(b.claim)).zip(self.measured.line.get()).map(|(b, line)| {
             let at = prompt::place(b.size, line, window_w);
@@ -800,6 +841,9 @@ impl Render for PanelView {
             .on_action(cx.listener(|this, _: &Discard, window, cx| this.ask_discard(window, cx)))
             .on_action(cx.listener(|this, _: &Screenshot, _, _| this.deps.ctl.toggle_shot()))
             .on_action(cx.listener(|this, _: &ToggleAutoShot, _, _| this.deps.ctl.toggle_auto_shot()))
+            .on_action(cx.listener(Self::attach_picture))
+            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<ExternalPaths>, _, _| this.drops.moved(ev, &this.ops)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| this.drops.dropped(paths, &this.deps.ctl, &this.ops)))
             // Call 1: bound, and nothing yet.
             .on_action(|_: &OpenSearch, _, _| {})
             .on_action(|_: &OpenRecent, _, _| {})
@@ -818,6 +862,7 @@ impl Render for PanelView {
             .text_color(color(k.fg))
             .child(self.editor.clone())
             .children(chip)
+            .child(pictures)
             .child(footer)
             .children(footer::corner_mark(cx))
             .child(after.absolute().size_0());
@@ -844,7 +889,7 @@ pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
     use std::time::Duration;
 
-    type Raised = Rc<RefCell<Vec<Input>>>;
+    pub(crate) type Raised = Rc<RefCell<Vec<Input>>>;
 
     /// An app state with `settings` over an empty notes folder, and its settings file beside the folder; a compose
     /// controller on GPUI's loop (the rig installs it), its draft writer inline, with nowhere to send a notice.
@@ -853,7 +898,8 @@ pub(crate) mod tests {
         (dir, deps)
     }
 
-    /// `deps`, with `f` run on the app state first, and what the controller's hooks were given heard.
+    /// `deps`, with `f` run on the app state first, and what the controller's hooks were given heard. Pictures come in
+    /// from stand-ins no test may reach (`intake::tests::unreached_ways`).
     fn deps_with(settings: Settings, checker: Box<dyn SpellChecker>, f: impl FnOnce(&mut AppState)) -> (tempfile::TempDir, PanelDeps, Rc<Heard>) {
         let dir = tempfile::tempdir().expect("a temporary folder");
         let root = dir.path().join("notes");
@@ -865,7 +911,8 @@ pub(crate) mod tests {
         let hooks = Hooks { redraw: redraw.hook(), ..hooks(&heard) };
         let ctl = ComposeCtl::new(st.clone(), crate::ui_loop::ui(), hooks);
         let file = dir.path().join("settings.toml");
-        (dir, PanelDeps::new(st, ctl, redraw, file, checker), heard)
+        let deps = PanelDeps::new(st, ctl, redraw, file, checker).with_ways_in(intake::tests::unreached_ways());
+        (dir, deps, heard)
     }
 
     const CARD: Rect = Rect { x: 100, y: 500, w: 640, h: 240 };
@@ -876,7 +923,7 @@ pub(crate) mod tests {
     const TEXT_INSETS: i32 = 8;
 
     /// The panel's view on the rig, its inputs raised into a list.
-    fn panel(cx: &mut TestAppContext) -> (Entity<PanelView>, &mut VisualTestContext, Raised) {
+    pub(crate) fn panel(cx: &mut TestAppContext) -> (Entity<PanelView>, &mut VisualTestContext, Raised) {
         panel_with(cx, MotionConfig::default())
     }
 
@@ -898,7 +945,7 @@ pub(crate) mod tests {
     }
 
     /// The panel over a fake window with room above it.
-    fn panel_in_a_window(cx: &mut TestAppContext) -> (Entity<PanelView>, Rc<FakePanel>, &mut VisualTestContext) {
+    pub(crate) fn panel_in_a_window(cx: &mut TestAppContext) -> (Entity<PanelView>, Rc<FakePanel>, &mut VisualTestContext) {
         let (view, cx, _) = panel(cx);
         let ops = FakePanel::new();
         let o = ops.clone();
@@ -910,7 +957,7 @@ pub(crate) mod tests {
     }
 
     /// What the shell host's show asks: `fresh_show`, then `focus_field`.
-    fn show(view: &Entity<PanelView>, cx: &mut VisualTestContext) {
+    pub(crate) fn show(view: &Entity<PanelView>, cx: &mut VisualTestContext) {
         show_on(view, cx, CARD, WORK);
     }
 
@@ -926,20 +973,21 @@ pub(crate) mod tests {
     }
 
     /// Whatever the last change still has to do to the window, done. The test fails here if anything reached the
-    /// platform's screen (`untouched`).
-    fn settle(cx: &mut VisualTestContext) {
+    /// platform's screen (`untouched`), or the panel's dialog or clipboard (`intake::tests::unreached`).
+    pub(crate) fn settle(cx: &mut VisualTestContext) {
         cx.run_until_parked();
         next_frame(cx);
         run_deferred();
         cx.run_until_parked();
         untouched();
+        intake::tests::unreached();
     }
 
-    fn field(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Entity<TextareaState> {
+    pub(crate) fn field(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Entity<TextareaState> {
         view.read_with(cx, |v, cx| v.editor.read(cx).field().clone())
     }
 
-    fn field_text(cx: &mut VisualTestContext) -> String {
+    pub(crate) fn field_text(cx: &mut VisualTestContext) -> String {
         let fields = by_role(cx, "MultilineTextInput");
         assert_eq!(fields.len(), 1, "{fields:?}");
         fields[0].value.clone().unwrap_or_default()
@@ -1904,7 +1952,7 @@ pub(crate) mod tests {
         view.read_with(cx, |v, _| v.deps.st.clone())
     }
 
-    fn ctl(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Rc<ComposeCtl> {
+    pub(crate) fn ctl(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Rc<ComposeCtl> {
         view.read_with(cx, |v, _| v.deps.ctl.clone())
     }
 
@@ -1913,7 +1961,7 @@ pub(crate) mod tests {
     }
 
     /// What the shell host's hide asks.
-    fn hide(view: &Entity<PanelView>, cx: &mut VisualTestContext) {
+    pub(crate) fn hide(view: &Entity<PanelView>, cx: &mut VisualTestContext) {
         cx.update(|window, cx| view.update(cx, |v, cx| v.hidden(window, cx)));
         cx.run_until_parked();
     }
@@ -1925,7 +1973,7 @@ pub(crate) mod tests {
     }
 
     /// `panel`, with what the controller's hooks were given heard.
-    fn panel_hearing(cx: &mut TestAppContext) -> (Entity<PanelView>, &mut VisualTestContext, Raised, Rc<Heard>) {
+    pub(crate) fn panel_hearing(cx: &mut TestAppContext) -> (Entity<PanelView>, &mut VisualTestContext, Raised, Rc<Heard>) {
         let raised = Raised::default();
         let r = raised.clone();
         let (dir, deps, heard) = deps_with(Default::default(), Box::new(NoSpell), |_| {});
@@ -3520,6 +3568,36 @@ pub(crate) mod tests {
         assert!(ctl(&view, cx).compose().shot.is_none());
         assert_eq!(thumb_id(&view, cx), None, "its image freed");
         assert_eq!(ops.at.get(), CARD, "the 70 px given back");
+    }
+
+    /// Each attached picture is a 24 px row under the screenshot chip, read as "Picture <name>", whose × removes it by
+    /// index. The footer's button asks for the dialog. (An append's and an edit's are 2b's.)
+    #[gpui::test]
+    fn picture_chips_take_their_rows_and_remove_by_index(cx: &mut TestAppContext) {
+        use notrino_app::attach::Incoming;
+        use notrino_core::store::PictureSource;
+        let (view, ops, cx) = panel_in_a_window(cx);
+        let ctl = ctl(&view, cx);
+        let src = tempfile::tempdir().unwrap();
+        let a = src.path().join("a.heic");
+        std::fs::write(&a, "picture bytes").unwrap();
+        ctl.take_pictures(Incoming::Files(vec![a.clone()]));
+        ctl.take_pictures(Incoming::Pasted(PictureSource::Pasted { bytes: Arc::new(b"png".to_vec()), ext: "png".into() }));
+        settle(cx);
+        assert_eq!(ops.at.get(), Rect { y: 740 - 288, h: 288, ..CARD }, "48 more");
+        let a_row = find(cx, "Picture a.heic").expect("its row");
+        assert_eq!(a_row.role, "Label");
+        assert!(find(cx, "Picture Pasted picture").is_some());
+        let row = testrig::bounds_at(cx, "Picture a.heic", 0).expect("drawn");
+        assert_eq!(f32::from(row.size.height), 24., "a row of 24 px");
+        testrig::click_at(cx, "Remove picture Pasted picture", 1);
+        settle(cx);
+        assert_eq!(ctl.compose().pictures, [PictureSource::File(a)]);
+        assert_eq!(ops.at.get(), Rect { y: 740 - 264, h: 264, ..CARD }, "24 given back");
+        let ways = intake::tests::FakeWaysIn::on(&view, cx);
+        click(cx, "Attach picture");
+        settle(cx);
+        assert_eq!(ways.asked.get(), 1, "the footer's button asks for the dialog");
     }
 
     /// A hide keeps the screenshot with the text as a dismissed draft, and the chip goes with them. The next show is

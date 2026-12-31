@@ -139,7 +139,6 @@ pub fn footer(view: &PanelView, cx: &mut Context<PanelView>) -> impl IntoElement
         .child(
             icon_button("picture", "Attach picture", tip("Attach picture", "cmd-shift-a"), PICTURE, &k)
                 .hover(|s| s.bg(color(k.hover)))
-                // Task 14 answers it.
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(keys::AttachPicture), cx)),
         )
         .child(
@@ -359,7 +358,7 @@ const SEARCH: &[u8] = include_bytes!("../../../notrino/ui/icons/search.svg");
 const HISTORY: &[u8] = include_bytes!("../../../notrino/ui/icons/history.svg");
 const BROWSE: &[u8] = include_bytes!("../../../notrino/ui/icons/browse.svg");
 const CAMERA: &[u8] = include_bytes!("../../../notrino/ui/icons/camera.svg");
-const PICTURE: &[u8] = include_bytes!("../../../notrino/ui/icons/picture.svg");
+pub(super) const PICTURE: &[u8] = include_bytes!("../../../notrino/ui/icons/picture.svg");
 const UNDO: &[u8] = include_bytes!("../../../notrino/ui/icons/undo.svg");
 const TRASH: &[u8] = include_bytes!("../../../notrino/ui/icons/trash.svg");
 

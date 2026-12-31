@@ -43,6 +43,7 @@ pub fn bind_panel(cx: &mut App) {
         KeyBinding::new(k("cmd-e", "ctrl-e"), SwitchMode, Some(PANEL)),
         KeyBinding::new(k("alt-cmd-z", "ctrl-alt-z"), RestoreDraft, Some(PANEL)),
         KeyBinding::new(k("shift-cmd-backspace", "ctrl-shift-backspace"), Discard, Some(PANEL)),
+        KeyBinding::new(k("shift-cmd-a", "ctrl-shift-a"), AttachPicture, Some(PANEL)),
     ]);
     // Screenshots are the Mac's alone.
     if cfg!(target_os = "macos") {

@@ -1,10 +1,11 @@
-//! The screenshot chip under the editor, as the Slint app draws it (`compose.slint`): the thumbnail in a hairline at the
-//! left, ↻ (Retake) and × (Remove screenshot) at the right. The card is `CHIP_H` taller while it shows.
+//! The chips under the editor, as the Slint app draws them (`compose.slint`). The screenshot's: the thumbnail in a
+//! hairline at the left, ↻ (Retake) and × (Remove screenshot) at the right; the card is `CHIP_H` taller while it shows.
+//! Under it, one row per attached picture: its glyph, its name and × (Remove picture), `PICTURE_H` each.
 use std::io::Cursor;
 use std::sync::Arc;
 
 use base64::Engine;
-use gpui::{div, img, prelude::*, px, Context, ObjectFit, RenderImage, Role, SharedString, Stateful};
+use gpui::{div, img, prelude::*, px, svg, Context, ElementId, ObjectFit, RenderImage, Role, SharedString, Stateful};
 use gpui::{Div, ImageSource};
 use image::codecs::png::PngDecoder;
 use image::{ColorType, ImageDecoder};
@@ -13,13 +14,16 @@ use notrino_app::pixels::{Pixels, VecPixels};
 use notrino_app::service::ShotDto;
 use notrino_app::theme::tokens::Tokens;
 
-use super::footer::tip_view;
+use super::footer::{tip_view, PICTURE};
 use super::view::PanelView;
 use crate::theme::{color, ThemeGlobal, RADIUS_PX};
 use crate::Named;
 
 /// The chip's height (the Slint app's `chip-h`).
 pub const CHIP_H: i32 = 70;
+
+/// A picture chip's height (the Slint app's `picture-chip-h`).
+pub const PICTURE_H: i32 = 24;
 
 /// A screenshot's thumbnail (its PNG data URL) as the image GPUI draws: decoded once, RGBA to GPUI's BGRA in place.
 /// None when it isn't a PNG data URL.
@@ -80,8 +84,16 @@ pub fn shot_chip(view: &PanelView, cx: &mut Context<PanelView>) -> impl IntoElem
         .flex()
         .items_center()
         .gap(px(6.))
-        .child(chip_button("retake", "Retake", "↻", &k).on_click(cx.listener(|v, _, _, _| v.ctl().retake())))
-        .child(chip_button("remove-shot", "Remove screenshot", "×", &k).on_click(cx.listener(|v, _, _, _| v.ctl().toggle_shot())));
+        .child(
+            chip_button("retake", "Retake", "↻", &k)
+                .named("Retake")
+                .on_click(cx.listener(|v, _, _, _| v.ctl().retake())),
+        )
+        .child(
+            chip_button("remove-shot", "Remove screenshot", "×", &k)
+                .named("Remove screenshot")
+                .on_click(cx.listener(|v, _, _, _| v.ctl().toggle_shot())),
+        );
     div()
         .flex_none()
         .h(px(CHIP_H as f32))
@@ -94,13 +106,53 @@ pub fn shot_chip(view: &PanelView, cx: &mut Context<PanelView>) -> impl IntoElem
         .child(buttons)
 }
 
-/// A chip's button as the Slint app's `Btn` with `fsize: 12px; padx: 7px; pady: 1px`, named by its tip.
-fn chip_button(id: &'static str, tip: &'static str, text: &'static str, k: &Tokens) -> Stateful<Div> {
+/// The picture chips, one row each in the order attached: the glyph, the name, cut with "…" when it doesn't fit (read
+/// as "Picture <name>"), and × ("Remove picture <name>"), which removes picture `i` (`ComposeCtl::remove_picture`).
+/// Names repeat, so each is told apart by its place (`Named::named_at`).
+pub fn picture_chips(view: &PanelView, cx: &mut Context<PanelView>) -> impl IntoElement {
+    let theme = cx.global::<ThemeGlobal>();
+    let k = theme.tokens.see_through(theme.card_alpha);
+    let names: Vec<String> = view.ctl().compose().pictures.iter().map(|p| p.name()).collect();
+    let row = |(i, name): (usize, String)| {
+        let label = div()
+            .id(("picture", i))
+            .role(Role::Label)
+            .named_at(format!("Picture {name}"), i)
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .text_size(px(12.))
+            .text_color(color(k.fg))
+            .child(name.clone());
+        let remove = chip_button(("remove-picture", i), "Remove picture", "×", &k)
+            .named_at(format!("Remove picture {name}"), i)
+            .on_click(cx.listener(move |v, _, _, _| v.ctl().remove_picture(i)));
+        div()
+            .flex_none()
+            .h(px(PICTURE_H as f32))
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(svg().data(PICTURE).flex_none().size(px(16.)).text_color(color(k.fg)))
+            .child(label)
+            .child(remove)
+    };
+    div().flex_none().flex().flex_col().children(names.into_iter().enumerate().map(row))
+}
+
+/// A chip's button as the Slint app's `Btn` with `fsize: 12px; padx: 7px; pady: 1px`, with its tip. Its name is the
+/// caller's.
+fn chip_button(id: impl Into<ElementId>, tip: &'static str, text: &'static str, k: &Tokens) -> Stateful<Div> {
     let tip = SharedString::from(tip);
     div()
         .id(id)
         .role(Role::Button)
-        .named(tip.clone())
         .px(px(7.))
         .py(px(1.))
         .rounded(px(RADIUS_PX))

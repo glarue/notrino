@@ -16,6 +16,7 @@ use gpui_component::Size;
 use notrino_app::panel::textkeys::{indent_item, row_span};
 
 use super::frames;
+use super::intake::PasteHook;
 use super::menu;
 use super::spelling::{self, Hook, Speller};
 use super::styling::{self, Styler};
@@ -78,6 +79,10 @@ pub struct Editor {
     /// The misspelled word the menu was last opened on, and where it was.
     offered: Option<(Range<usize>, SharedString)>,
     height: Pixels,
+    /// A paste's hook (`set_pictures`): true when it took the paste, and nothing is typed.
+    paste: Option<PasteHook>,
+    /// Whether the menu's "Attach Picture…" is on.
+    can_attach: Rc<dyn Fn() -> bool>,
     /// What `content_h` answers, whatever the text.
     #[cfg(test)]
     pub(super) pinned_h: Option<f32>,
@@ -134,6 +139,8 @@ impl Editor {
             held_undo: None,
             offered: None,
             height: px((FONT_PX * LINE_HEIGHT).round() + 2. * INSET_Y),
+            paste: None,
+            can_attach: Rc::new(|| false),
             #[cfg(test)]
             pinned_h: None,
             _subscriptions,
@@ -559,11 +566,19 @@ impl Editor {
         editor.update(cx, |e, cx| e.note(window, cx));
     }
 
+    /// What the panel does with pictures: `paste` sees each paste first (`Textarea::on_paste`; never while composing,
+    /// when the editor keeps Paste) and takes it when it answers true; `can_attach` says whether the menu's "Attach
+    /// Picture…" is on.
+    pub fn set_pictures(&mut self, paste: PasteHook, can_attach: Rc<dyn Fn() -> bool>) {
+        self.paste = Some(paste);
+        self.can_attach = can_attach;
+    }
+
     /// The menu for the field's last right-click.
     pub fn menu(&mut self, cx: &App) -> Vec<menu::Item> {
         let word = self.word_clicked(cx);
         self.offered = word.as_ref().map(|w| (w.range.clone(), w.word.clone()));
-        spelling::menu_items(word.as_ref(), &self.speller, false)
+        spelling::menu_items(word.as_ref(), &self.speller, (self.can_attach)())
     }
 
     /// The misspelled word the last right-click was on. The library also takes a click in the space after a line for one
@@ -687,6 +702,7 @@ impl Render for Editor {
                             Some(editor) => menu::build(editor.update(cx, |e, cx| e.menu(cx)), menu),
                             None => menu,
                         })
+                        .when_some(self.paste.clone(), |field, paste| field.on_paste(move |item, _, _| paste(item)))
                         .font_family(cx.global::<Fonts>().ui.clone())
                         .text_size(px(FONT_PX))
                         .line_height(relative(LINE_HEIGHT)),

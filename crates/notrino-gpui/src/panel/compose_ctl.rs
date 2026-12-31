@@ -12,6 +12,7 @@
 //! it the editor's text (`Editor::text`, which never holds what is being composed), and loads the text it gives back
 //! (`take_load`).
 use std::cell::{Cell, Ref, RefCell};
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,16 +20,17 @@ use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use notrino_app::appstate::AppState;
+use notrino_app::attach::{self, Incoming};
 use notrino_app::capture::{self, Asked};
 use notrino_app::error::{self, AppError, Notice, Op};
 use notrino_app::io_worker::Arrived;
 use notrino_app::panel::compose::{Compose, PanelTrash, Pending};
 use notrino_app::panel::discard::{self, Discarded};
-use notrino_app::panel::route::{self, Top};
+use notrino_app::panel::route::{self, PickedFor, PicturesTo, Top};
 use notrino_app::platform::{self, CaptureError, ScreenCapture};
 use notrino_app::service::{self, Kept, Saved, Sent, ShotDto};
 use notrino_app::uiloop::{TimerGuard, Ui};
-use notrino_app::{attach, toast, trash_wait};
+use notrino_app::{toast, trash_wait};
 use notrino_core::note::AppContext;
 use notrino_core::store::PictureSource;
 
@@ -547,6 +549,55 @@ impl ComposeCtl {
         self.compose.borrow_mut().apply_capture(seq, r, self.ui.now());
         self.render();
         self.kick();
+    }
+
+    /// Where pictures picked now would go (`route::picked_for`): none while the panel is hidden, and where it takes no
+    /// pictures. The note the editor shows is 2b's: none here.
+    pub fn picked_for(&self) -> Option<PickedFor> {
+        route::picked_for(self.visible.get(), self.top.get(), self.compose.borrow().show_seq(), 0)
+    }
+
+    /// The dialog opened for `asked` picked `files` (none: canceled): the Slint app's `Ctl::picked`. They go there
+    /// (`take_pictures`) while it is where pictures go; once the panel hid or showed again, the pictures among them
+    /// aren't attached, and the notice says so.
+    pub fn picked(&self, asked: PickedFor, files: Vec<PathBuf>) {
+        if self.picked_for() == Some(asked) {
+            return self.take_pictures(Incoming::Files(files));
+        }
+        let names: Vec<String> = attach::sort_files(files).0.into_iter().map(|p| PictureSource::File(p).name()).collect();
+        log::info!("{} pictures picked after the panel left where they were for", names.len());
+        if let Some(n) = attach::closed_notice(&names) {
+            self.notify(n);
+        }
+    }
+
+    /// Pictures picked, pasted or dropped go where `route::pictures_go_to` says now: the Slint app's
+    /// `Ctl::take_pictures`. Compose takes the pictures among files as chips and counts the rest (`Compose::add_files`),
+    /// and pasted image data as a chip. A note's are 2b's. A dialog canceled brings none.
+    pub fn take_pictures(&self, incoming: Incoming) {
+        let Some(to) = route::pictures_go_to(self.top.get()) else { return };
+        match (to, incoming) {
+            (_, Incoming::Files(files)) if files.is_empty() => return,
+            (PicturesTo::Compose, Incoming::Files(files)) => self.compose.borrow_mut().add_files(files, self.ui.now()),
+            (PicturesTo::Compose, Incoming::Pasted(p)) => self.compose.borrow_mut().add_pictures(vec![p]),
+            (PicturesTo::Note, _) => return log::warn!("pictures came for a note, which the panel has no view of yet"),
+        }
+        self.render();
+        self.kick();
+    }
+
+    /// Files dropped on the panel go where pictures go (`take_pictures`) while it takes them (`route::takes_drops`):
+    /// never while it hides (the hide kept the draft already).
+    pub fn drop_files(&self, files: Vec<PathBuf>) {
+        if route::takes_drops(self.visible.get(), self.top.get()) {
+            self.take_pictures(Incoming::Files(files));
+        }
+    }
+
+    /// A picture chip's ×: picture `i` goes (`Compose::remove_picture`).
+    pub fn remove_picture(&self, i: usize) {
+        self.compose.borrow_mut().remove_picture(i);
+        self.render();
     }
 
     /// Text the editor is to hold now (a show's, or the text a refused dismissal kept), once.
@@ -2803,5 +2854,439 @@ pub(crate) mod tests {
         show.run();
         assert!(r.st.show_ctx.current().is_none(), "another show began first: that app isn't this one's");
         assert_eq!(taken(&screen), usize::from(SHOTS), "only the live show's precapture took the screen");
+    }
+
+    // --- pictures: saves carrying them (the Slint app's, compose's part; those under a note are 2b's)
+
+    /// A picture file `name` outside the notes folder, as a compose picture.
+    fn source_picture(dir: &tempfile::TempDir, name: &str) -> PictureSource {
+        std::fs::write(dir.path().join(name), format!("picture bytes of {name}")).unwrap();
+        PictureSource::File(dir.path().join(name))
+    }
+
+    /// A picture from `src` and a screenshot (taken by `shots`) attached to compose, and `text` typed.
+    fn compose_with_shot(r: &Rig, shots: &Held, src: &tempfile::TempDir, text: &str) {
+        r.ctl.take_pictures(Incoming::Files(vec![dir_file(&source_picture(src, "a.heic"))]));
+        assert_eq!(r.ctl.compose().pictures.len(), 1, "attached");
+        r.ctl.toggle_shot();
+        shots.land();
+        r.ctl.edited(text);
+    }
+
+    /// The path of a picture file.
+    fn dir_file(p: &PictureSource) -> PathBuf {
+        let PictureSource::File(f) = p else { unreachable!("a file") };
+        f.clone()
+    }
+
+    /// The next note's year folder can't be made: a save fails once it runs.
+    fn block_saves(root: &Path) {
+        std::fs::write(root.join(now().format("%Y").to_string()), "in the way").unwrap();
+    }
+
+    /// Waits until the copy thread has run all that was sent to it so far.
+    fn copies_done(st: &AppState) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        st.copies.send(move || {
+            let _ = tx.send(());
+        });
+        rx.recv().unwrap();
+    }
+
+    /// What the copy thread was sent ran, and what came back landed (`land`).
+    fn land_copied(r: &Rig) {
+        copies_done(&r.st);
+        land(r);
+    }
+
+    /// Quit's flush, in the shell host's order (`ShellHost::finish_quit`), with nothing in the editor.
+    fn quit(r: &Rig) {
+        assert!(r.st.io.drain(r.st.timeouts.save));
+        r.ctl.land_came_back();
+        assert!(r.st.draft_writer.flush(r.st.timeouts.draft));
+        r.ctl.flush_drafts("");
+    }
+
+    /// `rig`, with screenshots taken from a fake screen.
+    fn rig_with_shots() -> (Rig, Rc<Held>) {
+        let r = rig();
+        let shots = Held::on(&r.ctl, &r.st, FakeCapture::granted());
+        (r, shots)
+    }
+
+    /// ⌘↩ with pictures attached hides the panel at once, as a save that is done does, though their copy runs on (held
+    /// here, as a large file's would hold it): the hide takes the text and pictures into a draft kept in case the save
+    /// fails, and nothing is said yet. Once it lands, that draft goes (the note has it all), the icon says "Saved" and
+    /// that a picture was left out, and the next show is blank.
+    #[test]
+    fn a_save_carrying_pictures_hides_the_panel_at_once() {
+        let r = rig();
+        r.ctl.fresh_show();
+        let src = tempfile::tempdir().unwrap();
+        let gone = PictureSource::File(src.path().join("gone.png"));
+        r.ctl.compose.borrow_mut().add_pictures(vec![source_picture(&src, "a.heic"), gone]);
+        r.ctl.edited("a");
+        let go = attach::hold_copy_thread(&r.st);
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        assert_eq!((r.ctl.compose().text.as_str(), r.ctl.compose().pictures.len()), ("", 0), "the hide took them");
+        assert_eq!(drafts(&r.st), ["a"], "kept, in case the save fails");
+        assert!(r.heard.said().is_empty(), "nothing said yet: the save may still write it all");
+        drop(go);
+        land_copied(&r);
+        assert!(drafts(&r.st).is_empty(), "the note has it all");
+        assert_eq!(r.heard.said(), ["Saved", "Couldn't attach gone.png · it's gone"]);
+        assert_eq!(note_files(r._d.path()).len(), 1);
+        r.ctl.fresh_show();
+        assert_eq!((r.ctl.take_load(), r.ctl.compose().pictures.len(), line(&r.ctl)), (None, 0, (None, false)));
+        assert!(!r.ctl.compose().has_drafts);
+    }
+
+    /// A picture and a screenshot, no text: ⌘↩ hides the panel at once all the same. Opened again while they copy, with
+    /// a screenshot taken in that show, the landing leaves that screenshot and the blank editor be, and no draft is left.
+    #[test]
+    fn a_save_of_pictures_alone_hides_and_leaves_a_newer_shows_screenshot() {
+        let (r, shots) = rig_with_shots();
+        r.ctl.fresh_show();
+        let src = tempfile::tempdir().unwrap();
+        compose_with_shot(&r, &shots, &src, "");
+        let go = attach::hold_copy_thread(&r.st);
+        r.ctl.save("");
+        hide_after_save(&r, "");
+        assert_eq!(kept(&r.st).len(), 1);
+        r.ctl.fresh_show();
+        r.ctl.toggle_shot();
+        shots.land();
+        drop(go);
+        land_copied(&r);
+        assert_eq!((line(&r.ctl).0.as_deref(), note_files(r._d.path()).len()), (Some("Saved"), 1));
+        assert!(kept(&r.st).is_empty());
+        assert!(r.ctl.compose().shot.is_some(), "the newer show's screenshot stays");
+        assert_eq!(r.ctl.take_load(), None, "the editor stays blank");
+        assert!(r.st.shots.take(Duration::ZERO).is_some(), "pending: a save attaches it");
+    }
+
+    /// As above with text, and the save fails once it runs, after the hide: nothing is lost. The draft the hide kept has
+    /// the text, the picture and the screenshot, and "Draft kept" says so on the icon. The save's line waits for the
+    /// next show, where a restore brings it all back.
+    #[test]
+    fn a_save_carrying_pictures_that_fails_after_its_hide_keeps_it_all_as_a_draft() {
+        let (r, shots) = rig_with_shots();
+        r.ctl.fresh_show();
+        let src = tempfile::tempdir().unwrap();
+        compose_with_shot(&r, &shots, &src, "a");
+        let go = attach::hold_copy_thread(&r.st);
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        block_saves(r._d.path());
+        drop(go);
+        land_copied(&r);
+        assert_eq!(note_files(r._d.path()).len(), 0);
+        let kept = kept(&r.st);
+        assert!(kept.len() == 1 && kept[0].text.trim() == "a" && kept[0].has_screenshot, "its draft has it all: {kept:?}");
+        assert_eq!(r.heard.said(), [toast::DRAFT_KEPT]);
+        r.ctl.fresh_show();
+        assert_eq!(r.ctl.take_load(), None, "blank");
+        assert!(line(&r.ctl).1, "{:?}", line(&r.ctl));
+        assert!(r.ctl.restore(""));
+        assert_eq!(r.ctl.take_load().as_deref().map(str::trim), Some("a"));
+        assert_eq!(r.ctl.compose().pictures.len(), 1, "the picture is back");
+        assert!(r.ctl.compose().shot.is_some(), "and the screenshot");
+    }
+
+    /// As above, but the save fails at once, before the hide (the copy thread idle, the notes folder refusing): the
+    /// screenshot it hands back is pending again in the show that is ending. The hide's draft keeps it all the same, and
+    /// "Draft kept" says so once the save lands.
+    #[test]
+    fn a_save_carrying_pictures_that_fails_before_its_hide_keeps_its_screenshot() {
+        let (r, shots) = rig_with_shots();
+        r.ctl.fresh_show();
+        let src = tempfile::tempdir().unwrap();
+        compose_with_shot(&r, &shots, &src, "a");
+        block_saves(r._d.path());
+        r.ctl.save("a");
+        copies_done(&r.st);
+        hide_after_save(&r, "a");
+        land(&r);
+        let kept = kept(&r.st);
+        assert!(kept.len() == 1 && kept[0].text.trim() == "a" && kept[0].has_screenshot, "its draft has it all: {kept:?}");
+        assert_eq!(r.heard.said(), [toast::DRAFT_KEPT]);
+    }
+
+    /// ⌘↩ with pictures while the drafts folder refuses drafts: the hide keeps the text, picture and screenshot for the
+    /// next show instead. Saved, nothing of them comes back; failed, the next show brings them all back.
+    #[test]
+    fn a_save_carrying_pictures_whose_draft_is_refused_brings_it_back_only_if_it_fails() {
+        for fails in [false, true] {
+            let (r, shots) = rig_with_shots();
+            r.ctl.fresh_show();
+            let src = tempfile::tempdir().unwrap();
+            compose_with_shot(&r, &shots, &src, "a");
+            r.st.refuse_drafts();
+            if fails {
+                block_saves(r._d.path());
+            }
+            let go = attach::hold_copy_thread(&r.st);
+            r.ctl.save("a");
+            hide_after_save(&r, "a");
+            assert!(r.ctl.compose().retained.is_some(), "kept for the next show");
+            drop(go);
+            land_copied(&r);
+            r.st.allow_drafts();
+            r.ctl.fresh_show();
+            let c = r.ctl.compose();
+            let back = (c.text.trim(), c.pictures.len(), c.shot.is_some());
+            assert_eq!(back, if fails { ("a", 1, true) } else { ("", 0, false) }, "fails {fails}");
+            assert_eq!(note_files(r._d.path()).len(), usize::from(!fails));
+        }
+    }
+
+    /// A save carrying pictures and the screenshot waits on the copy thread behind another copy (held here): the hide's
+    /// draft keeps the screenshot too, in case the save fails, and the save writes it. Once it lands, the note has the
+    /// screenshot (the line says "Saved", not "no screenshot"), and no draft is left. A screenshot taken in a show
+    /// opened meanwhile is that show's: it stays.
+    #[test]
+    fn a_save_carrying_pictures_keeps_its_screenshot_through_the_hide() {
+        let (r, shots) = rig_with_shots();
+        r.ctl.fresh_show();
+        let src = tempfile::tempdir().unwrap();
+        compose_with_shot(&r, &shots, &src, "a");
+        let go = attach::hold_copy_thread(&r.st);
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        assert!(kept(&r.st)[0].has_screenshot, "kept, in case the save fails");
+        r.ctl.fresh_show();
+        r.ctl.toggle_shot();
+        shots.land();
+        drop(go);
+        land_copied(&r);
+        assert_eq!(line(&r.ctl).0.as_deref(), Some("Saved"));
+        assert!(kept(&r.st).is_empty());
+        assert!(r.ctl.compose().shot.is_some(), "the newer show's screenshot stays");
+        assert!(r.st.shots.take(Duration::ZERO).is_some(), "pending: a save attaches it");
+        let f = notes_created(r._d.path());
+        assert!(f.len() == 1 && f[0].0.contains("screen-"), "{f:?}");
+    }
+
+    /// Quit while a save carrying pictures and the screenshot is still copying (held here): the hide's draft keeps the
+    /// text, picture and screenshot, so the quit loses none of them. Quit once that save wrote its note but before it
+    /// landed: the quit lands it, so no draft repeats the note.
+    #[test]
+    fn a_quit_while_pictures_copy_loses_nothing_and_leaves_no_duplicate() {
+        for wrote in [false, true] {
+            let (r, shots) = rig_with_shots();
+            r.ctl.fresh_show();
+            let src = tempfile::tempdir().unwrap();
+            compose_with_shot(&r, &shots, &src, "a");
+            let go = attach::hold_copy_thread(&r.st);
+            r.ctl.save("a");
+            hide_after_save(&r, "a");
+            if wrote {
+                drop(go);
+                copies_done(&r.st);
+                quit(&r);
+                assert!(kept(&r.st).is_empty(), "the note has it all");
+                assert_eq!(note_files(r._d.path()).len(), 1);
+            } else {
+                quit(&r);
+                let kept = kept(&r.st);
+                assert!(kept.len() == 1 && kept[0].text.trim() == "a" && kept[0].has_screenshot, "{kept:?}");
+                assert_eq!(note_files(r._d.path()).len(), 0);
+                drop(go);
+                copies_done(&r.st);
+            }
+        }
+    }
+
+    /// The panel opened again while a save carrying pictures is out: it is blank, its line says they are being attached,
+    /// and the draft the hide kept can be restored. Restored, its text and pictures are in the editor and no longer the
+    /// save's to take back; a save of them is refused while the first is out. Once that one lands, nothing offers them
+    /// again: an editor still holding them is cleared, and a hide meanwhile kept them in a draft the landing takes back,
+    /// which nothing said was kept.
+    #[test]
+    fn opening_the_panel_while_pictures_are_attached_offers_nothing_to_save_twice() {
+        for hide in [false, true] {
+            let r = rig();
+            r.ctl.fresh_show();
+            let src = tempfile::tempdir().unwrap();
+            r.ctl.take_pictures(Incoming::Files(vec![dir_file(&source_picture(&src, "a.heic"))]));
+            r.ctl.edited("a");
+            let go = attach::hold_copy_thread(&r.st);
+            r.ctl.save("a");
+            hide_after_save(&r, "a");
+            r.ctl.fresh_show();
+            assert_eq!((r.ctl.take_load(), line(&r.ctl)), (None, (Some(attach::ATTACHING.into()), false)));
+            assert!(r.ctl.restore(""));
+            assert_eq!((r.ctl.take_load().as_deref(), r.ctl.compose().pictures.len()), (Some("a"), 1));
+            r.ctl.save("a");
+            assert_eq!(r.heard.shell.take(), ["begin", "end"], "refused: no hide");
+            assert_eq!((r.ctl.compose().text.as_str(), r.ctl.compose().pictures.len()), ("a", 1));
+            if hide {
+                assert!(r.ctl.release("a"));
+                r.ctl.hidden("a");
+                assert_eq!(kept(&r.st).len(), 1);
+                assert!(r.heard.said().is_empty(), "the save takes it back: nothing said yet");
+            }
+            drop(go);
+            land_copied(&r);
+            assert!(kept(&r.st).is_empty(), "hide {hide}: no draft holds it");
+            assert_eq!(note_files(r._d.path()).len(), 1);
+            r.ctl.fresh_show();
+            let c = r.ctl.compose();
+            assert_eq!((c.text.as_str(), c.pictures.len(), c.can_save()), ("", 0, false), "hide {hide}");
+        }
+    }
+
+    /// As above with the screenshot: the restore brings it back pending with its text. Once the save lands, the editor
+    /// clears and that copy goes too, so neither 📷 nor a save can bring the saved screenshot back into another note.
+    #[test]
+    fn a_restored_screenshot_goes_with_its_text_once_the_save_lands() {
+        let (r, shots) = rig_with_shots();
+        r.ctl.fresh_show();
+        let src = tempfile::tempdir().unwrap();
+        compose_with_shot(&r, &shots, &src, "a");
+        let go = attach::hold_copy_thread(&r.st);
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        r.ctl.fresh_show();
+        assert!(r.ctl.restore(""));
+        assert_eq!(r.ctl.take_load().as_deref(), Some("a"));
+        assert!(r.ctl.compose().shot.is_some());
+        drop(go);
+        land_copied(&r);
+        assert_eq!(r.ctl.take_load().as_deref(), Some(""), "the editor clears");
+        assert!(r.ctl.compose().shot.is_none());
+        assert!(r.st.shots.take(Duration::ZERO).is_none(), "no copy left pending");
+    }
+
+    /// As above, hidden again after the restore, and the save fails: the draft that hide kept stays, with the text, the
+    /// picture and the screenshot, and "Draft kept" is said once, when the save lands.
+    #[test]
+    fn a_draft_restored_and_hidden_again_while_its_save_fails_is_said_kept_once() {
+        let (r, shots) = rig_with_shots();
+        r.ctl.fresh_show();
+        let src = tempfile::tempdir().unwrap();
+        compose_with_shot(&r, &shots, &src, "a");
+        let go = attach::hold_copy_thread(&r.st);
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        r.ctl.fresh_show();
+        assert!(r.ctl.restore(""));
+        assert_eq!(r.ctl.take_load().as_deref(), Some("a"));
+        assert!(r.ctl.release("a"));
+        r.ctl.hidden("a");
+        assert!(r.heard.said().is_empty());
+        block_saves(r._d.path());
+        drop(go);
+        land_copied(&r);
+        let kept = kept(&r.st);
+        assert!(kept.len() == 1 && kept[0].text.trim() == "a" && kept[0].has_screenshot, "{kept:?}");
+        assert_eq!(r.heard.said(), [toast::DRAFT_KEPT]);
+    }
+
+    /// A compose save carrying pictures runs on the copy thread (held here, as a large file's copy would hold it) and
+    /// nothing waits for it: the panel hides at once. Opened again meanwhile, its line says they are being attached,
+    /// never that the notes folder isn't responding, and no other save starts. Once it lands, the note has the picture,
+    /// one left out says so, the text typed since stays, and saves start again. (An append meanwhile is 2b's.)
+    #[test]
+    fn a_save_carrying_pictures_never_waits_for_their_copy() {
+        let r = rig();
+        r.ctl.fresh_show();
+        let src = tempfile::tempdir().unwrap();
+        let gone = PictureSource::File(src.path().join("gone.png"));
+        r.ctl.compose.borrow_mut().add_pictures(vec![source_picture(&src, "a.heic"), gone]);
+        r.ctl.edited("a");
+        let go = attach::hold_copy_thread(&r.st);
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        assert!(!r.st.io.stalled(), "the notes folder answers");
+        r.ctl.fresh_show();
+        assert_eq!(line(&r.ctl), (Some(attach::ATTACHING.into()), false));
+        r.ctl.edited("b");
+        r.ctl.save("b");
+        assert_eq!(r.heard.shell.take(), ["begin", "end"], "no hide");
+        assert_eq!(note_files(r._d.path()).len(), 0, "no save started");
+        assert_eq!(line(&r.ctl).0.as_deref(), Some(attach::ATTACHING));
+        drop(go);
+        land_copied(&r);
+        assert_eq!(line(&r.ctl), (Some("Couldn't attach gone.png · it's gone".into()), false));
+        assert_eq!(note_files(r._d.path()).len(), 1);
+        assert_eq!((r.ctl.take_load(), r.ctl.compose().text.as_str()), (None, "b"), "the text typed since stays");
+        r.ctl.take_pictures(Incoming::Files(vec![dir_file(&source_picture(&src, "b.heic"))]));
+        r.ctl.save("b");
+        assert_eq!(r.heard.shell.take(), ["begin", "end", "saved"], "saves start again");
+        copies_done(&r.st);
+    }
+
+    /// A picture whose file went between its attach and the save: the note has the text, and the line names the picture
+    /// left out (`attach::failed_notice`).
+    #[test]
+    fn a_picture_that_is_gone_when_the_save_runs_is_named_and_the_text_is_saved() {
+        let r = rig();
+        r.ctl.fresh_show();
+        let src = tempfile::tempdir().unwrap();
+        let shot = dir_file(&source_picture(&src, "shot.png"));
+        r.ctl.take_pictures(Incoming::Files(vec![shot.clone()]));
+        assert_eq!(r.ctl.compose().pictures, [PictureSource::File(shot.clone())]);
+        std::fs::remove_file(&shot).unwrap();
+        r.ctl.edited("the text");
+        r.ctl.save("the text");
+        hide_after_save(&r, "the text");
+        r.ctl.fresh_show();
+        land_copied(&r);
+        let f = notes_created(r._d.path());
+        assert!(f.len() == 1 && f[0].0 == "the text", "{f:?}");
+        let gone = attach::failed_notice(&[("shot.png".into(), std::io::ErrorKind::NotFound)]).unwrap();
+        assert_eq!(line(&r.ctl), (Some(gone.text().to_string()), false));
+    }
+
+    // --- pictures coming in (the Slint app's `Ctl::picked`, `take_pictures`, `drop_files`; a note's are 2b's)
+
+    /// The dialog's pictures go to compose while it is where they went as it opened: a canceled one brings none, and the
+    /// files that aren't pictures are counted. Answered once the panel hid or showed again, none is attached, and the
+    /// notice names them.
+    #[test]
+    fn pictures_picked_go_where_they_were_asked_for() {
+        let r = rig();
+        assert_eq!(r.ctl.picked_for(), None, "hidden");
+        r.ctl.fresh_show();
+        let asked = r.ctl.picked_for().expect("compose takes pictures");
+        assert_eq!(asked.to, PicturesTo::Compose);
+        let src = tempfile::tempdir().unwrap();
+        let [shot, pdf] = ["shot.png", "paper.pdf"].map(|n| dir_file(&source_picture(&src, n)));
+        r.ctl.picked(asked, vec![]);
+        assert!(r.ctl.compose().pictures.is_empty(), "canceled: none");
+        r.ctl.picked(asked, vec![shot.clone(), pdf.clone()]);
+        assert_eq!(r.ctl.compose().pictures, [PictureSource::File(shot.clone())]);
+        assert_eq!(line(&r.ctl).0.as_deref(), Some("Didn't attach 1 file · it isn't a picture"));
+        r.ctl.hidden("");
+        r.ctl.picked(asked, vec![shot.clone(), pdf]);
+        assert_eq!(r.heard.said().last().map(String::as_str), Some("Didn't attach shot.png · the note was closed"));
+        r.ctl.fresh_show();
+        assert_ne!(r.ctl.picked_for(), Some(asked), "another show");
+        r.ctl.picked(asked, vec![shot]);
+        assert!(r.ctl.compose().pictures.is_empty(), "nothing joined either show");
+        assert_eq!(line(&r.ctl).0.as_deref(), Some("Didn't attach shot.png · the note was closed"));
+    }
+
+    /// Dropped files become compose's pictures while the panel shows; while it hides, nothing. A chip's × removes its
+    /// picture by index; one already gone is nothing.
+    #[test]
+    fn drops_count_only_while_shown_and_a_chip_removes_its_picture() {
+        let r = rig();
+        let src = tempfile::tempdir().unwrap();
+        let shot = dir_file(&source_picture(&src, "shot.png"));
+        r.ctl.drop_files(vec![shot.clone()]);
+        assert!(r.ctl.compose().pictures.is_empty(), "hidden");
+        r.ctl.fresh_show();
+        r.ctl.drop_files(vec![shot.clone()]);
+        r.ctl.take_pictures(Incoming::Pasted(pasted()));
+        assert_eq!(r.ctl.compose().pictures, [PictureSource::File(shot.clone()), pasted()]);
+        assert!(r.ctl.can_save(), "pictures alone save");
+        r.ctl.remove_picture(0);
+        r.ctl.remove_picture(5);
+        assert_eq!(r.ctl.compose().pictures, [pasted()]);
+        r.ctl.remove_picture(0);
+        assert!(!r.ctl.can_save());
     }
 }
