@@ -84,13 +84,19 @@ press_label() {
   wait_label "$1" || { echo "no element labeled \"$1\" to press"; return 1; }
   "$DRIVER" press "$PID" "$1" >/dev/null || { echo "pressing \"$1\" failed"; return 1; }
 }
-# Waits for the focused element's value (the editor's text) to be $2 ($1 = is) or to hold it ($1 = has). The driver's
-# exit 10 (no focused element, or one without a value) is "not yet" while waiting and a failure at the end: nothing to
-# read is never a blank editor. VALUE is the last value read, and held() says it for a reason.
+# The editor's text, on stdout: the focused element's value in the Slint app; in the GPUI app, which never names a
+# focused element (it is never the active app), the panel's text area. The driver's exit 10 is nothing to read.
+editor_text() {
+  if [ "$APP_NAME" = gpui ]; then "$DRIVER" editor "$PID" "$W_PANEL"; else "$DRIVER" value "$PID"; fi
+}
+# Waits for the editor's text (editor_text) to be $2 ($1 = is) or to hold it ($1 = has). The driver's exit 10 (no
+# focused element, or one without a value; in the GPUI app, no text area in the panel) is "not yet" while waiting and a
+# failure at the end: nothing to read is never a blank editor. VALUE is the last value read, and held() says it for a
+# reason.
 wait_value() {
   local end=$((SECONDS + T_WAIT_MS / 1000 + 1)) rc
   while :; do
-    VALUE="$("$DRIVER" value "$PID" 2>/dev/null)"
+    VALUE="$(editor_text 2>/dev/null)"
     rc=$?
     case $rc in
       0)
@@ -110,7 +116,13 @@ wait_value() {
 }
 # A reason is one line: the value's line breaks show as \n.
 held() {
-  if [ "$VALUE_NONE" = 1 ]; then echo "nothing (no focused text to read)"; else printf '"%s"\n' "${VALUE//$'\n'/\\n}"; fi
+  if [ "$VALUE_NONE" = 0 ]; then
+    printf '"%s"\n' "${VALUE//$'\n'/\\n}"
+  elif [ "$APP_NAME" = gpui ]; then
+    echo "nothing (no text area in the panel to read)"
+  else
+    echo "nothing (no focused text to read)"
+  fi
 }
 
 # The show signal, then the editor's focus and the panel's AX tree (its Close button). A shown panel is raised, and

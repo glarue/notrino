@@ -13,7 +13,7 @@ ONLY="${1:-}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 FAKE_APP="$ROOT/scripts/tests/sandbox-fake-app.sh"
 for v in $(env | sed -n 's/^\(NOTRINO_BENCH_[A-Z_]*\)=.*/\1/p'); do unset "$v"; done
-unset ROUNDS CYCLES NOTES APPS FAKE_HARNESS_FAIL
+unset ROUNDS CYCLES NOTES DRAFT_CHARS APPS FAKE_HARNESS_FAIL
 
 for f in scripts/lib/sandbox.sh scripts/bench.sh scripts/handcheck.sh; do
   if [ ! -f "$ROOT/$f" ]; then
@@ -327,9 +327,10 @@ bench_run() {
   [ "$RC" -eq 0 ] || { echo "exit $RC"; ok=1; }
   none_left || { echo "a sandbox is left"; ok=1; }
   pids_gone || { echo "the fake app still runs"; ok=1; }
-  calls_grep -qE "^seed --root $SB_TMP/notrino-bench\.[A-Za-z0-9]{6}/notes --notes 2000\$" &&
-    calls_grep -qx seed-root-empty || { echo "no seed of the sandbox's empty notes folder"; ok=1; }
-  calls_grep -qE "^--stack slint --log $SB_TMP/notrino-bench\.[A-Za-z0-9]{6}/home/Library/Logs/jot-spike/notrino\.jsonl --pid [0-9]+ --results target/bench/results\.jsonl --cycles 20 --run-id [0-9]{8}-[0-9]{6} --round 1\$" ||
+  # The long draft: --draft-chars reaches the seed call and the measure call, 18000 unless DRAFT_CHARS says otherwise.
+  calls_grep -qE "^seed --root $SB_TMP/notrino-bench\.[A-Za-z0-9]{6}/notes --notes 2000 --draft-chars 18000\$" &&
+    calls_grep -qx seed-root-empty || { echo "no seed of the sandbox's empty notes folder with the long draft"; ok=1; }
+  calls_grep -qE "^--stack slint --log $SB_TMP/notrino-bench\.[A-Za-z0-9]{6}/home/Library/Logs/jot-spike/notrino\.jsonl --pid [0-9]+ --results target/bench/results\.jsonl --cycles 20 --draft-chars 18000 --run-id [0-9]{8}-[0-9]{6} --round 1\$" ||
     { echo "no measure call as expected"; ok=1; }
   id="$(calls | sed -n 's/^--stack .* --run-id \([^ ]*\) --round 1$/\1/p')"
   calls_grep -qxF -- "--summary --run-id $id --results target/bench/results.jsonl" ||
@@ -361,6 +362,25 @@ bench_run_gpui() {
   [ -f "$R/target/bench/logs/$id-slint-r1.jsonl" ] && [ -f "$R/target/bench/logs/$id-gpui-r1.jsonl" ] ||
     { echo "no trace copy for each app"; ok=1; }
   [ "$(calls_grep -c '^seed ')" -eq 2 ] && [ "$(calls_grep -c '^--summary ')" -eq 1 ] || { echo "not 2 seeds, 1 summary"; ok=1; }
+  [ $ok -eq 0 ] || show
+  return $ok
+}
+# DRAFT_CHARS sets the long draft's length in both calls; one that isn't a whole number of 1 or more is refused before
+# a sandbox is made.
+bench_draft_chars() {
+  local ok=0 bad
+  new_case bench_draft_chars
+  EXTRA="ROUNDS=1 DRAFT_CHARS=600"
+  run bench.sh
+  [ "$RC" -eq 0 ] && calls_grep -qE '^seed --root .* --notes 2000 --draft-chars 600$' &&
+    calls_grep -qE '^--stack slint .* --draft-chars 600 --run-id ' || { echo "DRAFT_CHARS=600 didn't reach both calls"; ok=1; }
+  for bad in 0 -1 12x; do
+    : >"$CTL/calls.log"
+    EXTRA="ROUNDS=1 DRAFT_CHARS=$bad"
+    run bench.sh
+    [ "$RC" -eq 2 ] && grep -qF "DRAFT_CHARS must be a whole number" "$C/out" && [ -z "$(calls)" ] && none_left ||
+      { echo "DRAFT_CHARS=$bad:"; show; ok=1; }
+  done
   [ $ok -eq 0 ] || show
   return $ok
 }
@@ -613,6 +633,10 @@ ps1_settings_match() {
   grep -qF 'Press Ctrl+Alt+Shift+J to open the panel.' "$ps1" || { echo "no Press line"; return 1; }
   grep -qF "[string]\$Behavior = 'hide_on_click_away'" "$ps1" && grep -qF "'--stack', 'gpui'" "$ps1" ||
     { echo "handcheck.ps1 lost -Behavior or the -Bench call"; return 1; }
+  # -Bench seeds the long draft and measures it, 18000 characters; the hand check seeds notes alone.
+  [ "$(grep -c '^\$DraftChars = 18000$' "$ps1")" -eq 1 ] && grep -qF "'--draft-chars', \"\$DraftChars\"" "$ps1" &&
+    grep -qF 'Initialize-Notes $sb $DraftChars' "$ps1" && grep -qF 'Initialize-Notes $sb 0' "$ps1" ||
+    { echo "handcheck.ps1's -Bench doesn't seed and measure the long draft"; return 1; }
   ! grep -qF '$Look' "$ps1" || { echo "handcheck.ps1 still has -Look"; return 1; }
   # A $name: inside double quotes reads as a drive-qualified variable (a parse error); -Bench never opts in.
   ! grep -nE '"[^"]*\$[A-Za-z_][A-Za-z0-9_]*:[^"]*"' "$ps1" && grep -qF 'Start-App $sb $false' "$ps1" ||
@@ -627,6 +651,7 @@ check "remove: sandbox_remove deletes the sandbox" remove
 check "launch_env: the app gets only the sandbox's env" launch_env
 check "bench_run: a round with the fakes leaves no sandbox and no app" bench_run
 check "bench_run_gpui: APPS=\"slint gpui\" measures each app once per round" bench_run_gpui
+check "bench_draft_chars: DRAFT_CHARS reaches the seed and the measure call; a bad one is refused" bench_draft_chars
 check "bench_env_lacks_handcheck: the bench run never opts in to hide_on_click_away" bench_env_lacks_handcheck
 check "bench_harness_fails: a failed round stops the run and cleans up" bench_harness_fails
 check "bench_refuses_running: no run while an app from target/bench runs" bench_refuses_running

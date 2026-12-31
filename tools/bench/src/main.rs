@@ -1,20 +1,21 @@
 //! Benchmark harness (from the GPUI spike's): it drives a running app's panel, the one whose pid it is given and whose
 //! trace (`NOTRINO_TRACE=1`) it reads, the same way for every UI stack, and measures it: hotkey and keystroke latency
-//! from the trace, then idle CPU and memory. The trace's events are the log contract in `notrino-app`'s `trace.rs`;
-//! other kinds of event are read and match nothing. It posts one key globally, the bench build's test hotkey; every
-//! other key goes to the given pid only (Windows: sent only while that pid owns the foreground window). `seed` fills a
-//! notes folder for a run.
+//! from the trace, then idle CPU and memory, then (with `--draft-chars`) keystroke latency in a long draft restored
+//! from the drafts. The trace's events are the log contract in `notrino-app`'s `trace.rs`; other kinds of event are
+//! read and match nothing. It posts one key globally, the bench build's test hotkey; every other key goes to the given
+//! pid only (Windows: sent only while that pid owns the foreground window). `seed` fills a sandbox's notes folder for a
+//! run, and with `--draft-chars` puts that long draft in its drafts folder.
 //!
-//!   notrino-bench --stack <label> --log <file> --pid <pid> [--results <file>] [--cycles 20] [--hidden-idle 30] [--shown-idle 10] [--run-id ID] [--round N]
+//!   notrino-bench --stack <label> --log <file> --pid <pid> [--results <file>] [--cycles 20] [--hidden-idle 30] [--shown-idle 10] [--draft-chars N] [--run-id ID] [--round N]
 //!   notrino-bench --summary --run-id ID [--results <file>]
-//!   notrino-bench seed --root <dir> --notes <n>
+//!   notrino-bench seed --root <dir> --notes <n> [--draft-chars N]
 //!
 //! `<label>` ([a-z0-9-]+) names the app in the results. `--results` defaults to `results.jsonl` in the working folder.
 
 mod seed;
 
 #[cfg(target_os = "macos")]
-use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
+use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGEventType};
 #[cfg(target_os = "macos")]
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use serde_json::{json, Value};
@@ -35,6 +36,12 @@ extern "C" {
 /// kVK_F19. The hotkey is Ctrl+Opt+Cmd+F19 on macOS (never Notrino's Cmd+Shift+Space), Ctrl+Alt+Shift+F19 on Windows.
 const KVK_F19: u16 = 0x50;
 const KVK_ESCAPE: u16 = 0x35;
+#[cfg(target_os = "macos")]
+const KVK_Z: u16 = 0x06;
+#[cfg(target_os = "macos")]
+const KVK_COMMAND: u16 = 0x37;
+#[cfg(target_os = "macos")]
+const KVK_OPTION: u16 = 0x3A;
 /// What each cycle types: "abcdefghij" by ANSI key code, and each event carries its character too, so the keyboard
 /// layout doesn't matter. (Windows: by virtual-key code, 'A'..'J', which every Latin layout maps to these letters.)
 const TYPED: [(u16, &str); 10] = [
@@ -50,6 +57,10 @@ const TYPED: [(u16, &str); 10] = [
     (0x26, "j"),
 ];
 const KEY_GAP: Duration = Duration::from_millis(60);
+/// The long-draft phase's keys: `TYPED`, four times over.
+const LONG_KEYS: usize = 40;
+/// How long the long phase waits for the draft to come back after its ⌥⌘Z.
+const RESTORE_WAIT: Duration = Duration::from_secs(5);
 
 fn now_us() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64
@@ -194,6 +205,31 @@ fn press_to_pid(pid: u32, code: u16, text: &str) -> bool {
     true
 }
 
+/// ⌥⌘Z (restore the newest draft) to the panel's process only, as the smoke driver's `key opt+cmd+z` sends it: ⌥ and ⌘
+/// down, each a flagsChanged event with the flags held so far, Z down and up with both, then ⌘ and ⌥ up. The Slint app
+/// takes its modifiers only from those events, never from a key's own flags. Always posted (returns true).
+#[cfg(target_os = "macos")]
+fn press_restore(pid: u32) -> bool {
+    let (opt, both) = (CGEventFlags::CGEventFlagAlternate, CGEventFlags::CGEventFlagAlternate | CGEventFlags::CGEventFlagCommand);
+    let post = |code: u16, down: bool, flags: CGEventFlags, modifier: bool| {
+        let src = CGEventSource::new(CGEventSourceStateID::Private).expect("event source");
+        let ev = CGEvent::new_keyboard_event(src, code, down).expect("key event");
+        if modifier {
+            ev.set_type(CGEventType::FlagsChanged);
+        }
+        ev.set_flags(flags);
+        ev.post_to_pid(pid as libc::pid_t);
+        sleep_ms(5);
+    };
+    post(KVK_OPTION, true, opt, true);
+    post(KVK_COMMAND, true, both, true);
+    post(KVK_Z, true, both, false);
+    post(KVK_Z, false, both, false);
+    post(KVK_COMMAND, false, opt, true);
+    post(KVK_OPTION, false, CGEventFlags::empty(), true);
+    true
+}
+
 /// Windows: Ctrl+Alt+Shift+F19 with SendInput (global; RegisterHotKey fires on injected input). Down, 5 ms, up.
 #[cfg(windows)]
 fn press_hotkey() {
@@ -210,6 +246,17 @@ fn press_to_pid(pid: u32, code: u16, text: &str) -> bool {
         return false;
     }
     win::press_key(vk);
+    true
+}
+
+/// Windows: Alt+Ctrl+Z (restore the newest draft), sent only while the panel's process owns the foreground window, as
+/// any key; false when it was skipped.
+#[cfg(windows)]
+fn press_restore(pid: u32) -> bool {
+    if win::foreground_pid() != Some(pid) {
+        return false;
+    }
+    win::press_ctrl_alt(win::VK_Z);
     true
 }
 
@@ -275,6 +322,8 @@ struct Cycle {
     esc_by_hotkey: bool,
     /// Windows: the window that was foreground before the hotkey was foreground again after the hide.
     focus_back: Option<bool>,
+    /// The long-draft phase: ms from its ⌥⌘Z to the draft back in the editor (`match_long`).
+    restored: Option<f64>,
 }
 
 /// ms from `inject` to the first `ev` at or after it.
@@ -510,6 +559,11 @@ fn match_keys(evs: &[Value], injects: &[u64]) -> (Vec<f64>, Vec<f64>, usize) {
         .and_then(|&first| evs.iter().filter(|v| v["ev"] == "text" && t_of(v) >= first).map(len_of).min())
         .map(|l| l.saturating_sub(1))
         .unwrap_or(0);
+    match_keys_from(evs, injects, base)
+}
+
+/// `match_keys` for keys typed into a text `base` characters long: key `k` brings it to `base + k + 1`.
+fn match_keys_from(evs: &[Value], injects: &[u64], base: u64) -> (Vec<f64>, Vec<f64>, usize) {
     let (mut key_text, mut key_frame, mut dropped) = (vec![], vec![], 0);
     for (k, &inj) in injects.iter().enumerate() {
         let want = base + k as u64 + 1;
@@ -528,15 +582,28 @@ fn match_keys(evs: &[Value], injects: &[u64]) -> (Vec<f64>, Vec<f64>, usize) {
     (key_text, key_frame, dropped)
 }
 
-/// One cycle: hotkey -> `frame` (2 s), 10 keys 60 ms apart, 300 ms, Esc -> `hidden`, 700 ms.
-fn run_cycle(path: &Path, pid: u32, i: usize) -> (Cycle, bool) {
-    let mut timed_out = false;
-    let fg_before = foreground_window();
+/// The restored draft in the editor: the first `text` at or after the ⌥⌘Z (`restore`) with at least `chars`
+/// characters; its time and length.
+fn restored(evs: &[Value], restore: u64, chars: u64) -> Option<(u64, u64)> {
+    evs.iter().filter(|v| v["ev"] == "text" && t_of(v) >= restore && len_of(v) >= chars).map(|v| (t_of(v), len_of(v))).min()
+}
+
+/// The long phase's keys, matched as `match_keys` matches a cycle's, but only those injected once the restored draft
+/// was in (`restored`): a key before it isn't counted, neither timed nor dropped. `None` when the draft never came
+/// back.
+fn match_long(evs: &[Value], restore: u64, chars: u64, injects: &[u64]) -> Option<(Vec<f64>, Vec<f64>, usize)> {
+    let (at, len) = restored(evs, restore, chars)?;
+    let after: Vec<u64> = injects.iter().copied().filter(|&t| t >= at).collect();
+    Some(match_keys_from(evs, &after, len))
+}
+
+/// The hotkey, then the panel's show events (`frame` waited for, 2 s) as ms from the hotkey's injection.
+fn show(path: &Path, pid: u32, what: &str) -> (Cycle, bool) {
     let inject = now_us();
     press_hotkey();
-    if wait_for(path, "frame", inject, Duration::from_secs(2)).is_none() {
-        timed_out = true;
-        eprintln!("cycle {i}: timeout waiting for `frame`");
+    let timed_out = wait_for(path, "frame", inject, Duration::from_secs(2)).is_none();
+    if timed_out {
+        eprintln!("{what}: timeout waiting for `frame`");
     }
     let mut c = with_events(path, |evs| Cycle {
         hotkey: latency(evs, "hotkey", inject),
@@ -546,10 +613,14 @@ fn run_cycle(path: &Path, pid: u32, i: usize) -> (Cycle, bool) {
         ..Default::default()
     });
     c.shown_foreground = panel_is_foreground(pid);
+    (c, timed_out)
+}
 
-    // Only keys actually sent (Windows skips a key while the panel isn't foreground): see `match_keys`.
+/// Types `keys` 60 ms apart and returns when each one sent was injected. A key Windows skips (the panel isn't the
+/// foreground window) counts in `c` as dropped: see `match_keys`.
+fn type_keys<'a>(pid: u32, keys: impl IntoIterator<Item = (u16, &'a str)>, c: &mut Cycle) -> Vec<u64> {
     let mut injects = vec![];
-    for (code, ch) in TYPED {
+    for (code, ch) in keys {
         let t = now_us();
         if press_to_pid(pid, code, ch) {
             injects.push(t);
@@ -563,31 +634,45 @@ fn run_cycle(path: &Path, pid: u32, i: usize) -> (Cycle, bool) {
             std::thread::sleep(Duration::from_micros(next - now));
         }
     }
-    sleep_ms(300);
-    let (kt, kf, kd) = with_events(path, |evs| match_keys(evs, &injects));
-    c.key_text.extend(kt);
-    c.key_frame.extend(kf);
-    c.keys_dropped += kd;
+    injects
+}
 
+/// Esc -> `hidden` (2 s), and once more on a timeout. True when the panel never logged `hidden`.
+fn hide(path: &Path, pid: u32, what: &str, c: &mut Cycle) -> bool {
     let esc = now_us();
     if !press_to_pid(pid, KVK_ESCAPE, "\u{1b}") {
         // Windows: never send Esc to another window. The hotkey hides the panel the same way.
         c.esc_by_hotkey = true;
-        eprintln!("cycle {i}: the panel isn't the foreground window; hiding it with the hotkey instead of Esc");
+        eprintln!("{what}: the panel isn't the foreground window; hiding it with the hotkey instead of Esc");
         press_hotkey();
     }
     if wait_for(path, "hidden", esc, Duration::from_secs(2)).is_none() {
-        eprintln!("cycle {i}: timeout waiting for `hidden`; Esc again");
+        eprintln!("{what}: timeout waiting for `hidden`; Esc again");
         let esc = now_us();
         if !press_to_pid(pid, KVK_ESCAPE, "\u{1b}") {
             c.esc_by_hotkey = true;
             press_hotkey();
         }
         if wait_for(path, "hidden", esc, Duration::from_secs(2)).is_none() {
-            timed_out = true;
-            eprintln!("cycle {i}: still not hidden");
+            eprintln!("{what}: still not hidden");
+            return true;
         }
     }
+    false
+}
+
+/// One cycle: hotkey -> `frame` (2 s), 10 keys 60 ms apart, 300 ms, Esc -> `hidden`, 700 ms.
+fn run_cycle(path: &Path, pid: u32, i: usize) -> (Cycle, bool) {
+    let fg_before = foreground_window();
+    let what = format!("cycle {i}");
+    let (mut c, mut timed_out) = show(path, pid, &what);
+    let injects = type_keys(pid, TYPED, &mut c);
+    sleep_ms(300);
+    let (kt, kf, kd) = with_events(path, |evs| match_keys(evs, &injects));
+    c.key_text.extend(kt);
+    c.key_frame.extend(kf);
+    c.keys_dropped += kd;
+    timed_out |= hide(path, pid, &what, &mut c);
     // Windows: the panel hands the foreground back before it hides and logs `hidden`.
     if let (Some(before), Some(after)) = (fg_before, foreground_window()) {
         c.focus_back = Some(before == after);
@@ -619,6 +704,62 @@ fn run_cycle(path: &Path, pid: u32, i: usize) -> (Cycle, bool) {
     (c, timed_out)
 }
 
+/// The long-draft phase, once per round: hotkey -> `frame` (2 s); ⌥⌘Z (Alt+Ctrl+Z) brings back the draft of `chars`
+/// characters the seed left as the newest (a `text` at least that long, `RESTORE_WAIT`); then `LONG_KEYS` keys 60 ms
+/// apart at its end, 300 ms, Esc -> `hidden`, 700 ms. A draft that never comes back is a timeout, and no key is typed.
+fn run_long(path: &Path, pid: u32, chars: u64) -> (Cycle, bool) {
+    let what = format!("long draft ({chars} characters)");
+    let (mut c, mut timed_out) = show(path, pid, &what);
+    let restore = now_us();
+    let back = if press_restore(pid) {
+        let start = Instant::now();
+        loop {
+            if let Some(found) = with_events(path, |evs| restored(evs, restore, chars)) {
+                break Some(found);
+            }
+            if start.elapsed() > RESTORE_WAIT {
+                break None;
+            }
+            sleep_ms(2);
+        }
+    } else {
+        eprintln!("{what}: the panel isn't the foreground window; no restore sent");
+        None
+    };
+    match back {
+        Some((at, _)) => {
+            c.restored = Some((at - restore) as f64 / 1000.0);
+            let injects = type_keys(pid, TYPED.iter().copied().cycle().take(LONG_KEYS), &mut c);
+            sleep_ms(300);
+            if let Some((kt, kf, kd)) = with_events(path, |evs| match_long(evs, restore, chars, &injects)) {
+                c.key_text.extend(kt);
+                c.key_frame.extend(kf);
+                c.keys_dropped += kd;
+            }
+        }
+        None => {
+            timed_out = true;
+            eprintln!(
+                "{what}: no `text` of {chars} characters or more within {} s of the restore keys: the draft didn't come back, or its restore isn't in the trace",
+                RESTORE_WAIT.as_secs()
+            );
+        }
+    }
+    timed_out |= hide(path, pid, &what, &mut c);
+    let f = |v: Option<f64>| v.map(|x| format!("{x:.1}")).unwrap_or("-".into());
+    let mut kf = c.key_frame.clone();
+    kf.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    println!(
+        "{what}: frame {} ms | restored {} ms | keys {}/{LONG_KEYS} typed_frame p50 {:.1} ms",
+        f(c.frame),
+        f(c.restored),
+        c.key_frame.len(),
+        pct(&kf, 50.0)
+    );
+    sleep_ms(700);
+    (c, timed_out)
+}
+
 /// One round: the app logs to `log`, and the round's summary is appended to `results`.
 #[allow(clippy::too_many_arguments)]
 fn bench(
@@ -629,6 +770,7 @@ fn bench(
     cycles_n: usize,
     hidden_s: u64,
     shown_s: u64,
+    draft_chars: Option<u64>,
     run_id: &str,
     round: u64,
 ) -> i32 {
@@ -697,10 +839,35 @@ fn bench(
         eprintln!("WARN: the panel did not log `hidden` after the shown-idle Esc");
     }
 
+    // Last, so the idle numbers are of a panel that has typed only into an empty field, as before this phase.
+    let long = match draft_chars {
+        Some(chars) if alive(pid) => {
+            sleep_ms(700);
+            println!("\nlong draft: show, the restore keys, then {LONG_KEYS} keys...");
+            let (c, to) = run_long(&path, pid, chars);
+            timeouts += to as usize;
+            Some((chars, c))
+        }
+        Some(_) => {
+            eprintln!("ERROR: the panel (pid {pid}) exited before the long-draft phase");
+            return 1;
+        }
+        None => None,
+    };
+    let keys_long = long.as_ref().map(|(chars, c)| {
+        let mut report = key_report(&format!("keystrokes, a draft of {chars} characters"), std::slice::from_ref(c));
+        report["chars"] = json!(chars);
+        report["inject_to_restored_ms"] = json!(c.restored);
+        report["dropped"] = json!(c.keys_dropped);
+        report
+    });
+    // A round with no long phase, or one whose draft never came back, has none: null, not NaN.
+    let long_ms = |p: &str| keys_long.as_ref().and_then(|k| k["inject_to_typed_frame"][p].as_f64()).filter(|v| v.is_finite());
+
     let (bin_path, bin_bytes) = binary_bytes(pid).unwrap_or_default();
     println!("binary: {bin_path} {:.2} MB", bin_bytes as f64 / MB);
 
-    let keys_dropped: usize = cycles.iter().map(|c| c.keys_dropped).sum();
+    let keys_dropped: usize = cycles.iter().chain(long.iter().map(|(_, c)| c)).map(|c| c.keys_dropped).sum();
     #[allow(unused_mut)]
     let mut summary = json!({
         "stack": stack, "run_id": run_id, "round": round, "ts_us": now_us(), "pid": pid,
@@ -709,6 +876,7 @@ fn bench(
         "binary": bin_path, "binary_bytes": bin_bytes, "binary_mb": bin_bytes as f64 / MB,
         "cycle1": first, "cycles_2_n": rest, "keystrokes_cycle1": keys_first, "keystrokes_2_n": keys_rest,
         "hidden_idle": hidden, "shown_idle": shown,
+        "keystrokes_long": keys_long, "key_long_p50": long_ms("p50_ms"), "key_long_p95": long_ms("p95_ms"),
     });
     #[cfg(windows)]
     {
@@ -716,7 +884,8 @@ fn bench(
         summary["platform"] = json!("windows");
         summary["ready"] = ready.clone();
         summary["renderer"] = ready["renderer"].clone();
-        summary["keys_not_foreground"] = json!(cycles.iter().map(|c| c.keys_not_foreground).sum::<usize>());
+        summary["keys_not_foreground"] =
+            json!(cycles.iter().chain(long.iter().map(|(_, c)| c)).map(|c| c.keys_not_foreground).sum::<usize>());
         summary["shows_not_foreground"] = json!(count(|c| c.shown_foreground == Some(false)));
         summary["hides_by_hotkey"] = json!(count(|c| c.esc_by_hotkey));
         summary["focus_not_returned"] = json!(count(|c| c.focus_back == Some(false)));
@@ -753,6 +922,8 @@ const METRICS: &[(&str, &str)] = &[
     ("key: inject->typed_frame p50, ms", "/keystrokes_2_n/inject_to_typed_frame/p50_ms"),
     ("key: inject->typed_frame p95, ms", "/keystrokes_2_n/inject_to_typed_frame/p95_ms"),
     ("key: inject->typed_frame max, ms", "/keystrokes_2_n/inject_to_typed_frame/max_ms"),
+    ("key long: inject->typed_frame p50, ms", "/key_long_p50"),
+    ("key long: inject->typed_frame p95, ms", "/key_long_p95"),
     ("hidden idle: CPU %", "/hidden_idle/cpu_pct"),
     ("hidden idle: wakeups/s", "/hidden_idle/wakeups_per_s"),
     ("hidden idle: footprint, MB", "/hidden_idle/footprint_mb"),
@@ -776,6 +947,8 @@ const METRICS: &[(&str, &str)] = &[
     ("key: inject->typed_frame p50, ms", "/keystrokes_2_n/inject_to_typed_frame/p50_ms"),
     ("key: inject->typed_frame p95, ms", "/keystrokes_2_n/inject_to_typed_frame/p95_ms"),
     ("key: inject->typed_frame max, ms", "/keystrokes_2_n/inject_to_typed_frame/max_ms"),
+    ("key long: inject->typed_frame p50, ms", "/key_long_p50"),
+    ("key long: inject->typed_frame p95, ms", "/key_long_p95"),
     ("hidden idle: CPU %", "/hidden_idle/cpu_pct"),
     ("hidden idle: wakeups/s", "/hidden_idle/wakeups_per_s"),
     ("hidden idle: private bytes, MB", "/hidden_idle/private_mb"),
@@ -806,6 +979,27 @@ fn summary_columns(rows: &[Value]) -> Vec<String> {
     stacks
 }
 
+/// One cell of the summary: the median over `stack`'s rounds in `rows` of the number at `ptr` ("" = timeouts + dropped
+/// keys), with its range and count; "-" when no round has one.
+fn summary_cell(rows: &[Value], stack: &str, ptr: &str) -> String {
+    let vals: Vec<f64> = rows
+        .iter()
+        .filter(|r| r["stack"] == stack)
+        .filter_map(|r| {
+            if ptr.is_empty() {
+                Some((r["timeouts"].as_u64()? + r["keys_dropped"].as_u64()?) as f64)
+            } else {
+                r.pointer(ptr)?.as_f64()
+            }
+        })
+        .collect();
+    if vals.is_empty() {
+        return "-".into();
+    }
+    let (lo, hi) = vals.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+    format!("{:.2} ({:.2}..{:.2}) n={}", median(vals.clone()), lo, hi, vals.len())
+}
+
 /// The median over rounds of each headline number, per stack, for one `--run-id`, from `results`.
 fn summary(run_id: &str, results: &Path) -> i32 {
     let Ok(text) = std::fs::read_to_string(results) else {
@@ -829,27 +1023,9 @@ fn summary(run_id: &str, results: &Path) -> i32 {
     }
     println!("{head}");
     for &(name, ptr) in METRICS {
-        let cell = |stack: &str| -> String {
-            let vals: Vec<f64> = rows
-                .iter()
-                .filter(|r| r["stack"] == stack)
-                .filter_map(|r| {
-                    if ptr.is_empty() {
-                        Some((r["timeouts"].as_u64()? + r["keys_dropped"].as_u64()?) as f64)
-                    } else {
-                        r.pointer(ptr)?.as_f64()
-                    }
-                })
-                .collect();
-            if vals.is_empty() {
-                return "-".into();
-            }
-            let (lo, hi) = vals.iter().fold((f64::MAX, f64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-            format!("{:.2} ({:.2}..{:.2}) n={}", median(vals.clone()), lo, hi, vals.len())
-        };
         let mut line = format!("  {name:<40}");
         for stack in &stacks {
-            line.push_str(&format!(" {:>26}", cell(stack)));
+            line.push_str(&format!(" {:>26}", summary_cell(&rows, stack, ptr)));
         }
         println!("{line}");
     }
@@ -865,10 +1041,11 @@ fn summary(run_id: &str, results: &Path) -> i32 {
 }
 
 const USAGE: &str = "\
-usage: notrino-bench --stack <label> --log <file> --pid <pid> [--results <file>] [--cycles 20] [--hidden-idle 30] [--shown-idle 10] [--run-id ID] [--round N]
+usage: notrino-bench --stack <label> --log <file> --pid <pid> [--results <file>] [--cycles 20] [--hidden-idle 30] [--shown-idle 10] [--draft-chars N] [--run-id ID] [--round N]
        notrino-bench --summary --run-id ID [--results <file>]
-       notrino-bench seed --root <dir> --notes <n>
-<label> is [a-z0-9-]+; --results defaults to results.jsonl in the working folder.";
+       notrino-bench seed --root <dir> --notes <n> [--draft-chars N]
+<label> is [a-z0-9-]+; --results defaults to results.jsonl in the working folder. --draft-chars: seed puts a draft of N
+characters beside a sandbox's notes; the round, seeded so, ends with a phase that restores it and types into it.";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -887,9 +1064,18 @@ fn main() {
         let (Some(root), Some(notes)) = (get("--root"), get("--notes").and_then(|s| s.parse::<usize>().ok())) else {
             usage()
         };
-        match seed::seed(Path::new(&root), notes) {
-            Ok(n) => {
-                println!("seeded {n} notes in {root}");
+        let draft_chars = match get("--draft-chars").map(|s| s.parse::<usize>()) {
+            None => None,
+            Some(Ok(n)) if n > 0 => Some(n),
+            Some(_) => usage(),
+        };
+        let now = chrono::Local::now().fixed_offset();
+        match seed::seed_sandbox(Path::new(&root), notes, draft_chars, now) {
+            Ok(drafts) => {
+                println!("seeded {notes} notes in {root}");
+                if let (Some(dir), Some(n)) = (drafts, draft_chars) {
+                    println!("seeded a draft of {n} characters in {}", dir.display());
+                }
                 std::process::exit(0)
             }
             Err(e) => {
@@ -909,6 +1095,11 @@ fn main() {
         usage()
     };
     let num = |k: &str, d: u64| get(k).and_then(|s| s.parse::<u64>().ok()).unwrap_or(d);
+    let draft_chars = match get("--draft-chars").map(|s| s.parse::<u64>()) {
+        None => None,
+        Some(Ok(n)) if n > 0 => Some(n),
+        Some(_) => usage(),
+    };
     std::process::exit(bench(
         &stack,
         Path::new(&log),
@@ -917,6 +1108,7 @@ fn main() {
         num("--cycles", 20).max(1) as usize,
         num("--hidden-idle", 30),
         num("--shown-idle", 10),
+        draft_chars,
         &run_id,
         num("--round", 1),
     ));
@@ -1036,6 +1228,17 @@ mod win {
         send(&[key(vk, false)]);
         std::thread::sleep(std::time::Duration::from_millis(5));
         send(&[key(vk, true)]);
+    }
+
+    /// The Z key's virtual-key code (a letter's is its capital's ASCII code).
+    pub const VK_Z: u16 = b'Z' as u16;
+
+    /// Ctrl+Alt+`vk`: Ctrl, Alt and the key down, 5 ms, the key, Alt and Ctrl up. Ctrl is held until Alt is up, as in
+    /// `press_hotkey`.
+    pub fn press_ctrl_alt(vk: u16) {
+        send(&[key(VK_CONTROL, false), key(VK_MENU, false), key(vk, false)]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        send(&[key(vk, true), key(VK_MENU, true), key(VK_CONTROL, true)]);
     }
 
     pub struct Sample {
@@ -1282,6 +1485,43 @@ mod tests {
         let rows_of = |run: &str| -> Vec<Value> { all.iter().filter(|r| r["run_id"] == run).cloned().collect() };
         assert_eq!(summary_columns(&rows_of("r1")), ["slint", "gpui"]);
         assert_eq!(summary_columns(&rows_of("r2")), ["other"]);
+    }
+
+    #[test]
+    fn the_long_phase_measures_only_keys_after_the_restore() {
+        let evs = vec![
+            // A text as long, from before the ⌥⌘Z at 90, isn't the restore.
+            ev("text", 50, 600),
+            // A key at 100, before the draft came back: not counted.
+            ev("text", 110, 1),
+            ev("typed_frame", 115, 1),
+            ev("text", 250, 600),
+            ev("typed_frame", 260, 600),
+            ev("text", 310, 601),
+            ev("typed_frame", 315, 601),
+            ev("text", 410, 602),
+            ev("typed_frame", 418, 602),
+        ];
+        let (text, frame, dropped) = match_long(&evs, 90, 600, &[100, 300, 400, 500]).expect("the draft came back");
+        assert_eq!((text.len(), frame.len(), dropped), (2, 2, 1), "the key at 500 never showed");
+        assert!((frame[1] - 0.018).abs() < 1e-9);
+        // No text of 600 characters after the ⌥⌘Z: the draft never came back, and no key is matched.
+        assert!(match_long(&evs[..3], 90, 600, &[100]).is_none());
+        assert!(match_long(&evs, 300, 700, &[400]).is_none());
+    }
+
+    #[test]
+    fn the_summary_has_the_long_columns() {
+        let long: Vec<&str> = METRICS.iter().map(|(_, ptr)| *ptr).filter(|ptr| ptr.starts_with("/key_long")).collect();
+        assert_eq!(long, ["/key_long_p50", "/key_long_p95"]);
+        let rows = [
+            serde_json::json!({"stack": "gpui", "key_long_p50": 4.0, "key_long_p95": 9.0}),
+            serde_json::json!({"stack": "gpui", "key_long_p50": 6.0, "key_long_p95": 11.0}),
+            serde_json::json!({"stack": "slint", "key_long_p50": null, "key_long_p95": null}),
+        ];
+        assert_eq!(summary_cell(&rows, "gpui", "/key_long_p50"), "5.00 (4.00..6.00) n=2");
+        assert_eq!(summary_cell(&rows, "gpui", "/key_long_p95"), "10.00 (9.00..11.00) n=2");
+        assert_eq!(summary_cell(&rows, "slint", "/key_long_p95"), "-", "a round with no long phase");
     }
 
     #[test]

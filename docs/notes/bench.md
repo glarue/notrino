@@ -23,6 +23,9 @@ with a fake app only: `scripts/tests/sandbox-lib-test.sh`, and `scripts/tests/ha
   no shortcut, no screen capture, the notes root `notes/` inside the sandbox;
 - `tmp`, `trash` (every trash goes there, not to the Trash) and `notes`, which `notrino-bench seed` fills: the seeder
   writes only into a new or empty folder;
+- for the bench run, one dismissed draft in the app's drafts folder
+  (`home/Library/Application Support/Notrino/drafts`), which `notrino-bench seed --draft-chars N` writes through the
+  store's draft writer (see the long-draft phase below);
 - the app's trace, `home/Library/Logs/jot-spike/notrino.jsonl`, and its output, `app-output.log`.
 
 The app is launched as the smoke run launches it: `env -i`, with `HOME`, `TMPDIR` and the trash inside the sandbox.
@@ -67,23 +70,38 @@ script prints the app's exit code.
 `-Behavior` sets the settings' `window_behavior` (default `hide_on_click_away`, Windows' default; the script gives the
 app `NOTRINO_SANDBOX_HANDCHECK=1`, which the sandbox guard needs to take that value).
 
-`-Bench` replaces the wait with the bench run: per round, in a fresh sandbox, it starts the app, runs
-`notrino-bench.exe --stack gpui --log <trace> --pid <pid> --results results.jsonl --cycles <Cycles> --run-id <id> --round <n>`,
-stops that pid and removes the sandbox; then `notrino-bench.exe --summary`. `results.jsonl` and `results-<id>.txt` (the
-run's output and errors, and the app's own stdout and stderr) land beside the script; the hand check writes the same
-`results-<id>.txt`. Don't touch the keyboard or mouse until SUMMARY appears.
+`-Bench` replaces the wait with the bench run: per round, in a fresh sandbox seeded as the macOS run's (the notes and
+an 18,000-character draft, in `home\AppData\Local\Notrino\drafts`), it starts the app, runs
+`notrino-bench.exe --stack gpui --log <trace> --pid <pid> --results results.jsonl --cycles <Cycles> --draft-chars 18000 --run-id <id> --round <n>`,
+stops that pid and removes the sandbox; then `notrino-bench.exe --summary`. The hand check seeds the notes alone.
+`results.jsonl` and `results-<id>.txt` (the run's output and errors, and the app's own stdout and stderr) land beside
+the script; the hand check writes the same `results-<id>.txt`. Don't touch the keyboard or mouse until SUMMARY appears.
 
 ## The bench run (macOS)
 ```zsh
-[ROUNDS=3] [CYCLES=20] [NOTES=2000] [APPS="slint"] scripts/bench.sh
+[ROUNDS=3] [CYCLES=20] [NOTES=2000] [DRAFT_CHARS=18000] [APPS="slint"] scripts/bench.sh
 ```
 `APPS` is `slint`, `gpui` or both (`APPS="slint gpui"`): each round runs the apps one after the other, so the two
 interleave, which is how the phase gates run it.
 It builds each app's bench build (copied to `target/bench/notrino-<app>`) and the harness (`tools/bench`) once. Then,
-per round and app: a fresh sandbox seeded with `NOTES` notes, the app launched there, the harness on that pid
-(`CYCLES` show, type and hide cycles through the hotkey, then 30 s idle hidden and 10 s idle shown), that pid stopped,
-its trace copied and the sandbox removed. About 80 s per round and app, so roughly 4 to 5 minutes for the defaults,
-after the build; leave the computer alone meanwhile.
+per round and app: a fresh sandbox seeded with `NOTES` notes and a `DRAFT_CHARS`-character draft, the app launched
+there, the harness on that pid (`CYCLES` show, type and hide cycles through the hotkey, then 30 s idle hidden and 10 s
+idle shown, then the long-draft phase), that pid stopped, its trace copied and the sandbox removed. About 90 s per
+round and app, so roughly 5 minutes for the defaults, after the build; leave the computer alone meanwhile.
+
+### The long-draft phase
+Typing at the end of a long draft, once per round, after the idle windows (so the idle numbers are of a panel that has
+typed only into an empty field). The seeder writes the draft through `notrino_core::drafts` (`Drafts::push`), never by
+hand: `DRAFT_CHARS` characters in lines of 60 (the line break included), each with a `**bold**` word, a `#bench` tag
+and one misspelled word. It is a new note's draft, dismissed a day after the seed, so it stays the newest of the
+drafts the cycles dismiss (one per cycle, by Esc) and the drafts' limits never prune it. The phase: the hotkey and
+`frame`; ⌥⌘Z (Windows: Alt+Ctrl+Z), restore the newest draft; a `text` with `len` at least `DRAFT_CHARS` (5 s at
+most); then 40 keys 60 ms apart, 300 ms, and Esc. Only keys sent after that `text` are matched, as the cycles' are:
+inject to `text`, inject to `typed_frame`, and a key with neither is dropped. The round's line gets `key_long_p50` and
+`key_long_p95` (inject to `typed_frame`, ms; null when the draft never came back), the phase's detail in
+`keystrokes_long`, and its timeouts and dropped keys in `timeouts` and `keys_dropped`. The summary has the two rows
+`key long: inject->typed_frame p50, ms` and `... p95, ms`. Both apps go through the same steps. A draft that never
+comes back is a timeout, and the phase types nothing.
 
 - Results: one line per round in `target/bench/results.jsonl`; the run ends with the harness's summary of its run id
   (`notrino-bench --summary --run-id <id> --results target/bench/results.jsonl`). The summary has a column for each
@@ -111,7 +129,7 @@ With `NOTRINO_TRACE=1` the app writes JSONL timing events to its trace; the harn
 | `shown` | | the panel is shown |
 | `focused` | | the editor has focus after a show |
 | `frame` | | the first frame drawn after `focused` |
-| `text` | `len` (characters) | the editor's text changed |
+| `text` | `len` (characters) | the editor's text changed (the long-draft phase waits for one after its restore) |
 | `typed_frame` | `len` | the first frame drawn after a `text` |
 | `hidden` | | the panel is hidden |
 

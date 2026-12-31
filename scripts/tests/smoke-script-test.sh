@@ -273,13 +273,13 @@ an_unknown_smoke_app_is_not_run() {
   [ "$RC" -eq 2 ] && last_line_is "smoke: not run" && grep -qF "SMOKE_APP=qt" "$C/err" && nothing_launched &&
     [ ! -s "$CTL/driver.log" ] && lock_gone || { show; return 1; }
 }
-# A check of the other app's is refused before the lock, the build or a launch: new-note under gpui, launch under slint.
+# A check of the other app's is refused before the lock, the build or a launch: append under gpui, launch under slint.
 a_check_the_app_lacks_is_refused() {
   local ok=0 app check
   for app in gpui slint; do
     new_case "lacks-$app"
     APP=$app
-    check=new-note
+    check=append
     [ "$app" = slint ] && check=launch
     run_smoke "$check"
     { [ "$RC" -eq 2 ] && grep -qxF "NOT RUN $check · the $app app has no check $check" "$C/out" &&
@@ -288,26 +288,37 @@ a_check_the_app_lacks_is_refused() {
   # Each refused check names itself; one the app has names the checks that stopped the run.
   new_case lacks-mixed
   APP=gpui
-  run_smoke launch new-note append
+  run_smoke launch append delete-undo
   { [ "$RC" -eq 2 ] && [ "$(cat "$C/out")" = "$(printf '%s\n' \
-    'NOT RUN launch · refused with the run: the gpui app has no checks new-note, append' \
-    'NOT RUN new-note · the gpui app has no check new-note' 'NOT RUN append · the gpui app has no check append' \
+    'NOT RUN launch · refused with the run: the gpui app has no checks append, delete-undo' \
+    'NOT RUN append · the gpui app has no check append' 'NOT RUN delete-undo · the gpui app has no check delete-undo' \
     'smoke: not run')" ] && nothing_launched; } || { show; ok=1; }
   return $ok
 }
-# SMOKE_APP=gpui with no check named runs its own, in order: launch, shell, japanese and second-launch. shell, on the fake's
-# panel: the show (shown, focused, Close), "hello gpui" typed and then in the panel's AX tree as the field's value,
-# Esc and hidden, shown again to an empty field, Close and hidden; and the log names the fonts, none of them fallen back.
-# Each of those missing fails it, with its reason.
-gpui_checks_are_launch_shell_japanese_and_second_launch() {
-  local ok=0 p want log
+# SMOKE_APP=gpui with no check named runs its own, then the compose checks the Slint app has too, in order: launch,
+# shell, japanese, second-launch, new-note, draft and relaunch (ruling R41). The compose checks are the Slint app's,
+# unchanged; the editor's text is read from the panel's text area (driver editor), never the focused element's value,
+# which the GPUI app never names. shell, on the fake's panel: the show (shown, focused, Close), "hello gpui" typed and
+# then in the panel's AX tree as the field's value, Esc and hidden, shown again to an empty field, Close and hidden; and
+# the log names the fonts, none of them fallen back. Each of those missing fails it, with its reason.
+gpui_checks_are_its_own_and_the_compose_checks() {
+  local ok=0 p want log checks
+  checks="$(cd "$R" && SMOKE_APP=gpui bash -c '. scripts/smoke/lib.sh && pick_app && echo "$APP_CHECKS"')"
+  [ "$checks" = "launch shell japanese second-launch new-note draft relaunch" ] ||
+    { echo "the gpui app's checks: $checks"; ok=1; }
   new_case gpui-checks
   APP=gpui OTHER="$CTL/other-app"
   cp "$FAKE_APP" "$OTHER"
   run_smoke
   { [ "$RC" -eq 0 ] &&
-    [ "$(sed -E 's/ [0-9]+s$/ Ns/' "$C/out")" = "$(printf 'PASS launch Ns\nPASS shell Ns\nPASS japanese Ns\nPASS second-launch Ns\nsmoke: pass')" ] &&
-    [ "$(n_launched)" -eq 6 ] && all_gone && lock_gone; } || { show; ok=1; }
+    [ "$(sed -E 's/ [0-9]+s$/ Ns/' "$C/out")" = "$(printf '%s\n' 'PASS launch Ns' 'PASS shell Ns' 'PASS japanese Ns' \
+      'PASS second-launch Ns' 'PASS new-note Ns' 'PASS draft Ns' 'PASS relaunch Ns' 'smoke: pass')" ] &&
+    [ "$(n_launched)" -eq 10 ] && all_gone && lock_gone; } || { show; ok=1; }
+  grep -q '^editor ' "$CTL/driver.log" && ! grep -q '^value ' "$CTL/driver.log" ||
+    { echo "the gpui run read the focused element's value"; ok=1; }
+  # draft's own launch (the eighth) restored with the button, relaunch's second (the tenth) with opt+cmd+z.
+  grep -qx 'press Restore draft' "$CTL/inbox.$(launched | sed -n 8p)" &&
+    grep -qx 'key opt+cmd+z' "$CTL/inbox.$(launched | sed -n 10p)" || { echo "draft or relaunch didn't restore"; ok=1; }
   # shell's own launch (the second) got exactly this, in this order (then the teardown's quit).
   p="$(launched | sed -n 2p)"
   want="$(printf 'type hello gpui\nkey esc\npress Close\nquit')"
@@ -420,6 +431,14 @@ slint_checks_gain_second_launch() {
     [ "$(grep -vE '^(_|PWD|SHLVL)=' "$CTL/env.$p" | sort)" = "$(grep -vE '^(_|PWD|SHLVL)=' "$CTL/env.$p1" | sort)" ] &&
       [ "$(cat "$CTL/cwd.$p")" = "$(cat "$CTL/cwd.$p1")" ] || { echo "second launch $p: another env or folder"; ok=1; }
   done
+  # The other app's binary is the one the seam's link names, canonical.
+  new_case second-link
+  OTHER="$CTL/other-link"
+  cp "$FAKE_APP" "$CTL/other-app"
+  ln -s other-app "$OTHER"
+  run_smoke second-launch
+  { [ "$RC" -eq 0 ] && [ "$(cat "$CTL/bin.$(launched | sed -n 3p)" 2>/dev/null)" = other-app ]; } ||
+    { echo "the other app wasn't run by its canonical path"; show; ok=1; }
   second_fails exit 'FAKE_AGAIN_EXIT=3' 'the second launch of .*/app exited 3' || ok=1
   second_fails lock 'FAKE_AGAIN_TAKES_LOCK=1' 'instance.lock holds [0-9]+, not the app.s [0-9]+' || ok=1
   second_fails hang 'FAKE_AGAIN_HANG=1' 'the second launch of .*/app was still running after 10 s: killed' || ok=1
@@ -435,6 +454,32 @@ slint_checks_gain_second_launch() {
     { show; ok=1; }
   return $ok
 }
+# A second launch runs inside the tripwire: one started while no tripwire watches the app fails the run, with no retry,
+# and isn't started; one that opens a path under a guarded tree (here a stand-in for the other app) trips it as the
+# app would: the run fails and stops, and that second launch is killed, that pid alone.
+a_second_launch_runs_inside_the_tripwire() {
+  local ok=0 p
+  new_case again-unwatched
+  write_extra
+  echo 'check_again_unwatched() { stop_tripwire; smoke_launch_again "$BIN_REAL"; }' >>"$EXTRA"
+  run_smoke again-unwatched passes
+  { [ "$RC" -eq 1 ] && grep -E '^FAIL again-unwatched [0-9]+s · ' "$C/out" | grep -qF "no tripwire watches the app" &&
+    out_has '^NOT RUN passes · the run stopped: ' && last_line_is "smoke: fail" && [ "$(n_launched)" -eq 1 ] &&
+    all_gone && lock_gone; } || { show; ok=1; }
+  new_case again-escapes
+  : >"$C/realhome/secret"
+  OTHER="$CTL/other-app"
+  printf '#!/bin/bash\necho $$ >>"%s"\nexec 3<"%s"\nexec sleep 5\n' "$CTL/launched" "$C/realhome/secret" >"$OTHER"
+  chmod +x "$OTHER"
+  write_extra
+  run_smoke second-launch passes
+  p="$(launched | sed -n 3p)"
+  { [ "$RC" -eq 1 ] && grep -E '^FAIL second-launch [0-9]+s · ' "$C/out" |
+    grep -qF "tripwire: the second launch of $OTHER opened $C/realhome/secret" &&
+    out_has '^NOT RUN passes · the run stopped: ' && [ "$(n_launched)" -eq 3 ] && [ -n "$p" ] &&
+    ! kill -0 "$p" 2>/dev/null && all_gone && bystander_alive && lock_gone; } || { show; ok=1; }
+  return $ok
+}
 # second-launch with the line $2 in the fake app's app.ctl, in case $1: it fails (twice) with the ERE $3 in its line.
 second_fails() {
   new_case "second-$1"
@@ -445,10 +490,11 @@ second_fails() {
   [ "$RC" -eq 1 ] && grep -E '^FAIL second-launch [0-9]+s · ' "$C/out" | grep -qE -- "$3" && all_gone || { show; return 1; }
 }
 check "SMOKE_APP=gpui uses its binary and its checks" gpui_app_uses_its_binary_and_checks
-check "the GPUI app's checks are launch, shell, japanese and second-launch" gpui_checks_are_launch_shell_japanese_and_second_launch
+check "the GPUI app's checks are its own and the compose checks" gpui_checks_are_its_own_and_the_compose_checks
 check "japanese composes, fails with its reason, and puts the keyboard back" gpui_japanese_composes_and_the_keyboard_comes_back
 check "an interrupted japanese check puts the keyboard back" an_interrupted_japanese_check_puts_the_keyboard_back
 check "the Slint app's checks gain second-launch" slint_checks_gain_second_launch
+check "a second launch runs inside the tripwire" a_second_launch_runs_inside_the_tripwire
 check "an unknown SMOKE_APP is not run" an_unknown_smoke_app_is_not_run
 check "a check the app lacks is refused" a_check_the_app_lacks_is_refused
 
@@ -696,9 +742,10 @@ check "an input before the run is not one during it" a_reset_before_the_run_is_n
 check "an unreadable last input counts as input" an_unreadable_last_input_counts_as_input
 
 # --- a sandbox app an earlier run left behind ---
-# A SIGKILL skips the traps and leaves the sandbox app running, launchd's (pid 1). The next run is not run while a
-# process runs this worktree's target/debug/notrino, or its deps hard link, with parent 1, and it signals nothing. A
-# stand-in (a copy of sleep, signed ad hoc so it runs) is the copy's target/debug/notrino.
+# A SIGKILL skips the traps and leaves the sandbox app running, launchd's (pid 1), or a second launch of either app's
+# binary. The next run is not run while a process runs this worktree's target/debug/notrino or notrino-gpui, or its
+# deps hard link, with parent 1, whichever app is under test, and it signals nothing. A stand-in (a copy of sleep,
+# signed ad hoc so it runs) is the copy's target/debug/notrino; under SMOKE_APP=gpui it is the other app's.
 orphan_root() {
   ORPHAN_ROOT="$TMP/orphan-root"
   [ -x "$ORPHAN_ROOT/target/debug/notrino" ] && return 0
@@ -709,7 +756,7 @@ orphan_root() {
     ln "$ORPHAN_ROOT/target/debug/notrino" "$ORPHAN_ROOT/target/debug/deps/notrino-0123abcd"
 }
 an_orphaned_sandbox_app_means_not_run() {
-  local p bin ok=0
+  local p bin check ok=0
   orphan_root || { echo "no stand-in binary"; return 1; }
   # Its parent alive (this test): not an orphan, so the run goes on.
   new_case orphan-parent
@@ -721,18 +768,20 @@ an_orphaned_sandbox_app_means_not_run() {
   { [ "$RC" -eq 0 ] && out_has '^PASS new-note ' && kill -0 "$p"; } || { show; ok=1; }
   kill "$p" 2>/dev/null
   wait "$p" 2>/dev/null
-  # The binary, then its hard link, its parent gone.
-  for bin in notrino deps/notrino-0123abcd; do
-    new_case "orphan-${bin#deps/}"
+  # The binary, then its hard link, its parent gone; under either app.
+  for bin in notrino deps/notrino-0123abcd gpui:notrino gpui:deps/notrino-0123abcd; do
+    new_case "orphan-$(echo "$bin" | tr ':/' '--')"
     UNDER_TEST="$ORPHAN_ROOT"
+    check=new-note
+    case "$bin" in gpui:*) APP=gpui check=launch bin="${bin#gpui:}" ;; esac
     ("$ORPHAN_ROOT/target/debug/$bin" 60 >/dev/null 2>&1 & echo $! >"$C/orphan")
     p="$(cat "$C/orphan")"
     echo "$p" >>"$TMP/stray-pids"
     wait_for '[ "$(ps -o ppid= -p "$p" | tr -d " ")" = 1 ]' || { echo "pid $p never became launchd's"; ok=1; }
-    run_smoke new-note
-    { [ "$RC" -eq 2 ] && grep -E '^NOT RUN new-note · ' "$C/out" | grep -qF "sandbox app is still running: pid $p (" &&
+    run_smoke "$check"
+    { [ "$RC" -eq 2 ] && grep -E "^NOT RUN $check · " "$C/out" | grep -qF "sandbox app is still running: pid $p (" &&
       last_line_is "smoke: not run" && nothing_launched && [ ! -s "$CTL/driver.log" ] && kill -0 "$p" && lock_gone; } ||
-      { show; ok=1; }
+      { echo "$APP:$bin"; show; ok=1; }
     kill "$p" 2>/dev/null
   done
   return $ok

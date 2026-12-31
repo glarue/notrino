@@ -38,7 +38,8 @@ can't reach your notes, your settings or your Recycle Bin, and the script remove
 powershell -ExecutionPolicy Bypass -File handcheck.ps1 -Exe .\notrino-gpui.exe -Bench [-Rounds 3] [-Cycles 20]
 ```
 Per round it starts the app in a fresh sandbox, shows the panel with a test shortcut, types into it, hides it and
-measures it idle, then removes the sandbox. It runs with `normal` window behavior; `-Behavior` is for the hand check only. **Don't touch the keyboard or the mouse until SUMMARY appears** (about five
+measures it idle; then it brings back a long draft the sandbox was seeded with (18,000 characters) with Alt+Ctrl+Z and
+types at its end; then it removes the sandbox. It runs with `normal` window behavior; `-Behavior` is for the hand check only. **Don't touch the keyboard or the mouse until SUMMARY appears** (about five
 minutes for the defaults); keys are sent only to the app's own window, but a click elsewhere spoils the round. Close any
 other copy of the app first. The screen is kept awake meanwhile. Plug in the PC and turn off battery saver.
 

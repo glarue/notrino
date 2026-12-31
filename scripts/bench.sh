@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # The bench run: each app's bench build, measured by the harness (tools/bench), in a fresh throwaway sandbox per round.
-#   [ROUNDS=3] [CYCLES=20] [NOTES=2000] [APPS="slint"] scripts/bench.sh
+#   [ROUNDS=3] [CYCLES=20] [NOTES=2000] [DRAFT_CHARS=18000] [APPS="slint"] scripts/bench.sh
 # APPS: slint, gpui or both ("slint gpui"): each round runs the apps one after the other, so the two interleave.
 # It builds each app's bench build (target/bench/notrino-<app>) and the harness once, then per round and app: makes a
-# sandbox (scripts/lib/sandbox.sh), seeds NOTES notes into its new, empty notes folder, launches the app there, runs the
-# harness on that pid (CYCLES show, type and hide cycles, then the idle windows), stops that pid alone, copies the trace
-# to target/bench/logs/<run id>-<app>-r<round>.jsonl and removes the sandbox. Each round adds a line to
-# target/bench/results.jsonl; the run ends with the harness's summary of its run id (a column per app).
+# sandbox (scripts/lib/sandbox.sh), seeds NOTES notes into its new, empty notes folder and one dismissed draft of
+# DRAFT_CHARS characters into the app's drafts folder, launches the app there, runs the harness on that pid (CYCLES
+# show, type and hide cycles, the idle windows, then the long-draft phase: that draft restored, and keys typed into
+# it), stops that pid alone, copies the trace to target/bench/logs/<run id>-<app>-r<round>.jsonl and removes the
+# sandbox. Each round adds a line to target/bench/results.jsonl; the run ends with the harness's summary of its run id
+# (a column per app).
 # Exit 0 done, 1 a round failed (the run stops there), 2 not started.
 # It refuses to start while an app from target/bench/ runs, and warns in Low Power Mode. Only the owner runs it
 # (docs/notes/bench.md): the harness posts the bench build's test hotkey and needs Accessibility for the terminal.
@@ -20,7 +22,8 @@ cd "$SANDBOX_ROOT" || exit 2
 
 RESULTS=target/bench/results.jsonl
 LOGS=target/bench/logs
-ROUNDS="${ROUNDS:-3}" CYCLES="${CYCLES:-20}" NOTES="${NOTES:-2000}" APPS="${APPS:-slint}"
+ROUNDS="${ROUNDS:-3}" CYCLES="${CYCLES:-20}" NOTES="${NOTES:-2000}" DRAFT_CHARS="${DRAFT_CHARS:-18000}"
+APPS="${APPS:-slint}"
 
 say() { echo "bench: $*"; }
 not_started() {
@@ -32,6 +35,8 @@ is_uint() { case "${1:-}" in '' | *[!0-9]*) return 1 ;; esac; }
 is_uint "$ROUNDS" && [ "$ROUNDS" -ge 1 ] || not_started "ROUNDS must be a whole number, 1 or more (it is '$ROUNDS')"
 is_uint "$CYCLES" && [ "$CYCLES" -ge 1 ] || not_started "CYCLES must be a whole number, 1 or more (it is '$CYCLES')"
 is_uint "$NOTES" || not_started "NOTES must be a whole number (it is '$NOTES')"
+is_uint "$DRAFT_CHARS" && [ "$DRAFT_CHARS" -ge 1 ] ||
+  not_started "DRAFT_CHARS must be a whole number, 1 or more (it is '$DRAFT_CHARS')"
 [ -n "$(echo $APPS)" ] || not_started "APPS is empty"
 for app in $APPS; do
   case "$app" in *[!a-z0-9-]*) not_started "APPS: '$app' isn't a label ([a-z0-9-]+)" ;; esac
@@ -100,17 +105,18 @@ keep_trace() {
 
 RUN_ID="$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$LOGS" || not_started "can't make $LOGS"
-say "run $RUN_ID: $ROUNDS round(s) of ($(echo $APPS)), $CYCLES cycles each, $NOTES notes"
+say "run $RUN_ID: $ROUNDS round(s) of ($(echo $APPS)), $CYCLES cycles each, $NOTES notes, a draft of $DRAFT_CHARS characters"
 round=0
 while [ "$round" -lt "$ROUNDS" ]; do
   round=$((round + 1))
   for app in $APPS; do
     say "round $round/$ROUNDS: $app"
     sandbox_make || round_failed "$SANDBOX_WHY"
-    "$HARNESS" seed --root "$S/notes" --notes "$NOTES" || round_failed "seeding $S/notes failed"
+    "$HARNESS" seed --root "$S/notes" --notes "$NOTES" --draft-chars "$DRAFT_CHARS" ||
+      round_failed "seeding $S failed"
     sandbox_launch "$(bin_for "$app")" || round_failed "$SANDBOX_WHY"
     "$HARNESS" --stack "$app" --log "$TRACE" --pid "$PID" --results "$RESULTS" --cycles "$CYCLES" \
-      --run-id "$RUN_ID" --round "$round"
+      --draft-chars "$DRAFT_CHARS" --run-id "$RUN_ID" --round "$round"
     rc=$?
     sandbox_stop
     keep_trace

@@ -3,9 +3,10 @@
 #
 # A sandbox is a new folder notrino-bench.XXXXXX in $TMPDIR (else /tmp), resolved, holding the app's home with the
 # smoke run's settings (home/Library/Application Support/Notrino/settings.toml: no shortcut, no capture, the notes root
-# inside the sandbox), tmp, trash and an empty notes folder for the seeder. The app is launched there as the smoke run
-# launches it: env -i, with HOME, TMPDIR and the trash inside the sandbox, so the bench build's guard lets it start and
-# it can't reach the account's notes, Trash or settings.
+# inside the sandbox), tmp, trash and an empty notes folder for the seeder (bench.sh's seed also writes a draft into the
+# app's drafts folder there, home/Library/Application Support/Notrino/drafts). The app is launched there as the smoke
+# run launches it: env -i, with HOME, TMPDIR and the trash inside the sandbox, so the bench build's guard lets it start
+# and it can't reach the account's notes, Trash or settings.
 #
 #   sandbox_make            sets S to a new sandbox (and TRACE); 1 with SANDBOX_WHY on any failure
 #   sandbox_ok <dir>        0 only for a folder of its own named notrino-bench.* strictly below a temp folder

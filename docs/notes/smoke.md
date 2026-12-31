@@ -14,14 +14,17 @@ Each check gets a fresh sandbox and a fresh launch.
 ## The app: `SMOKE_APP`
 - `slint` (the default): the Slint app, `target/debug/notrino`, and every check below but launch, shell and
   japanese.
-- `gpui`: the GPUI port, `target/debug/notrino-gpui`, and its own checks: launch, shell, japanese and
-  second-launch.
+- `gpui`: the GPUI port, `target/debug/notrino-gpui`, and its own checks (launch, shell, japanese and second-launch),
+  then the Slint app's new-note, draft and relaunch, the same checks against either app. The GPUI app never names a
+  focused element (it is never the active app), so there the checks read the editor's text from the panel's text area
+  (`driver editor`), not the focused element's value. append, delete-undo, delete-commit, two-window and screenshot
+  open a note or Browse, which the GPUI app doesn't have yet: they come with phase 2b and phase 3.
 
 Either way the build is `cargo build -p notrino -p notrino-gpui`: second-launch starts the other app's binary too.
-Anything else is `not run` (exit 2). A check named that the app doesn't have (new-note under `gpui`, launch under
+Anything else is `not run` (exit 2). A check named that the app doesn't have (append under `gpui`, launch under
 `slint`) is `NOT RUN` with exit 2, before the lock, the build or a launch; each such check names itself, and the
-others named with it say the run was refused for them. The arming gate and the orphan gate take the chosen app's
-binary.
+others named with it say the run was refused for them. The arming gate takes the chosen app's binary; the orphan
+gate, both apps' (see "A sandbox app left running").
 
 ## What it covers
 - **new-note:** show, type a line, ⌘↩: one new note holds the line, and the panel hides.
@@ -44,8 +47,10 @@ binary.
 - **second-launch** (both apps): with the app up, its own binary started again, then the other app's (the GPUI
   app's under `slint`, the Slint app's under `gpui`), each from the sandbox with the same environment: each hands off
   to the running app and exits 0 within 10 s (one that doesn't is killed, that pid alone), and after each the instance
-  lock still holds the app's pid and the app still runs. The tripwire watches the app, not these short launches; the
-  app's own sandbox guard holds them to the sandbox.
+  lock still holds the app's pid and the app still runs. They run inside the tripwire: one is started only while the
+  tripwire watches the app (without it the run fails, and none is started), and while it runs its open files are
+  looked at as the app's are (its own binary instead of the app's); an escape or a blind look fails the run and kills
+  it, that pid alone. The other app's binary is taken by its canonical path.
 - **launch** (the GPUI app's, `SMOKE_APP=gpui`): past the checks before any input, the app's log in the sandbox
   (`home/Library/Logs/Notrino/notrino.log`) holds `tray: built`, and no `tray failed` or `hotkey manager failed`. The
   quit and the freed instance lock are the harness's own teardown.
@@ -82,10 +87,10 @@ tool's timeout runs out) leaves the sandbox app running. An INT or TERM is caugh
 a second, and the script quits the app before it exits.
 
 ### A sandbox app left running
-While a process runs this worktree's `target/debug/notrino` (or its hard link `target/debug/deps/notrino-<hash>`) with
-its parent gone (parent pid 1), every check is `NOT RUN` with the pid; under `SMOKE_APP=gpui`, its
-`target/debug/notrino-gpui` (or `target/debug/deps/notrino_gpui-<hash>`). Your installed Nōtrino never runs from there,
-and the script signals nothing. To clear it, from the worktree:
+While a process runs this worktree's `target/debug/notrino` or `target/debug/notrino-gpui` (or a hard link,
+`target/debug/deps/notrino-<hash>` or `target/debug/deps/notrino_gpui-<hash>`) with its parent gone (parent pid 1),
+every check is `NOT RUN` with the pid, whichever app is under test: second-launch starts both apps' binaries. Your
+installed Nōtrino never runs from there, and the script signals nothing. To clear it, from the worktree:
 1. Find it: `ps -axo pid=,ppid=,comm= | grep -F "$(pwd -P)/target/debug/"`; the lines with parent pid 1 are the ones.
 2. Make sure it is a sandbox app: `lsof -a -p <pid> -d cwd -Fn` names a `notrino-smoke.XXXXXX` folder in `$TMPDIR`.
    If it doesn't, it is a run of your own: leave it.

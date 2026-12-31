@@ -15,17 +15,18 @@
 #     between commands, so no wait in a check runs longer than about half a second at a time.
 #
 # Signals go only to the child this script launched ($PID, checked to be alive and the script's own child), to its own
-# tripwire helper, and to a second launch it started ($AGAIN_PID, its own child too) that outlives its wait. The one
-# SIGKILL is the hung-child fallback (and the tripwire's, on an escape or a blind look): the child pid alone; and that
-# second launch's. Nothing here lists or reads the account's home, or stats anything in it but this repo's target/
-# (the binary's hard links): the tripwire asks lsof which files the child has open, and resolves the home folder's own
-# path. The orphan gate reads the process list (pid, parent, executable path) and matches this worktree's binary by its
-# path; it signals nothing.
+# tripwire helper, and to a second launch it started ($AGAIN_PID, its own child too) that outlives its wait or trips
+# the tripwire. The one SIGKILL is the hung-child fallback (and the tripwire's, on an escape or a blind look): the child
+# pid alone; and that second launch's. Nothing here lists or reads the account's home, or stats anything in it but this
+# repo's target/ (the binaries' hard links): the tripwire asks lsof which files the child, or a second launch, has
+# open, and resolves the home folder's own path. The orphan gate reads the process list (pid, parent, executable path)
+# and matches this worktree's binaries, both apps', by their paths; it signals nothing.
 #
 # SMOKE_APP picks the app under test: slint (the default), the Slint app (cargo package notrino, target/debug/notrino)
 # and its checks; or gpui, the GPUI port (notrino-gpui, target/debug/notrino-gpui) and its own (launch, shell,
-# japanese, second-launch). Anything else is not run. A named check that only the other app has is refused before anything
-# runs. The other app's binary is second-launch's second hand-off.
+# japanese, second-launch), then the Slint app's new-note, draft and relaunch. Anything else is not run. A named check
+# that only the other app has is refused before anything runs. The other app's binary is second-launch's second
+# hand-off.
 #
 # Test seams, honored only as named: NOTRINO_SMOKE_BIN (the app; a script bypasses arming, anything else must be this
 # worktree's binary of the app under test), NOTRINO_SMOKE_DRIVER, NOTRINO_SMOKE_NO_BUILD=1, NOTRINO_SMOKE_REAL_HOME
@@ -44,8 +45,9 @@ SMOKE_SHELL=$$
 
 # The checks, in run order. With none named, those that checks.sh defines run; screenshot only with --with-screenshot.
 SMOKE_ALL_CHECKS="new-note append draft delete-undo delete-commit two-window relaunch second-launch"
-# The GPUI app's checks (SMOKE_APP=gpui), in run order.
-SMOKE_GPUI_CHECKS="launch shell japanese second-launch"
+# The GPUI app's checks (SMOKE_APP=gpui), in run order: its own, then the compose checks it shares with the Slint app.
+# append, delete-undo, delete-commit, two-window and screenshot open a note or Browse, which it doesn't have yet.
+SMOKE_GPUI_CHECKS="launch shell japanese second-launch new-note draft relaunch"
 
 T_READY=15        # s: the launch's ready
 T_WAIT_MS=5000    # any other wait
@@ -60,7 +62,8 @@ LSOF=/usr/sbin/lsof
 OPT_NOW=0 OPT_KEEP=0 OPT_SHOT=0
 CHECKS="" SUMMARY="" ANY_FAIL=0 ANY_NOTRUN=0 STOPPED="" DONE_CHECKS=0 EV=""
 LOCK="" LOCK_HELD=0 RUN_DIR="" BIN="" BIN_REAL="" FAKE=0 DRV="" GUARDED="" RUN_T0_MS=""
-APP_NAME="" APP_PKG="" APP_BIN="" APP_LINK="" APP_CHECKS="" APP_HAS="" APP_WHY="" APP_OTHER_BIN="" OTHER_BIN=""
+APP_NAME="" APP_PKG="" APP_BIN="" APP_LINK="" APP_CHECKS="" APP_HAS="" APP_WHY="" APP_OTHER_BIN="" APP_OTHER_LINK=""
+OTHER_BIN=""
 S="" PID="" AGAIN_PID="" OWN_SOURCE="" TRACE="" TRIP_PID="" DRIVER=smoke_drv DEFERRED="" CLEANED=0 CLEANUP_TRIP="" CUR_CHECK="" CUR_T0=0 VERIFIED=0
 
 # The summary goes to fd 9 and messages to fd 8, the script's own stdout and stderr, saved at the start: a trap can run
@@ -87,17 +90,17 @@ EOF
 
 # The app under test, from SMOKE_APP: its cargo package, its binary in this worktree, the prefix of the binary's cargo
 # hard link in target/debug/deps, the checks run when none is named, the checks it has, and the other app's binary in
-# this worktree. Anything else: APP_WHY.
+# this worktree and its hard link's prefix. Anything else: APP_WHY.
 pick_app() {
   local other
   APP_NAME="${SMOKE_APP:-slint}"
   case "$APP_NAME" in
     slint)
-      APP_PKG=notrino APP_LINK=notrino- other=notrino-gpui
+      APP_PKG=notrino APP_LINK=notrino- other=notrino-gpui APP_OTHER_LINK=notrino_gpui-
       APP_CHECKS="$SMOKE_ALL_CHECKS" APP_HAS="$SMOKE_ALL_CHECKS screenshot"
       ;;
     gpui)
-      APP_PKG=notrino-gpui APP_LINK=notrino_gpui- other=notrino
+      APP_PKG=notrino-gpui APP_LINK=notrino_gpui- other=notrino APP_OTHER_LINK=notrino-
       APP_CHECKS="$SMOKE_GPUI_CHECKS" APP_HAS="$SMOKE_GPUI_CHECKS"
       ;;
     *) APP_WHY="unknown SMOKE_APP=$APP_NAME (slint or gpui)"; return 1 ;;
@@ -183,27 +186,30 @@ allowed() {
   done <"$SMOKE_DIR/allow-paths"
   return 1
 }
-# Whether path $1 is the binary: its path, or (cargo hard-links target/debug/notrino and target/debug/deps/notrino-*)
-# a file of this repo's target/ with the binary's device and inode. Only paths in target/ are ever stat'ed.
+# Whether path $1 is the binary ($2, canonical; the app's, BIN_REAL, by default): its path, or (cargo hard-links
+# target/debug/notrino and target/debug/deps/notrino-*) a file of this repo's target/ with the binary's device and
+# inode. Only paths in target/ are ever stat'ed.
 is_bin() {
-  [ "$1" = "$BIN" ] || [ "$1" = "$BIN_REAL" ] && return 0
+  local want="${2:-$BIN_REAL}"
+  [ "$1" = "$want" ] || { [ "$want" = "$BIN_REAL" ] && [ "$1" = "$BIN" ]; } && return 0
   case "$1" in "$SMOKE_ROOT"/target/*) ;; *) return 1 ;; esac
-  [ "$(stat -f %d:%i "$1" 2>/dev/null)" = "$(stat -f %d:%i "$BIN_REAL" 2>/dev/null)" ]
+  [ "$(stat -f %d:%i "$1" 2>/dev/null)" = "$(stat -f %d:%i "$want" 2>/dev/null)" ]
 }
-# Whether an open path escapes: under a guarded tree, and not the binary itself or an allow-listed path read-only.
-# $2 is lsof's access mode (r, w, u, or blank for a mapped file or the cwd).
+# Whether an open path escapes: under a guarded tree, and not the binary itself ($3, as is_bin's $2) or an allow-listed
+# path read-only. $2 is lsof's access mode (r, w, u, or blank for a mapped file or the cwd).
 escapes() {
   under_guarded "$1" || return 1
   case "$2" in *w* | *u*) return 0 ;; esac
-  is_bin "$1" && return 1
+  is_bin "$1" "${3:-}" && return 1
   allowed "$1" && return 1
   return 0
 }
-# One look at pid $1's open files (lsof looks at that pid alone): 0 with the first open path that escapes printed; 1
-# when none does; 2 when the look is blind. A look must show an entry the app is sure to have, its cwd the sandbox $S or
-# its binary: an lsof that fails or prints nothing must not read as clean.
+# One look at pid $1's open files (lsof looks at that pid alone), a process of binary $2 (as is_bin's; the app's by
+# default): 0 with the first open path that escapes printed; 1 when none does; 2 when the look is blind. A look must
+# show an entry the app is sure to have, its cwd the sandbox $S or its binary: an lsof that fails or prints nothing must
+# not read as clean.
 lsof_look() {
-  local out line fd="" acc="" name seen=0
+  local out line fd="" acc="" name seen=0 bin="${2:-}"
   out="$("$LSOF" -w -n -P -p "$1" -Fan 2>/dev/null 8>&- 9>&-)"
   while IFS= read -r line; do
     case "$line" in
@@ -211,14 +217,14 @@ lsof_look() {
       a*) acc="${line#a}" ;;
       n/*)
         name="${line#n}"
-        if escapes "$name" "$acc"; then
+        if escapes "$name" "$acc" "$bin"; then
           printf '%s\n' "$name"
           return 0
         fi
         if [ $seen = 0 ]; then
           if [ "$fd" = cwd ] && [ -n "$S" ] && [ "$name" = "$S" ]; then
             seen=1
-          elif [ "$fd" = txt ] && is_bin "$name"; then
+          elif [ "$fd" = txt ] && is_bin "$name" "$bin"; then
             seen=1
           fi
         fi
@@ -293,6 +299,12 @@ quit_child() {
     fi
   fi
   child_alive || wait "$PID" 2>/dev/null
+}
+# Whether the tripwire runs: its helper alive, not a zombie, and this script's own child.
+tripwire_on() {
+  [ -n "$TRIP_PID" ] && kill -0 "$TRIP_PID" 2>/dev/null || return 1
+  case "$(ps -o stat= -p "$TRIP_PID" 2>/dev/null)" in Z*) return 1 ;; esac
+  [ "$(ps -o ppid= -p "$TRIP_PID" 2>/dev/null | tr -d ' ')" = "$SMOKE_SHELL" ]
 }
 stop_tripwire() {
   [ -n "$TRIP_PID" ] || return 0
@@ -591,12 +603,14 @@ build() {
   [ -x "$DRV" ] || { BUILD_WHY="no driver at $DRV"; return 1; }
   [ -f "$BIN" ] && [ -x "$BIN" ] || { BUILD_WHY="no app at $BIN"; return 1; }
   BIN_REAL="$(real_path "$BIN")" || { BUILD_WHY="can't resolve $BIN"; return 1; }
-  # The other app's binary (second-launch): this worktree's; a fake's is the seam's fake, or itself.
+  # The other app's binary (second-launch): this worktree's; a fake's is the seam's fake, or itself. Canonical, as
+  # BIN_REAL: the tripwire knows a second launch's binary by its path.
   if [ "$FAKE" = 1 ]; then
     OTHER_BIN="${NOTRINO_SMOKE_OTHER_BIN:-$BIN_REAL}"
   else
     OTHER_BIN="$APP_OTHER_BIN"
   fi
+  OTHER_BIN="$(real_path "$OTHER_BIN")" || { BUILD_WHY="can't resolve the other app's binary"; return 1; }
   [ -x "$LSOF" ] || { BUILD_WHY="no $LSOF for the tripwire"; return 1; }
   guarded_roots || { BUILD_WHY="can't tell the account's home (dscl) or NOTRINO_SMOKE_REAL_HOME"; return 1; }
 }
@@ -616,26 +630,29 @@ screen_gates() {
   esac
   return 1
 }
-# A sandbox app an earlier run left behind (a SIGKILL skips the traps): a process running this worktree's binary of the
-# app under test (target/debug/notrino or notrino-gpui), or its cargo hard link in target/debug/deps, whose parent is
-# gone (it is launchd's, pid 1). It is matched by the executable path in the process list, as text first, so nothing
-# outside this repo's target/ is stat'ed; nothing is signaled. Graham's installed Nōtrino never runs from this
-# worktree's target/; a run of his own from there is refused too, and docs/notes/smoke.md says how to tell a sandbox app
-# (its cwd) before quitting one.
+# A sandbox app an earlier run left behind (a SIGKILL skips the traps), or a second launch of one: a process running
+# this worktree's binary of either app (target/debug/notrino or notrino-gpui: second-launch starts both), or its cargo
+# hard link in target/debug/deps, whose parent is gone (it is launchd's, pid 1). It is matched by the executable path
+# in the process list, as text first, so nothing outside this repo's target/ is stat'ed; nothing is signaled. Graham's
+# installed Nōtrino never runs from this worktree's target/; a run of his own from there is refused too, and
+# docs/notes/smoke.md says how to tell a sandbox app (its cwd) before quitting one.
 orphan_gate() {
-  local list pid ppid path want="$APP_BIN"
+  local list pid ppid path want link
   list="$(ps -axo pid=,ppid=,comm= 2>/dev/null)"
   [ -n "$list" ] ||
     { GATE_WHY="can't list the processes (ps) to look for a sandbox app an earlier run left behind"; return 1; }
   while read -r pid ppid path; do
     [ "$ppid" = 1 ] || continue
-    case "$path" in "$want" | "$SMOKE_ROOT"/target/debug/deps/"$APP_LINK"*) ;; *) continue ;; esac
-    if [ "$path" = "$want" ] ||
-      { [ -f "$want" ] && [ "$(stat -f %d:%i "$path" 2>/dev/null)" = "$(stat -f %d:%i "$want" 2>/dev/null)" ]; }; then
-      GATE_WHY="an earlier run's sandbox app is still running: pid $pid ($path), its parent gone; quit it first"
-      GATE_WHY="$GATE_WHY (docs/notes/smoke.md, \"A sandbox app left running\")"
-      return 1
-    fi
+    for want in "$APP_BIN" "$APP_OTHER_BIN"; do
+      if [ "$want" = "$APP_BIN" ]; then link="$APP_LINK"; else link="$APP_OTHER_LINK"; fi
+      case "$path" in "$want" | "$SMOKE_ROOT"/target/debug/deps/"$link"*) ;; *) continue ;; esac
+      if [ "$path" = "$want" ] ||
+        { [ -f "$want" ] && [ "$(stat -f %d:%i "$path" 2>/dev/null)" = "$(stat -f %d:%i "$want" 2>/dev/null)" ]; }; then
+        GATE_WHY="an earlier run's sandbox app is still running: pid $pid ($path), its parent gone; quit it first"
+        GATE_WHY="$GATE_WHY (docs/notes/smoke.md, \"A sandbox app left running\")"
+        return 1
+      fi
+    done
   done <<EOF
 $list
 EOF
@@ -840,23 +857,60 @@ kill_again() {
   wait "$AGAIN_PID" 2>/dev/null
   AGAIN_PID=""
 }
+# One look at the second launch $AGAIN_PID of binary $1, as lsof_hit looks at the app: 0 with the path that escapes
+# printed, 1 none (or it has exited), 2 blind while it runs.
+again_look() {
+  local rc
+  lsof_look "$AGAIN_PID" "$1"
+  rc=$?
+  [ $rc -eq 2 ] || return $rc
+  again_alive || return 1
+  sleep 0.2
+  lsof_look "$AGAIN_PID" "$1"
+  rc=$?
+  [ $rc -eq 2 ] && ! again_alive && return 1
+  return $rc
+}
 # For a check, while the sandbox app runs: starts binary $1 again in the sandbox with the same environment (a second
 # launch, which hands off to the running app and exits), its output appended to app-output.second.log, and waits up to
-# T_AGAIN s for it to exit, in short steps (the trap, the tripwire's verdict and the input watch between them). 0 when it
-# exited 0; otherwise non-zero with a reason on stdout, and one that outlives the wait is killed (that pid alone). It
-# gets no input and no other signal.
+# T_AGAIN s for it to exit, in short steps (the trap, the tripwire's verdict and the input watch between them). It runs
+# inside the tripwire: only while the tripwire watches the app (else none is started, and that is the tripwire's
+# verdict), and each step looks at its open files as the tripwire looks at the app's (again_look); an escape or a blind
+# look is the tripwire's verdict, and kills it, that pid alone. 0 when it exited 0; otherwise non-zero with a reason on
+# stdout, and one that outlives the wait is killed (that pid alone). It gets no input and no other signal.
 smoke_launch_again() {
-  local i=0 rc
+  local i=0 rc hit end
+  child_alive || { echo "the app (pid $PID) isn't running: no second launch of $1"; return 1; }
   [ -s "$RUN_DIR/tripwire" ] && { echo "the tripwire tripped before the second launch of $1"; return 98; }
+  if ! tripwire_on; then
+    echo "no tripwire watches the app: the second launch of $1 wasn't started" >"$RUN_DIR/tripwire"
+    cat "$RUN_DIR/tripwire"
+    return 98
+  fi
   input_watch || { echo "input before the second launch of $1"; return 99; }
   defer_signals
   (sandbox_exec "$1") </dev/null >>"$S/app-output.second.log" 2>&1 8>&- 9>&- &
   AGAIN_PID=$!
   arm_signals
-  while again_alive && [ $i -lt $((T_AGAIN * 10)) ]; do
+  # In whole seconds, at least T_AGAIN of them: the looks make a step longer than its sleep.
+  end=$((SECONDS + T_AGAIN + 1))
+  while again_alive && [ $SECONDS -lt $end ]; do
     sleep 0.1
     i=$((i + 1))
-    if [ $((i % 5)) -eq 0 ]; then
+    hit="$(again_look "$1")"
+    rc=$?
+    if [ $rc -ne 1 ]; then
+      if [ $rc -eq 0 ]; then
+        printf 'tripwire: the second launch of %s opened %s\n' "$1" "$hit"
+      else
+        echo "the tripwire can't see the files of the second launch of $1 (lsof shows neither its folder $S nor its binary)"
+      fi >"$RUN_DIR/tripwire"
+      kill_again
+      cat "$RUN_DIR/tripwire"
+      return 98
+    fi
+    # About every half second: a step is its sleep and a look.
+    if [ $((i % 3)) -eq 0 ]; then
       [ -s "$RUN_DIR/tripwire" ] && { kill_again; echo "the tripwire tripped during the second launch of $1"; return 98; }
       input_watch || { kill_again; echo "input during the second launch of $1"; return 99; }
     fi

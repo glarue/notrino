@@ -11,10 +11,11 @@
 # gets NOTRINO_SANDBOX_HANDCHECK=1, which lets its sandbox guard take that value). -Bench ignores it: it is unattended,
 # runs with normal and never sets the opt-in.
 # When the app has quit, its exit code is printed; it goes to the results file too.
-# -Bench replaces the wait: per round, in a fresh sandbox, it starts -Exe, runs notrino-bench.exe on that pid (-Cycles
-# show, type and hide cycles, then the idle windows), stops that pid and removes the sandbox; then notrino-bench.exe
-# --summary. Results go to results.jsonl beside this script, and the run's output to results-<run id>.txt. Don't touch
-# the keyboard or mouse meanwhile.
+# -Bench replaces the wait: per round, in a fresh sandbox seeded also with one dismissed draft of 18000 characters
+# (in home\AppData\Local\Notrino\drafts), it starts -Exe, runs notrino-bench.exe on that pid (-Cycles show, type and
+# hide cycles, the idle windows, then the long-draft phase: that draft restored with Alt+Ctrl+Z and keys typed into
+# it), stops that pid and removes the sandbox; then notrino-bench.exe --summary. Results go to results.jsonl beside
+# this script, and the run's output to results-<run id>.txt. Don't touch the keyboard or mouse meanwhile.
 # Both modes write results-<run id>.txt beside this script. When the app has quit or been stopped, its stdout and stderr
 # (a guard refusal, a panic) are copied into it, and the WARN and ERROR lines of its log (a host warning goes only
 # there): send that file back.
@@ -33,6 +34,9 @@ param(
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
+
+# -Bench's long draft, in characters, as scripts/bench.sh seeds it.
+$DraftChars = 18000
 
 # scripts/smoke/settings.toml.in, as the macOS sandbox has it (scripts/tests/sandbox-lib-test.sh checks they match).
 $SettingsTemplate = @'
@@ -123,9 +127,12 @@ function New-Sandbox([string]$WindowBehavior) {
     return $sb
 }
 
-function Initialize-Notes($sb) {
-    & $benchExe seed --root $sb.Notes --notes $Notes
-    if ($LASTEXITCODE -ne 0) { throw "seeding $($sb.Notes) failed (exit $LASTEXITCODE)" }
+# Seeds -Notes notes and, when $Chars is more than 0, one dismissed draft of $Chars characters beside them.
+function Initialize-Notes($sb, [int]$Chars) {
+    $seedArgs = @('seed', '--root', $sb.Notes, '--notes', "$Notes")
+    if ($Chars -gt 0) { $seedArgs += @('--draft-chars', "$Chars") }
+    & $benchExe @seedArgs
+    if ($LASTEXITCODE -ne 0) { throw "seeding $($sb.S) failed (exit $LASTEXITCODE)" }
 }
 
 # Starts -Exe in the sandbox with only the sandbox's env changed, for that process alone. $HandCheck adds the guard's
@@ -262,7 +269,7 @@ if (-not $Bench) {
     Write-Both "hand check ${runId}: $([IO.Path]::GetFileName($exePath)), window_behavior $Behavior" $txt
     try {
         $sb = New-Sandbox $Behavior
-        Initialize-Notes $sb
+        Initialize-Notes $sb 0
         $p = Start-App $sb $true
         Write-Host "Press Ctrl+Alt+Shift+J to open the panel. Quit N$([char]0x014D)trino from its tray icon to finish."
         # Half a second at a time, so a Ctrl+C is seen between waits.
@@ -297,8 +304,8 @@ if ($others.Count -gt 0) {
 }
 $results = Join-Path $PSScriptRoot 'results.jsonl'
 $null = New-Item -ItemType File -Path $txt
-Write-Both "run ${runId}: $Rounds round(s) of $([IO.Path]::GetFileName($exePath)), $Cycles cycles each, $Notes notes, window_behavior normal" $txt
-Write-Both "Don't touch the keyboard or mouse until SUMMARY appears (about $([math]::Ceiling($Rounds * (($Cycles * 1.7 + 50) / 60))) minutes)." $txt
+Write-Both "run ${runId}: $Rounds round(s) of $([IO.Path]::GetFileName($exePath)), $Cycles cycles each, $Notes notes, a draft of $DraftChars characters, window_behavior normal" $txt
+Write-Both "Don't touch the keyboard or mouse until SUMMARY appears (about $([math]::Ceiling($Rounds * (($Cycles * 1.7 + 60) / 60))) minutes)." $txt
 $failed = $false
 for ($round = 1; $round -le $Rounds; $round++) {
     $sb = $null
@@ -306,10 +313,10 @@ for ($round = 1; $round -le $Rounds; $round++) {
     try {
         Write-Both "== round $round/$Rounds" $txt
         $sb = New-Sandbox 'normal'
-        Initialize-Notes $sb
+        Initialize-Notes $sb $DraftChars
         $p = Start-App $sb $false
         $rc = Invoke-Bench $txt @('--stack', 'gpui', '--log', $sb.Trace, '--pid', "$($p.Id)", '--results', $results,
-            '--cycles', "$Cycles", '--run-id', $runId, '--round', "$round")
+            '--cycles', "$Cycles", '--draft-chars', "$DraftChars", '--run-id', $runId, '--round', "$round")
         if ($rc -ne 0) {
             Write-Both "round ${round}: the harness failed (exit $rc)" $txt
             $failed = $true
