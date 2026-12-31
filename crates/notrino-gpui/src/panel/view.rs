@@ -1,6 +1,7 @@
-//! The panel's view: the card at the window's bottom, with the editor and the footer. Its inputs go to the shell through
-//! `raise`. The card is as tall as `Room` lets it be, and the view tells the room what its text wants. What is typed
-//! goes to the compose controller (`ComposeCtl`), which keeps it.
+//! The panel's view: the card at the window's bottom, with the editor and the footer, and what it draws over itself (the
+//! popup, the line's bubble, the prompt a discard asks first). Its inputs go to the shell through `raise`. The card is
+//! as tall as `Room` lets it be, and the view tells the room what its text wants. What is typed goes to the compose
+//! controller (`ComposeCtl`), which keeps it.
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -28,7 +29,7 @@ use super::frames::{self, Frames};
 use super::menu::{self, Item};
 use super::ops::{NullPanel, PanelOps};
 use super::popup::{AtCaret, CaretPopup};
-use super::prompt::Bubble;
+use super::prompt::{self, Bubble, Confirm};
 use super::room::{Room, CHROME_H, EDITOR_MAX, EDITOR_MIN, PAD, PAD_TOP};
 use super::spelling::Speller;
 use super::{CARD_RADIUS, PANEL_W};
@@ -36,7 +37,7 @@ use crate::dispatch::defer_native;
 use crate::fonts::Fonts;
 use crate::keys::{self, LineButton, NewNote, OpenBrowse, OpenMenu, OpenRecent, OpenSearch, OpenSettings, QuitApp};
 use crate::keys::{PopupAccept, PopupClose, PopupDown, PopupUp, RestoreDraft, Save, SwitchMode, ToggleFormatBar};
-use crate::keys::ToggleSpelling;
+use crate::keys::{ConfirmNo, ConfirmYes, Discard, ToggleSpelling};
 use crate::settings::{MotionGlobal, SettingsGlobal};
 use crate::theme::{color, ThemeGlobal, FONT_PX};
 
@@ -112,6 +113,10 @@ pub struct PanelView {
     bubble: Option<Open>,
     /// The `#` and `[[` popup at the caret (`follow`).
     popup: CaretPopup,
+    /// The prompt a discard asks first, while it asks (`ask_discard`).
+    asking: Option<Asking>,
+    /// The prompt's keyboard: while it asks, the keys go to it and not to the editor.
+    confirm_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -120,6 +125,15 @@ struct Open {
     bubble: Bubble,
     size: Size<Pixels>,
     claim: i32,
+}
+
+/// The prompt while it asks: how large it is, the room it claimed above the card, which it waits for, and whether it
+/// has been drawn: until then Return says nothing (the Slint app's `popup-ok`).
+struct Asking {
+    confirm: Confirm,
+    size: Size<Pixels>,
+    claim: i32,
+    drawn: Rc<Cell<bool>>,
 }
 
 impl PanelView {
@@ -165,6 +179,8 @@ impl PanelView {
             measured: Rc::default(),
             bubble: None,
             popup,
+            asking: None,
+            confirm_focus: cx.focus_handle(),
             _subscriptions,
         }
     }
@@ -280,6 +296,7 @@ impl PanelView {
     pub fn fresh_show(&mut self, card: Rect, work: Rect, window: &mut Window, cx: &mut Context<Self>) {
         self.room.shown(card, work);
         self.bubble = None;
+        self.asking = None;
         self.popup.reset();
         self.deps.ctl.fresh_show();
         self.load_from_ctl(window, cx);
@@ -293,13 +310,14 @@ impl PanelView {
         self.note_focus(window, cx);
     }
 
-    /// The window is gone: the popup first, so it follows nothing done to the editor here; then what is being composed
-    /// goes, and the committed text is kept as a dismissed draft (`ComposeCtl::hidden`). The editor is left blank, or
-    /// with the text the drafts folder refused.
+    /// The window is gone: the popup first, so it follows nothing done to the editor here; the prompt closes with no
+    /// answer. Then what is being composed goes, and the committed text is kept as a dismissed draft
+    /// (`ComposeCtl::hidden`). The editor is left blank, or with the text the drafts folder refused.
     pub fn hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.popup.reset();
         self.room.hidden();
         self.bubble = None;
+        self.asking = None;
         let text = self.editor.update(cx, |e, cx| {
             e.drop_composition(window, cx);
             e.text(cx)
@@ -370,15 +388,16 @@ impl PanelView {
     }
 
     /// A key in the card, after the bindings let it go on (the field's Escape does, with nothing to do): Esc closes the
-    /// innermost thing, the popup or the bubble (Task 12 adds its own), and else the panel. The popup's own Esc
-    /// (`CaretPopup::escape`) goes first where the field has the keyboard. Held, it does nothing after its first step.
-    /// A key while an input method composes never gets here: the editor keeps Esc then.
-    fn key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// innermost thing, the popup, the bubble or the prompt, and else the panel. The popup's own Esc
+    /// (`CaretPopup::escape`) goes first where the field has the keyboard, and the prompt's (`ConfirmNo`) where it has
+    /// it. Held, it does nothing after its first step. A key while an input method composes never gets here: the editor
+    /// keeps Esc then.
+    fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if ev.keystroke.key != "escape" || ev.keystroke.modifiers.modified() {
             return;
         }
         cx.stop_propagation();
-        if ev.is_held || self.popup.close(&self.room, cx) || self.close_bubble(cx) {
+        if ev.is_held || self.popup.close(&self.room, cx) || self.close_bubble(cx) || self.answer(false, window, cx) {
             return;
         }
         (self.raise)(Input::Esc);
@@ -506,7 +525,7 @@ impl PanelView {
         let bubble = Bubble { text: text.into() };
         let size = bubble.size(cx.global::<Fonts>().ui.clone(), window);
         let card_top = window.viewport_size().height - px(self.room.card_h() as f32);
-        let claim = Bubble::reach(size, line.top() - card_top);
+        let claim = prompt::reach(size, line.top() - card_top);
         self.room.claim_above(Claim::Popup, claim, cx);
         self.bubble = Some(Open { bubble, size, claim });
         cx.notify();
@@ -522,22 +541,73 @@ impl PanelView {
         true
     }
 
-    /// A press while the popup or the bubble is open, which nothing under them gets: on the catcher under them, or on
-    /// the popup off its rows (the Slint app's catcher under its popups). It goes no further, and the keyboard stays
-    /// where it is. It commits what is being composed (`pressed`). A left one closes the popup; or it closes the bubble,
-    /// and does what the line's button does when it is on it.
+    /// A press while the popup, the bubble or the prompt is open, which nothing under them gets: on the catcher under
+    /// them, or on the popup off its rows (the Slint app's catcher under its popups). It goes no further, and the
+    /// keyboard stays where it is. It commits what is being composed (`pressed`). A left one closes the popup; or it
+    /// answers the prompt no; or it closes the bubble, and does what the line's button does when it is on it.
     pub(super) fn caught(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.prevent_default();
         cx.stop_propagation();
         self.pressed(ev, cx);
-        if ev.button != MouseButton::Left || self.popup.close(&self.room, cx) {
+        if ev.button != MouseButton::Left || self.popup.close(&self.room, cx) || self.answer(false, window, cx) {
             return;
         }
         let on_button = self.measured.button.get().is_some_and(|b| b.contains(&ev.position));
         self.close_bubble(cx);
         if on_button {
-            self.line_button(cx);
+            self.line_button(window, cx);
         }
+    }
+
+    /// The trash button, ⇧⌘⌫ and the ⋯ menu's Discard Draft: the prompt asks first (`ComposeCtl::discard_question`),
+    /// and nothing unless discard applies. Any other popup closes. The prompt claims the room it reaches past the card's
+    /// top first (none in a card with room), over the trash button (or ⋯ beside it, before the trash button is drawn),
+    /// and is drawn once the window has it (`Room::has_room`). It takes the keyboard, so no key but its own acts. Nothing
+    /// while an input method composes, nor before the footer is drawn.
+    pub(super) fn ask_discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking.is_some() || self.editor.read(cx).is_composing() {
+            return;
+        }
+        let Some(anchor) = self.measured.trash.get().or(self.measured.more.get()) else { return };
+        let text = self.text(cx);
+        let Some(question) = self.deps.ctl.discard_question(&text) else { return };
+        self.popup.close(&self.room, cx);
+        self.close_bubble(cx);
+        let confirm = Confirm { title: question.into(), action: "Discard".into() };
+        let size = confirm.size(cx.global::<Fonts>().ui.clone(), window);
+        let card_top = window.viewport_size().height - px(self.room.card_h() as f32);
+        let claim = prompt::reach(size, anchor.top() - card_top);
+        self.room.claim_above(Claim::Popup, claim, cx);
+        self.asking = Some(Asking { confirm, size, claim, drawn: Rc::default() });
+        window.focus(&self.confirm_focus, cx);
+        cx.notify();
+    }
+
+    /// Return on the prompt: yes, once it has been drawn (the Slint app's rule: else a quick Return would discard with
+    /// no prompt in sight).
+    fn confirm_yes(&mut self, _: &ConfirmYes, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking.as_ref().is_some_and(|a| a.drawn.get()) {
+            self.answer(true, window, cx);
+        }
+    }
+
+    /// The prompt's answer: it closes and gives its room back, a yes discards the draft in the box
+    /// (`ComposeCtl::discard`), and the editor gets the keyboard back, as after a ⋯ menu row. False when it wasn't open.
+    fn answer(&mut self, yes: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.asking.take().is_none() {
+            return false;
+        }
+        self.room.release(Claim::Popup, cx);
+        if yes {
+            let text = self.text(cx);
+            self.deps.ctl.discard(&text);
+            if let Some(text) = self.deps.ctl.take_load() {
+                self.editor.update(cx, |e, cx| e.load(&text, window, cx));
+            }
+        }
+        self.focus_field(window, cx);
+        cx.notify();
+        true
     }
 
     /// The popup follows the editor (`CaretPopup::follow`). One at a time: the popup opening closes the bubble.
@@ -557,11 +627,22 @@ impl PanelView {
         self.popup.at_caret(&self.room, window, cx)
     }
 
-    /// The line's button: Restart restarts to the update ready; Undo is Task 12's.
-    pub(super) fn line_button(&mut self, _: &mut Context<Self>) {
+    /// The line's button: Restart restarts to the update ready; Undo takes back the discard waiting
+    /// (`ComposeCtl::undo_line`): its draft back in a box that holds nothing, else a row of the list. Undo does nothing
+    /// while an input method composes.
+    pub(super) fn line_button(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let action = self.deps.ctl.compose().line_button();
-        if action == Some(LineAction::Restart) {
-            (self.raise)(Input::RestartToUpdate);
+        match action {
+            Some(LineAction::Restart) => (self.raise)(Input::RestartToUpdate),
+            Some(LineAction::Undo) if !self.editor.read(cx).is_composing() => {
+                let text = self.text(cx);
+                self.deps.ctl.undo_line(&text);
+                if let Some(text) = self.deps.ctl.take_load() {
+                    self.editor.update(cx, |e, cx| e.load(&text, window, cx));
+                }
+                cx.notify();
+            }
+            Some(LineAction::Undo) | None => {}
         }
     }
 
@@ -589,16 +670,44 @@ impl Render for PanelView {
         let card_h = self.room.card_h();
         let chrome_h = self.chrome_h();
         self.editor.update(cx, |e, cx| e.set_height(px((card_h - chrome_h).max(0) as f32), cx));
+        // Over the trash button, or ⋯ beside it where the trash button isn't drawn; as the last frame drew them, before
+        // the footer forgets the trash button.
+        let anchor = self.measured.trash.get().or(self.measured.more.get());
         let footer = footer::footer(self, cx);
+        let window_w = window.viewport_size().width;
         let bubble = self.bubble.as_ref().filter(|b| self.room.has_room(b.claim)).zip(self.measured.line.get()).map(|(b, line)| {
-            let at = Bubble::place(b.size, line, window.viewport_size().width);
+            let at = prompt::place(b.size, line, window_w);
             let error = self.deps.ctl.compose().line_is_error();
             b.bubble.render(at, b.size, error, &k)
         });
-        // Over the card and under the popup or the bubble, for as long as one is open. The wheel still scrolls the text.
-        let catcher = (self.bubble.is_some() || self.popup.is_open()).then(|| {
+        let confirm = self.asking.as_ref().filter(|a| self.room.has_room(a.claim)).zip(anchor).map(|(a, anchor)| {
+            let at = prompt::place(a.size, anchor, window_w);
+            let no = cx.listener(|v, _, window, cx| {
+                v.answer(false, window, cx);
+            });
+            let yes = cx.listener(|v, _, window, cx| {
+                v.answer(true, window, cx);
+            });
+            a.confirm.render(at, a.size, &k, a.drawn.clone(), no, yes)
+        });
+        // Over the card and under the popup, the bubble or the prompt, for as long as one is open. The wheel still
+        // scrolls the text. While the prompt asks, it holds the keyboard and the prompt's keys (`keys::CONFIRM`), and
+        // the prompt is drawn on it.
+        let catcher = (self.bubble.is_some() || self.popup.is_open() || self.asking.is_some()).then(|| {
             let catcher = div().absolute().top_0().left_0().size_full().block_mouse_except_scroll();
-            catcher.on_any_mouse_down(cx.listener(Self::caught))
+            let catcher = catcher.on_any_mouse_down(cx.listener(Self::caught));
+            match self.asking.is_some() {
+                true => catcher
+                    .track_focus(&self.confirm_focus)
+                    .key_context(keys::CONFIRM)
+                    .on_action(cx.listener(Self::confirm_yes))
+                    .on_action(cx.listener(|this, _: &ConfirmNo, window, cx| {
+                        this.answer(false, window, cx);
+                    }))
+                    .on_action(cx.listener(Self::quit))
+                    .children(confirm),
+                false => catcher,
+            }
         });
         // Drawn last, at the caret of the frame being drawn.
         let popup = self.popup.is_open().then(|| deferred(AtCaret::new(cx.weak_entity())));
@@ -644,7 +753,8 @@ impl Render for PanelView {
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(|this, _: &ToggleFormatBar, _, cx| this.toggle_format_bar(cx)))
             .on_action(cx.listener(|this, _: &OpenMenu, window, cx| this.open_menu(window, cx)))
-            .on_action(cx.listener(|this, _: &LineButton, _, cx| this.line_button(cx)))
+            .on_action(cx.listener(|this, _: &LineButton, window, cx| this.line_button(window, cx)))
+            .on_action(cx.listener(|this, _: &Discard, window, cx| this.ask_discard(window, cx)))
             // Call 1: bound, and nothing yet.
             .on_action(|_: &OpenSearch, _, _| {})
             .on_action(|_: &OpenRecent, _, _| {})
@@ -2245,7 +2355,8 @@ pub(crate) mod tests {
     }
 
     /// The footer's part of the Slint app's `the_ready_hint_shows_once` (the controller's is its twin there): the ready
-    /// line has Restart beside it, and Restart restarts to the update. (A delete's Undo over the line is Task 12's.)
+    /// line has Restart beside it, and Restart restarts to the update. A discard's line takes its place, with Undo; Undo
+    /// restarts nothing, and the hint, seen, doesn't come back. The next version says so at the next show.
     #[gpui::test]
     fn the_ready_line_restarts_from_its_button(cx: &mut TestAppContext) {
         let (view, cx, raised, heard) = panel_hearing(cx);
@@ -2257,6 +2368,336 @@ pub(crate) mod tests {
         assert_eq!(*raised.borrow(), [Input::RestartToUpdate]);
         show(&view, cx);
         assert!(find(cx, "Restart").is_none(), "once");
+        heard.hints.borrow_mut().push("Nōtrino 0.1.2 is ready".into());
+        show(&view, cx);
+        assert!(find(cx, "Nōtrino 0.1.2 is ready").is_some());
+        reopened(&view, cx, "my draft");
+        discard(cx);
+        assert!(find(cx, DISCARDED).is_some() && find(cx, "Restart").is_none(), "{:#?}", tree(cx));
+        click(cx, "Undo");
+        settle(cx);
+        assert_eq!(field_text(cx), "my draft");
+        assert_eq!(raised.borrow().len(), 1, "Undo restarts nothing: {:?}", raised.borrow());
+        assert!(find(cx, "Nōtrino 0.1.2 is ready").is_none() && find(cx, "Undo").is_none(), "seen: it doesn't come back");
+        hide(&view, cx);
+        heard.hints.borrow_mut().push("Nōtrino 0.1.3 is ready".into());
+        show(&view, cx);
+        assert!(find(cx, "Nōtrino 0.1.3 is ready").is_some() && find(cx, "Restart").is_some());
+    }
+
+    // --- discarding a reopened draft (the Slint app's `app/draft_discard.rs`; the controller has the rest)
+
+    /// The prompt for the tests' draft, `my draft`, and the line of its discard.
+    const PROMPT: &str = "Discard \"my draft\"?";
+    const DISCARDED: &str = "Discarded \"my draft\"";
+
+    /// Keeps the draft `text` and reopens it into the blank box with ⌥⌘Z: it is the newest.
+    fn reopened(view: &Entity<PanelView>, cx: &mut VisualTestContext, text: &str) {
+        seed_draft(&state(view, cx), text);
+        keys(cx, "alt-secondary-z");
+        settle(cx);
+        assert_eq!(field_text(cx), text);
+        assert!(find(cx, "Discard draft").is_some(), "a reopened draft: {:#?}", tree(cx));
+    }
+
+    /// The prompt asks, drawn.
+    fn asks(cx: &mut VisualTestContext, title: &str) -> bool {
+        find(cx, title).is_some() && find(cx, "Cancel").is_some()
+    }
+
+    /// The prompt is open, drawn or not.
+    fn asking(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> bool {
+        view.read_with(cx, |v, _| v.asking.is_some())
+    }
+
+    /// The trash button asks, and Return says yes.
+    fn discard(cx: &mut VisualTestContext) {
+        click(cx, "Discard draft");
+        settle(cx);
+        assert!(asks(cx, PROMPT), "{:#?}", tree(cx));
+        keys(cx, "enter");
+        settle(cx);
+    }
+
+    /// The entry a discard parked, if any.
+    fn parked(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Option<String> {
+        state(view, cx).drafts.parked().map(|id| id.to_string())
+    }
+
+    /// The dismissed drafts on disk, a parked one among them.
+    fn on_disk(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> usize {
+        state(view, cx).drafts.list().unwrap().len()
+    }
+
+    /// Nothing waits for its Undo.
+    fn none_waits(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> bool {
+        ctl(view, cx).compose().waiting_trash().is_none()
+    }
+
+    /// The test's clock `by` on, and what fell due on it done.
+    fn advance(cx: &mut VisualTestContext, by: Duration) {
+        cx.executor().advance_clock(by);
+        settle(cx);
+    }
+
+    /// The test's clock past the end of the discard waiting (8 s from its start, on the system's clock).
+    fn past_the_wait(view: &Entity<PanelView>, cx: &mut VisualTestContext) {
+        let until = ctl(view, cx).compose().waiting_trash().map(|t| t.until).expect("a discard waits");
+        let now = crate::ui_loop::ui().now();
+        advance(cx, until.saturating_duration_since(now) + Duration::from_millis(200));
+    }
+
+    /// A draft reopened from the list shows the red trash button as Discard; the box emptied by hand ends it, and fresh
+    /// typing never shows it.
+    #[gpui::test]
+    fn a_reopened_draft_shows_discard_and_fresh_typing_does_not(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        let row = format!("Discard Draft {}", keys::label("cmd-shift-backspace"));
+        assert!(find(cx, "Discard draft").is_none() && !row_on(&view, cx, &row), "a blank box");
+        reopened(&view, cx, "my draft");
+        assert_eq!(find(cx, "Discard draft").map(|f| f.role).as_deref(), Some("Button"));
+        assert!(row_on(&view, cx, &row), "the menu's last row");
+        assert!(find(cx, "Delete").is_none(), "not Delete");
+        type_text(cx, " more");
+        settle(cx);
+        assert!(find(cx, "Discard draft").is_some(), "more typing");
+        keys(cx, "secondary-a backspace");
+        settle(cx);
+        assert_eq!(field_text(cx), "");
+        assert!(find(cx, "Discard draft").is_none(), "emptied by hand");
+        type_text(cx, "fresh");
+        settle(cx);
+        assert!(find(cx, "Discard draft").is_none() && !row_on(&view, cx, &row), "fresh typing");
+        keys(cx, "secondary-shift-backspace");
+        settle(cx);
+        assert!(!asking(&view, cx), "nothing to discard");
+        assert_eq!(field_text(cx), "fresh");
+    }
+
+    /// The button, ⇧⌘⌫ and the menu's row each ask first, naming the draft; Esc and a hide answer no: nothing is
+    /// parked, and Esc leaves the draft in the box.
+    #[gpui::test]
+    fn the_button_the_hotkey_and_the_menu_ask_first(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        reopened(&view, cx, "my draft");
+        let row = format!("Discard Draft {}", keys::label("cmd-shift-backspace"));
+        for how in ["the button", "⇧⌘⌫", "the menu"] {
+            match how {
+                "the button" => click(cx, "Discard draft"),
+                "⇧⌘⌫" => keys(cx, "secondary-shift-backspace"),
+                _ => pick(&view, cx, &row),
+            }
+            settle(cx);
+            assert!(asks(cx, PROMPT), "{how}: the prompt {:#?}", tree(cx));
+            assert_eq!(find(cx, "Discard").map(|f| f.role).as_deref(), Some("Button"), "{how}: its red button");
+            assert_eq!(field_text(cx), "my draft", "{how}: asking changes nothing");
+            keys(cx, "escape");
+            settle(cx);
+            assert!(!asking(&view, cx) && find(cx, PROMPT).is_none(), "{how}: Esc closes it");
+            assert_eq!(parked(&view, cx), None, "{how}");
+            assert!(none_waits(&view, cx), "{how}");
+            assert_eq!(field_text(cx), "my draft", "{how}: still in the box");
+            assert!(find(cx, "Undo").is_none(), "{how}");
+        }
+        click(cx, "Discard draft");
+        settle(cx);
+        assert!(asks(cx, PROMPT));
+        hide(&view, cx);
+        assert!(!asking(&view, cx), "a hide closes it");
+        assert_eq!(parked(&view, cx), None);
+        assert!(none_waits(&view, cx));
+        assert_eq!(drafts(&state(&view, cx)), ["my draft"], "kept as a draft, as any hide keeps the box");
+    }
+
+    /// Return discards: the box empties, the line says so with Undo, and the draft is out of the list but on disk until
+    /// the wait is over; then it is gone, and so is the line.
+    #[gpui::test]
+    fn return_discards_with_undo_and_the_wait_deletes_it(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        reopened(&view, cx, "my draft");
+        discard(cx);
+        assert!(!asking(&view, cx));
+        assert_eq!(field_text(cx), "", "emptied, and no newline typed");
+        assert!(find(cx, DISCARDED).is_some() && !ctl(&view, cx).compose().line_is_error(), "{:#?}", tree(cx));
+        assert_eq!(find(cx, "Undo").map(|f| f.role).as_deref(), Some("Button"));
+        assert!(drafts(&state(&view, cx)).is_empty(), "out of the list");
+        assert!(find(cx, "Restore draft").is_some(), "Restore draft is its Undo");
+        assert_eq!(on_disk(&view, cx), 1, "on disk while it waits");
+        assert!(find(cx, "Discard draft").is_none(), "an empty box");
+        advance(cx, Duration::from_millis(notrino_app::trash_wait::UNDO_DELETE_MS / 2));
+        assert_eq!(on_disk(&view, cx), 1, "still waiting");
+        assert!(find(cx, "Undo").is_some());
+        past_the_wait(&view, cx);
+        assert_eq!(on_disk(&view, cx), 0, "gone");
+        assert_eq!(parked(&view, cx), None);
+        assert!(find(cx, DISCARDED).is_none() && find(cx, "Undo").is_none());
+        assert!(find(cx, "Restore draft").is_none(), "nothing to restore");
+    }
+
+    /// Cancel on the prompt changes nothing: the draft stays in the box, Discard still shows, nothing is parked.
+    #[gpui::test]
+    fn cancel_on_the_prompt_changes_nothing(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        reopened(&view, cx, "my draft");
+        click(cx, "Discard draft");
+        settle(cx);
+        assert!(asks(cx, PROMPT));
+        click(cx, "Cancel");
+        settle(cx);
+        assert!(!asking(&view, cx) && find(cx, PROMPT).is_none(), "Cancel closes it");
+        assert_eq!(field_text(cx), "my draft");
+        assert_eq!((parked(&view, cx), on_disk(&view, cx)), (None, 0));
+        assert!(none_waits(&view, cx));
+        assert!(find(cx, "Discard draft").is_some(), "still Discard");
+        assert!(find(cx, "Undo").is_none() && ctl(&view, cx).compose().line().is_none());
+    }
+
+    /// While a discard waits, ↺ and the menu's Restore draft show even with no other draft listed, as ⌘Z on the blank
+    /// box does: each is its Undo. Committed, there is nothing to restore.
+    #[gpui::test]
+    fn restore_shows_while_a_discard_waits(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        reopened(&view, cx, "my draft");
+        assert!(find(cx, "Restore draft").is_none(), "no other draft");
+        let restore = format!("Restore draft {}", keys::label("alt-cmd-z"));
+        for how in ["↺", "the menu", "⌘Z"] {
+            discard(cx);
+            assert!(find(cx, "Restore draft").is_some() && row_on(&view, cx, &restore), "{how}: ↺ and Restore draft");
+            match how {
+                "↺" => click(cx, "Restore draft"),
+                "the menu" => pick(&view, cx, &restore),
+                _ => keys(cx, "secondary-z"),
+            }
+            settle(cx);
+            assert_eq!(field_text(cx), "my draft", "{how} takes the Undo");
+            assert!(none_waits(&view, cx), "{how}");
+            assert!(find(cx, "Restore draft").is_none(), "{how}");
+        }
+        discard(cx);
+        past_the_wait(&view, cx);
+        assert!(!row_on(&view, cx, &restore), "committed: nothing to restore");
+        assert!(find(cx, "Restore draft").is_none(), "no ↺");
+    }
+
+    /// A draft of only a picture is "the draft": in the prompt and in the line.
+    #[gpui::test]
+    fn a_draft_with_no_text_is_the_draft(cx: &mut TestAppContext) {
+        use notrino_core::store::PictureSource;
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        let st = state(&view, cx);
+        let pasted = PictureSource::Pasted { bytes: Arc::new(b"pasted png".to_vec()), ext: "png".into() };
+        let now = chrono::Local::now().fixed_offset();
+        st.drafts.push("", None, notrino_core::drafts::DraftMode::New, None, None, &[pasted], now).unwrap();
+        keys(cx, "alt-secondary-z");
+        settle(cx);
+        let pictures = |cx: &mut VisualTestContext| ctl(&view, cx).compose().pictures.len();
+        assert_eq!(pictures(cx), 1);
+        click(cx, "Discard draft");
+        settle(cx);
+        assert!(asks(cx, "Discard the draft?"), "{:#?}", tree(cx));
+        click(cx, "Discard");
+        settle(cx);
+        assert!(!asking(&view, cx));
+        assert!(find(cx, "Discarded the draft").is_some() && find(cx, "Undo").is_some(), "{:#?}", tree(cx));
+        assert_eq!(pictures(cx), 0);
+        assert!(drafts(&st).is_empty());
+    }
+
+    /// Return says yes only once the prompt has been drawn (the Slint app's): one in the update that opens it says
+    /// nothing, by the key's action or its handler. After a frame, it discards.
+    #[gpui::test]
+    fn return_before_the_prompt_is_drawn_answers_nothing(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        reopened(&view, cx, "my draft");
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.ask_discard(window, cx));
+            window.dispatch_action(Box::new(ConfirmYes), cx);
+            view.update(cx, |v, cx| v.confirm_yes(&ConfirmYes, window, cx));
+        });
+        cx.run_until_parked();
+        assert!(asking(&view, cx), "still asking");
+        assert_eq!((field_text(cx), parked(&view, cx)), ("my draft".to_string(), None), "nothing discarded");
+        settle(cx);
+        assert!(asks(cx, PROMPT));
+        keys(cx, "enter");
+        settle(cx);
+        assert!(!asking(&view, cx));
+        assert_eq!(field_text(cx), "");
+        assert!(parked(&view, cx).is_some(), "discarded");
+    }
+
+    /// While the prompt asks it has the keyboard: typing, Tab, ⌘↩ and ⌘N do nothing, ⌘Q still quits, and a press off
+    /// it says no and acts on nothing under it. The editor has the keyboard back after.
+    #[gpui::test]
+    fn the_prompt_takes_only_its_keys_and_a_press_off_it_says_no(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        show(&view, cx);
+        reopened(&view, cx, "my draft");
+        click(cx, "Discard draft");
+        settle(cx);
+        assert!(asks(cx, PROMPT));
+        type_text(cx, "xyz");
+        keys(cx, "tab shift-tab secondary-enter secondary-n backspace");
+        settle(cx);
+        assert!(asks(cx, PROMPT), "still asking");
+        assert_eq!(field_text(cx), "my draft", "the editor heard none of it");
+        assert!(raised.borrow().is_empty(), "{:?}", raised.borrow());
+        keys(cx, QUIT);
+        assert_eq!(*raised.borrow(), [Input::Quit]);
+        click(cx, "Save");
+        settle(cx);
+        assert!(!asking(&view, cx), "a press off it says no");
+        assert_eq!(raised.borrow().len(), 1, "and Save heard nothing: {:?}", raised.borrow());
+        assert_eq!((parked(&view, cx), field_text(cx)), (None, "my draft".to_string()));
+        type_text(cx, "!");
+        assert_eq!(field_text(cx), "my draft!", "the editor has the keyboard");
+    }
+
+    /// The prompt opens over the trash button, 4 px above it, as the Slint app's: over a card with room above it, it
+    /// claims none, and the window stays as it is. Esc gives back what it claimed.
+    #[gpui::test]
+    fn the_prompt_opens_over_the_trash_button_and_claims_only_its_reach(cx: &mut TestAppContext) {
+        let (view, ops, cx) = panel_in_a_window(cx);
+        reopened(&view, cx, "my draft");
+        ops.calls.take();
+        click(cx, "Discard draft");
+        assert_eq!(claim(&view, cx), Some(0), "nothing reaches past the card's top");
+        settle(cx);
+        assert_eq!((ops.at.get(), ops.calls.take()), (CARD, Vec::<String>::new()), "no resize");
+        let bounds = |cx: &mut VisualTestContext, name: &str| find(cx, name).and_then(|f| f.bounds).expect(name);
+        let (trash, question, yes) = (bounds(cx, "Discard draft"), bounds(cx, PROMPT), bounds(cx, "Discard"));
+        assert_eq!(question.left(), trash.left() + px(12.), "at the trash button's left, inside its padding");
+        assert_eq!(yes.bottom(), trash.top() - px(4. + 12.), "4 px above it, its padding under its buttons");
+        keys(cx, "escape");
+        settle(cx);
+        assert_eq!((claim(&view, cx), ops.at.get()), (None, CARD), "its claim given back");
+    }
+
+    /// In a card the screen leaves short, the prompt claims what reaches past the card's top. There is no room above to
+    /// grow into, so it is drawn at once, at the window's top.
+    #[gpui::test]
+    fn in_a_short_card_the_prompt_claims_its_reach(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show_on(&view, cx, Rect { y: WORK.y, h: 100, ..CARD }, WORK);
+        settle(cx);
+        reopened(&view, cx, "my draft");
+        click(cx, "Discard draft");
+        let claimed = claim(&view, cx).expect("a claim");
+        settle(cx);
+        let bounds = |cx: &mut VisualTestContext, name: &str| find(cx, name).and_then(|f| f.bounds).expect(name);
+        let (trash, question, yes) = (bounds(cx, "Discard draft"), bounds(cx, PROMPT), bounds(cx, "Discard"));
+        let (top, bottom) = (question.top() - px(12.), yes.bottom() + px(12.));
+        let reach = f32::from(bottom - top + px(4.) - (trash.top() - card_top(&view, cx))).ceil() as i32;
+        assert!(reach > 0, "{trash:?} {question:?} {yes:?}");
+        assert_eq!(claimed, reach);
+        assert!(top >= px(0.), "inside the window: {top:?}");
     }
 
     // --- the `#` and `[[` popup

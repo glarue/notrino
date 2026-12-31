@@ -3,6 +3,8 @@
 //! is written where the hide can't lose it (`release`); the hide keeps it as a dismissed draft and says so on the
 //! menu-bar icon (`hidden`); Quit writes what is still due (`flush_drafts`). ⌘↩ sends the text to the I/O worker and
 //! lets the panel go at once (`save`); the save lands later, through the loop (`land_came_back`), and says how it went.
+//! A draft reopened into the box can be discarded (`discard`): it waits for the line's Undo for `UNDO_DELETE_MS`, and
+//! the wait over, a hide or Quit deletes it (`commit_waiting`).
 //! Notices go to the footer's line while the panel shows, and to the icon while it is hidden (`notify`). The view hands
 //! it the editor's text (`Editor::text`, which never holds what is being composed), and loads the text it gives back
 //! (`take_load`).
@@ -16,15 +18,17 @@ use chrono::{DateTime, FixedOffset, NaiveDate};
 use notrino_app::appstate::AppState;
 use notrino_app::error::{self, AppError, Notice, Op};
 use notrino_app::io_worker::Arrived;
-use notrino_app::panel::compose::Compose;
-use notrino_app::panel::route::Top;
+use notrino_app::panel::compose::{Compose, PanelTrash, Pending};
+use notrino_app::panel::discard::{self, Discarded};
+use notrino_app::panel::route::{self, Top};
 use notrino_app::platform::CaptureError;
 use notrino_app::service::{self, Kept, Saved, Sent};
 use notrino_app::uiloop::{TimerGuard, Ui};
-use notrino_app::{attach, toast};
+use notrino_app::{attach, toast, trash_wait};
 use notrino_core::store::PictureSource;
 
-/// How often the tick runs while something is due (`Compose::needs_tick`): the autosave, or a timed line's end.
+/// How often the tick runs while something is due (`Compose::needs_tick`): the autosave, a timed line's end, or a
+/// discard's.
 const TICK: Duration = Duration::from_millis(100);
 
 /// The icon's pinned line, or none (`Hooks::pin`).
@@ -182,13 +186,15 @@ impl ComposeCtl {
         kept
     }
 
-    /// The window is gone, with `text` in its editor: from here on a timed notice goes to the icon. The text becomes a
-    /// dismissed draft (`Compose::dismiss`), which the icon says (`DRAFT_KEPT`) unless a save of the panel's that is
-    /// still out may still write it all (`Compose::kept_for_its_save`). A dismissal the drafts folder refused raises its
-    /// draft line, seen with the text at the next show; `take_load` gives the text meanwhile, as the Slint app's hidden
-    /// editor keeps it. The show's screenshot and context go.
+    /// The window is gone, with `text` in its editor: from here on a timed notice goes to the icon. A discard waiting for
+    /// its Undo is deleted first (`commit_waiting`), before anything is kept as a draft, as the Slint app's `Ctl::hidden`
+    /// has it. The text becomes a dismissed draft (`Compose::dismiss`), which the icon says (`DRAFT_KEPT`) unless a save
+    /// of the panel's that is still out may still write it all (`Compose::kept_for_its_save`). A dismissal the drafts
+    /// folder refused raises its draft line, seen with the text at the next show; `take_load` gives the text meanwhile,
+    /// as the Slint app's hidden editor keeps it. The show's screenshot and context go.
     pub fn hidden(&self, text: &str) {
         self.visible.set(false);
+        self.commit_waiting();
         self.top.set(Top::Compose);
         self.compose.borrow_mut().text = text.to_string();
         let d = self.compose.borrow_mut().dismiss(&self.st);
@@ -232,15 +238,26 @@ impl ComposeCtl {
     }
 
     /// ⌥⌘Z, ↺, the ⋯ menu's row, and ⌘Z over a box that holds nothing, with `text` in the editor: the Slint app's
-    /// `Ctl::restore_draft` with no id, the new note's part. The newest draft of a new note comes back (call 2: never one
-    /// with a note of its own, which stays listed). The text is written as the current draft first
-    /// (`Compose::ready_to_restore`); refused there, nothing is restored and the line says why. Over text the refusal's
-    /// line says to clear it (`Compose::restore_draft`). True when a draft came back: `take_load` gives its text.
+    /// `Ctl::restore_draft` with no id, the new note's part. Into a box that holds nothing while a discard waits for its
+    /// Undo, it is that Undo (`undo_discard`): the draft just discarded comes back. Otherwise the newest draft of a new
+    /// note comes back (call 2: never one with a note of its own, which stays listed), and a discard waiting keeps
+    /// waiting (`restore_draft`). True when a draft came back: `take_load` gives its text.
     pub fn restore(self: &Rc<Self>, text: &str) -> bool {
         self.compose.borrow_mut().text = text.to_string();
-        // Task 12: a box that holds nothing, with a discard waiting for its Undo, takes that back first (`undo_discard`).
+        let blank = !self.compose.borrow().can_save();
+        if let Some(back) = blank.then(|| self.undo_discard()).flatten() {
+            self.render();
+            return back;
+        }
         let newest = service::list_drafts_logic(&self.st).ok().and_then(|v| v.into_iter().find(|d| d.target.is_none()));
-        let id = newest.map(|d| d.id);
+        self.restore_draft(newest.map(|d| d.id))
+    }
+
+    /// The draft `id` (none: there is none of a new note's) into the box as the text in it now (`Compose::text`) allows.
+    /// The text is written as the current draft first (`Compose::ready_to_restore`); refused there, nothing is restored
+    /// and the line says why. Over text the refusal's line says to clear it (`Compose::restore_draft`). True when it
+    /// came back: `take_load` gives its text.
+    fn restore_draft(&self, id: Option<String>) -> bool {
         if id.is_some() {
             let ready = self.compose.borrow_mut().ready_to_restore(&self.st);
             self.sync_waiting(); // the write retried them
@@ -250,10 +267,11 @@ impl ComposeCtl {
                 return false;
             }
         }
+        let blank = self.compose.borrow().text.trim().is_empty();
         let restored = match id.as_deref() {
             Some(id) => self.compose.borrow_mut().restore_draft(&self.st, Some(id)),
             // With none of its own, text in the box still gets the refusal's line, which comes before any list.
-            None if !text.trim().is_empty() => self.compose.borrow_mut().restore_draft(&self.st, None),
+            None if !blank => self.compose.borrow_mut().restore_draft(&self.st, None),
             None => false,
         };
         if restored {
@@ -270,6 +288,85 @@ impl ComposeCtl {
         self.render();
     }
 
+    /// Discard applies now: the box holds a draft reopened from the list, with compose on top (`route::discard_shown`).
+    pub fn discard_shown(&self) -> bool {
+        route::discard_shown(self.top(), self.compose.borrow().discardable())
+    }
+
+    /// What the prompt asks with `text` in the editor: the draft named by its first line in full, "the draft" when it
+    /// has no text (`trash_wait::discard_question`). None when discard doesn't apply (`discard_shown`).
+    pub fn discard_question(&self, text: &str) -> Option<String> {
+        self.compose.borrow_mut().text = text.to_string();
+        self.discard_shown().then(|| trash_wait::discard_question(text))
+    }
+
+    /// The prompt's yes, with `text` in the editor: the Slint app's `Ctl::discard_draft`. Nothing unless it applies
+    /// (`discard_shown`). The box is parked first and empties (`panel::discard::discard`; `take_load` gives ""); once it
+    /// is, a discard still waiting is deleted, and this one waits for its Undo until `UNDO_DELETE_MS` from now, its line
+    /// naming the draft (`Discarded "<name>"`, with Undo). A park the drafts folder refuses changes nothing: the box
+    /// keeps the draft, the red line says so, and a discard waiting still waits, with its Undo.
+    pub fn discard(self: &Rc<Self>, text: &str) {
+        self.compose.borrow_mut().text = text.to_string();
+        if !self.discard_shown() {
+            return;
+        }
+        let done = discard::discard(&mut self.compose.borrow_mut(), &self.st);
+        match done {
+            Discarded::Parked { replaced, waiting } => {
+                if let Some(t) = replaced {
+                    self.commit(t);
+                }
+                let replaced = waiting.start(&mut self.compose.borrow_mut());
+                if let Some(t) = replaced {
+                    self.commit(t); // none: it was taken above
+                }
+                *self.load.borrow_mut() = Some(String::new());
+            }
+            Discarded::Nothing => {}
+            Discarded::Refused(n) => self.notify(n),
+        }
+        self.render();
+        self.kick();
+    }
+
+    /// The line's Undo, with `text` in the editor: the discard waiting is taken with its line, and its draft is listed
+    /// again (`undo_discard`): back in the box if the box holds nothing, else a row of the list. Nothing when none waits.
+    pub fn undo_line(self: &Rc<Self>, text: &str) {
+        self.compose.borrow_mut().text = text.to_string();
+        if self.undo_discard().is_some() {
+            self.render();
+        }
+    }
+
+    /// The discard waiting for its Undo, undone, as the Slint app's `Ctl::undo_discard`: it is taken with its line, and
+    /// its entry is listed again, then restored into the box as a restore does (its pictures and screenshot with it)
+    /// when the box holds nothing and no note is on top. Otherwise it stays a row in the list, and what was typed stays.
+    /// Whether it went back into the box; `None`, and nothing done, when no discard waits.
+    fn undo_discard(&self) -> Option<bool> {
+        let id = discard::take(&mut self.compose.borrow_mut())?;
+        discard::relist(&mut self.compose.borrow_mut(), &self.st, id);
+        let empty = !matches!(self.top(), Top::Note { .. }) && !self.compose.borrow().can_save();
+        Some(empty && self.restore_draft(Some(id.to_string())))
+    }
+
+    /// A hide or Quit: the discard waiting for its Undo is deleted now, its pictures and screenshot with it, here on
+    /// this thread (`panel::discard::commit`: drafts are this computer's; nothing waits on the notes folder). Its line
+    /// goes. Nothing when none waits.
+    pub fn commit_waiting(&self) {
+        let Some(id) = discard::take(&mut self.compose.borrow_mut()) else { return };
+        discard::commit(&mut self.compose.borrow_mut(), &self.st, id);
+        self.render();
+    }
+
+    /// Deletes what waited for its Undo, its line taken already: a discard's draft, as `commit_waiting` does.
+    fn commit(&self, t: PanelTrash) {
+        match t.what {
+            Pending::Draft { id } => discard::commit(&mut self.compose.borrow_mut(), &self.st, id),
+            // A note's delete is 2b's: nothing here starts one.
+            Pending::Note { .. } => log::warn!("a note's delete waited in the panel, which has no note view to delete from"),
+        }
+    }
+
     /// Text the editor is to hold now (a show's, or the text a refused dismissal kept), once.
     pub fn take_load(&self) -> Option<String> {
         self.load.borrow_mut().take()
@@ -280,9 +377,11 @@ impl ComposeCtl {
         self.load.borrow().is_some()
     }
 
-    /// Quit's: stores a due autosave of `text` now (`Compose::flush_autosave`), and gives the drafts waiting in memory
-    /// another try (`service::retry_unsaved`); returns how many still wait.
+    /// Quit's: a discard waiting for its Undo is deleted (`commit_waiting`; Quit's hide of the panel did it already, as
+    /// in the Slint app's `flush_before_exit`); a due autosave of `text` is stored now (`Compose::flush_autosave`), and the
+    /// drafts waiting in memory get another try (`service::retry_unsaved`); returns how many still wait.
     pub fn flush_drafts(&self, text: &str) -> usize {
+        self.commit_waiting();
         self.compose.borrow_mut().text = text.to_string();
         self.compose.borrow_mut().flush_autosave(&self.st);
         let waiting = service::retry_unsaved(&self.st);
@@ -597,9 +696,15 @@ impl ComposeCtl {
         *self.tick.borrow_mut() = Some(guard);
     }
 
-    /// What is due: the autosave handed to the draft writer, a timed line's end. It stops once nothing is.
+    /// What is due: the autosave handed to the draft writer, a timed line's end, a discard whose Undo is over (deleted,
+    /// its line with it). It stops once nothing is.
     fn on_tick(&self) {
-        self.compose.borrow_mut().tick(&self.st, self.ui.now());
+        let now = self.ui.now();
+        self.compose.borrow_mut().tick(&self.st, now);
+        let due = self.compose.borrow_mut().due_trash(now);
+        if let Some(t) = due {
+            self.commit(t);
+        }
         self.sync_waiting(); // an autosave written here (an inline writer) retried them
         self.render();
         if !self.compose.borrow().needs_tick() {
@@ -636,6 +741,7 @@ pub(crate) mod tests {
     use notrino_app::error::READY_HINT_MS;
     use notrino_app::panel::compose::{LineAction, AUTOSAVE_DELAY};
     use notrino_app::service::Unsaved;
+    use notrino_app::trash_wait::UNDO_DELETE_MS;
     use notrino_app::uiloop::{ManualLoop, UiLoop};
     use notrino_core::drafts::DraftMode;
     use notrino_core::Settings;
@@ -1135,9 +1241,10 @@ pub(crate) mod tests {
     }
 
     /// The first show after an update is ready shows its line, with Restart, for `READY_HINT_MS`; the next show doesn't.
-    /// A newer version ready says so once too, and its line ends once the update isn't ready. (The Slint app's test
-    /// also has Restart itself, which is the view's `the_ready_line_restarts_from_its_button`, and a delete's Undo over
-    /// the line: Task 12.)
+    /// A newer version ready says so once too: a discard's line takes its place, with Undo, and Undo brings the draft
+    /// back with no line, the hint seen. The next version says so at the next show, and its line ends once the update
+    /// isn't ready. (The Slint app's test also has Restart itself, and the Undo pressed, which are the view's
+    /// `the_ready_line_restarts_from_its_button`; and a note's delete in place of the discard, 2b's.)
     #[test]
     fn the_ready_hint_shows_once() {
         let r = rig();
@@ -1159,6 +1266,17 @@ pub(crate) mod tests {
         r.heard.hints.borrow_mut().push("Nōtrino 0.1.2 is ready".into());
         r.ctl.fresh_show();
         assert_eq!(shown(&r.ctl), hint("0.1.2"));
+        reopened(&r, "my draft");
+        discarded(&r, "my draft");
+        assert_eq!(shown(&r.ctl), (Some(DISCARDED.to_string()), Some(LineAction::Undo)));
+        r.ctl.undo_line("");
+        assert_eq!(r.ctl.take_load().as_deref().map(str::trim), Some("my draft"), "Undo brought it back");
+        assert_eq!(shown(&r.ctl), (None, None), "the hint was seen: it doesn't come back");
+
+        r.ctl.hidden("my draft");
+        r.heard.hints.borrow_mut().push("Nōtrino 0.1.3 is ready".into());
+        r.ctl.fresh_show();
+        assert_eq!(shown(&r.ctl), hint("0.1.3"));
         r.ctl.end_ready_hint();
         assert_eq!(shown(&r.ctl), (None, None), "the line ends with the update");
     }
@@ -1528,5 +1646,309 @@ pub(crate) mod tests {
         r.ctl.edited("a");
         let st = &*r.st;
         notrino_app::stall::on_window("folder_panel_save_new", || st.hold_notes_folder(), || r.ctl.save("a"));
+    }
+
+    // --- discarding a reopened draft (the Slint app's `app/draft_discard.rs`; those that press or read an element are
+    // the view's)
+
+    /// The prompt for the tests' draft, `my draft`, and the Undo line of its discard.
+    const PROMPT: &str = "Discard \"my draft\"?";
+    const DISCARDED: &str = "Discarded \"my draft\"";
+
+    /// A pasted picture, as a draft keeps it.
+    fn pasted() -> PictureSource {
+        PictureSource::Pasted { bytes: Arc::new(b"pasted png".to_vec()), ext: "png".into() }
+    }
+
+    /// A real (tiny) PNG, for a draft's screenshot.
+    fn screenshot_png() -> Vec<u8> {
+        let f = notrino_core::image::Frame { width: 2, height: 2, rgba: vec![200u8; 16].into() };
+        notrino_core::image::encode_png(&f).unwrap().to_vec()
+    }
+
+    /// Keeps a dismissed draft of a new note, `text` (with `shot` as its screenshot and `pictures`), dismissed `ago`
+    /// seconds before now; its id.
+    fn seed(st: &AppState, text: &str, shot: Option<&[u8]>, pictures: &[PictureSource], ago: i64) -> String {
+        let at = now() - chrono::Duration::seconds(ago);
+        let d = st.drafts.push(text, None, DraftMode::New, None, shot, pictures, at).unwrap();
+        d.expect("a draft").id.to_string()
+    }
+
+    /// Keeps the draft `text` and reopens it into the blank box, as ⌥⌘Z does: it is the newest. The editor takes it.
+    fn reopened(r: &Rig, text: &str) {
+        seed(&r.st, text, None, &[], 0);
+        assert!(r.ctl.restore(""));
+        assert_eq!(r.ctl.take_load().as_deref().map(str::trim), Some(text));
+        assert!(r.ctl.discard_shown(), "a reopened draft");
+    }
+
+    /// The draft `id` reopened into the blank box, as a click on its row does. The editor takes it.
+    fn reopened_by_id(r: &Rig, id: String) {
+        assert!(r.ctl.restore_draft(Some(id)));
+        assert!(r.ctl.take_load().is_some());
+    }
+
+    /// The prompt's yes, with `text` in the editor: the box empties.
+    fn discarded(r: &Rig, text: &str) {
+        r.ctl.discard(text);
+        assert_eq!(r.ctl.take_load().as_deref(), Some(""), "the box empties");
+    }
+
+    /// The loop's clock past the end of the discard waiting (8 s from its start, on the system's clock), ticked; 8 s
+    /// on when none waits.
+    fn past_the_wait(r: &Rig) {
+        let until = r.ctl.compose().waiting_trash().map(|t| t.until);
+        let left = until.map_or(ms(UNDO_DELETE_MS), |u| u.saturating_duration_since(r.ml.now()));
+        r.ml.advance(left + TICK);
+    }
+
+    /// The entry the discard parked, if any.
+    fn parked(st: &AppState) -> Option<String> {
+        st.drafts.parked().map(|id| id.to_string())
+    }
+
+    /// The dismissed drafts on disk, a parked one among them.
+    fn on_disk(st: &AppState) -> usize {
+        st.drafts.list().unwrap().len()
+    }
+
+    /// Nothing waits for its Undo.
+    fn none_waits(ctl: &ComposeCtl) -> bool {
+        ctl.compose().waiting_trash().is_none()
+    }
+
+    /// The prompt asks only while discard applies, naming the draft by its first line.
+    #[test]
+    fn the_prompt_names_the_draft_and_asks_only_while_discard_applies() {
+        let r = rig();
+        r.ctl.fresh_show();
+        assert_eq!(r.ctl.discard_question(""), None, "a blank box");
+        r.ctl.edited("fresh");
+        assert_eq!(r.ctl.discard_question("fresh"), None, "fresh typing");
+        r.ctl.edited("");
+        reopened(&r, "my draft\nmore");
+        assert_eq!(r.ctl.discard_question("my draft\nmore").as_deref(), Some(PROMPT));
+        r.ctl.discard("my draft\nmore");
+        assert_eq!(r.ctl.compose().line(), Some(DISCARDED));
+        assert_eq!(r.ctl.discard_question(""), None, "the box holds nothing now");
+    }
+
+    /// Restore draft with text in the box while a discard waits does as it always did (the editor isn't empty): the
+    /// discard keeps waiting, out of the list.
+    #[test]
+    fn restore_with_text_in_the_box_leaves_the_discard_waiting() {
+        let r = rig();
+        r.ctl.fresh_show();
+        reopened(&r, "my draft");
+        discarded(&r, "my draft");
+        r.ctl.edited("new");
+        assert!(!r.ctl.restore("new"));
+        assert_eq!((r.ctl.take_load(), r.ctl.compose().text.as_str()), (None, "new"), "the typing stays");
+        assert_eq!(line(&r.ctl), (Some("Editor isn't empty · clear it to restore".into()), true));
+        assert!(!none_waits(&r.ctl), "the discard keeps waiting");
+        assert!(parked(&r.st).is_some());
+        assert!(drafts(&r.st).is_empty(), "out of the list");
+        past_the_wait(&r);
+        assert_eq!(on_disk(&r.st), 0, "the wait over, gone");
+    }
+
+    /// Undo puts the draft back in the box with its screenshot and picture, Discard applying again; nothing is parked or
+    /// deleted.
+    #[test]
+    fn undo_puts_it_back_with_its_pictures() {
+        let r = rig();
+        r.ctl.fresh_show();
+        let png = screenshot_png();
+        seed(&r.st, "my draft", Some(&png), &[pasted()], 0);
+        assert!(r.ctl.restore(""));
+        r.ctl.take_load();
+        assert!(r.ctl.compose().shot.is_some() && r.ctl.compose().pictures.len() == 1, "the draft's screenshot and picture");
+        discarded(&r, "my draft");
+        assert!(r.ctl.compose().shot.is_none() && r.ctl.compose().pictures.is_empty(), "they leave the box with it");
+        r.ctl.undo_line("");
+        assert_eq!(r.ctl.take_load().as_deref().map(str::trim), Some("my draft"));
+        assert!(r.ctl.compose().shot.is_some(), "the screenshot");
+        assert_eq!(r.ctl.compose().pictures, [pasted()]);
+        assert!(r.ctl.discard_shown(), "Discard applies again");
+        assert_eq!((parked(&r.st), on_disk(&r.st)), (None, 0), "in the box, not the list");
+        assert_eq!((line(&r.ctl), r.ctl.compose().line_button()), ((None, false), None));
+        past_the_wait(&r);
+        assert_eq!(r.ctl.compose().text.trim(), "my draft", "nothing commits");
+        assert_eq!(on_disk(&r.st), 0);
+    }
+
+    /// Undo with something typed in the box since: the typing stays, and the draft is a row in the list again.
+    #[test]
+    fn undo_after_typing_returns_it_as_a_row() {
+        let r = rig();
+        r.ctl.fresh_show();
+        reopened(&r, "my draft");
+        discarded(&r, "my draft");
+        r.ctl.edited("new");
+        r.ctl.undo_line("new");
+        assert_eq!((r.ctl.take_load(), r.ctl.compose().text.as_str()), (None, "new"));
+        assert_eq!(drafts(&r.st), ["my draft"]);
+        assert!(r.ctl.compose().can_restore_new_note(), "Restore draft has it");
+        assert_eq!(parked(&r.st), None);
+        assert!(!r.ctl.discard_shown(), "the typing is fresh");
+        assert_eq!(r.ctl.compose().line_button(), None);
+        past_the_wait(&r);
+        assert_eq!(drafts(&r.st), ["my draft"], "nothing commits");
+    }
+
+    /// Restore draft (⌥⌘Z, ↺, the menu) while a discard waits is its Undo: the discarded draft comes back, not the
+    /// newest in the list, and its line goes.
+    #[test]
+    fn restore_in_the_wait_is_undo() {
+        let r = rig();
+        r.ctl.fresh_show();
+        seed(&r.st, "older", None, &[], 60);
+        reopened(&r, "my draft");
+        discarded(&r, "my draft");
+        assert_eq!(drafts(&r.st), ["older"]);
+        assert!(r.ctl.restore(""));
+        assert_eq!(r.ctl.take_load().as_deref().map(str::trim), Some("my draft"));
+        assert_eq!(drafts(&r.st), ["older"], "still listed");
+        assert_eq!((line(&r.ctl), r.ctl.compose().line_button()), ((None, false), None), "no line");
+        assert!(none_waits(&r.ctl));
+        assert_eq!(parked(&r.st), None);
+        assert!(r.ctl.discard_shown());
+    }
+
+    /// The panel hiding deletes the discarded draft at once, as quitting does.
+    #[test]
+    fn hiding_commits_and_quitting_commits() {
+        let r = rig();
+        r.ctl.fresh_show();
+        reopened(&r, "my draft");
+        discarded(&r, "my draft");
+        r.ctl.hidden("");
+        assert_eq!(on_disk(&r.st), 0, "at once");
+        assert_eq!(parked(&r.st), None);
+        assert!(drafts(&r.st).is_empty());
+        r.ctl.fresh_show();
+        assert_eq!((line(&r.ctl), r.ctl.compose().line_button()), ((None, false), None), "no Undo at the next show");
+        reopened(&r, "another draft");
+        discarded(&r, "another draft");
+        assert_eq!(r.ctl.flush_drafts(""), 0, "Quit's");
+        assert_eq!(on_disk(&r.st), 0);
+        assert_eq!(parked(&r.st), None);
+        assert_eq!(r.ctl.compose().line_action(), "");
+    }
+
+    /// A second discard deletes the first at once; the second waits, out of the list.
+    #[test]
+    fn a_second_discard_commits_the_first() {
+        let r = rig();
+        r.ctl.fresh_show();
+        let first = seed(&r.st, "first draft", None, &[], 60);
+        let second = seed(&r.st, "second draft", None, &[], 0);
+        reopened_by_id(&r, first);
+        discarded(&r, "first draft");
+        reopened_by_id(&r, second);
+        discarded(&r, "second draft");
+        let disk = r.st.drafts.list().unwrap();
+        let texts: Vec<&str> = disk.iter().map(|d| d.text.trim()).collect();
+        assert_eq!(texts, ["second draft"], "the first is gone, the second waits");
+        assert_eq!(parked(&r.st), Some(disk[0].id.to_string()), "the second's entry is the one parked");
+        assert!(drafts(&r.st).is_empty(), "the second is out of the list while it waits");
+        assert!(!r.ctl.compose().has_drafts, "none listed: ↺ shows for the Undo alone");
+        assert_eq!(r.ctl.compose().line(), Some("Discarded \"second draft\""));
+        r.ctl.undo_line("");
+        assert_eq!(r.ctl.take_load().as_deref().map(str::trim), Some("second draft"), "Undo brings back the second");
+        assert_eq!(on_disk(&r.st), 0);
+    }
+
+    /// The park never prunes, and its commit takes only the discarded draft: at the drafts limit, the other drafts stay,
+    /// after the wait and after a hide that keeps new typing too (the commit lands before the hide keeps it). (The
+    /// Slint app's test also has a note edited on top: 2b's.)
+    #[test]
+    fn discard_leaves_other_drafts_alone() {
+        let keep = |st: &AppState, n: usize| st.set_settings(Settings { drafts_keep: n, ..st.settings.get() });
+        let r = rig();
+        r.ctl.fresh_show();
+        seed(&r.st, "one", None, &[], 120);
+        seed(&r.st, "two", None, &[], 60);
+        reopened(&r, "my draft");
+        keep(&r.st, 2);
+        discarded(&r, "my draft");
+        assert_eq!(drafts(&r.st), ["two", "one"], "the park pruned none");
+        past_the_wait(&r);
+        assert_eq!(drafts(&r.st), ["two", "one"], "the commit took only the discarded draft");
+        // The hide: typed text and the two others fill the limit; the parked entry, gone first, never counts.
+        let r = rig();
+        r.ctl.fresh_show();
+        seed(&r.st, "one", None, &[], 120);
+        seed(&r.st, "two", None, &[], 60);
+        reopened(&r, "my draft");
+        keep(&r.st, 3);
+        discarded(&r, "my draft");
+        r.ctl.edited("something new");
+        r.ctl.hidden("something new");
+        assert_eq!(drafts(&r.st), ["something new", "two", "one"]);
+        assert_eq!(on_disk(&r.st), 3);
+    }
+
+    /// The drafts folder refusing a second discard's park: the discard waiting before it still waits, out of the list,
+    /// and its Undo still brings it back.
+    #[test]
+    fn a_refused_park_leaves_the_earlier_discard_waiting() {
+        let r = rig();
+        r.ctl.fresh_show();
+        let first = seed(&r.st, "first draft", None, &[], 60);
+        let second = seed(&r.st, "second draft", None, &[], 0);
+        reopened_by_id(&r, first);
+        discarded(&r, "first draft");
+        let waiting = r.st.drafts.parked().expect("the first parked");
+        reopened_by_id(&r, second);
+        r.st.refuse_drafts();
+        r.ctl.discard("second draft");
+        assert_eq!((r.ctl.take_load(), r.ctl.compose().text.trim()), (None, "second draft"), "the box keeps it");
+        assert!(line(&r.ctl).1, "the refusal's line");
+        let still = matches!(r.ctl.compose().waiting_trash().map(|t| &t.what), Some(Pending::Draft { id }) if *id == waiting);
+        assert!(still, "the first still waits");
+        assert_eq!(r.st.drafts.parked(), Some(waiting));
+        r.st.allow_drafts();
+        assert_eq!(on_disk(&r.st), 1, "the first, on disk");
+        assert!(drafts(&r.st).is_empty(), "and out of the list");
+        r.ctl.undo_line("second draft");
+        assert_eq!(drafts(&r.st), ["first draft"], "a row again: the box holds the second");
+        assert_eq!((r.ctl.take_load(), r.ctl.compose().text.trim()), (None, "second draft"));
+    }
+
+    /// Typing just before a discard (its autosave still pending) leaves no current draft behind once the draft writer
+    /// is done, and no draft at all once the wait is over.
+    #[test]
+    fn typing_just_before_a_discard_leaves_no_current_draft() {
+        let r = rig();
+        r.st.draft_writer.start(&r.st); // writes off this thread, as in the app
+        r.ctl.fresh_show();
+        reopened(&r, "my draft");
+        r.ctl.edited("my draftx");
+        assert!(r.ctl.compose().needs_tick(), "its autosave is pending");
+        discarded(&r, "my draftx");
+        assert!(r.st.draft_writer.flush(Duration::from_secs(5)));
+        let current = current_draft(&r.st).unwrap_or_default();
+        assert!(!current.contains("my draft"), "no current draft: {current:?}");
+        past_the_wait(&r);
+        assert!(r.st.draft_writer.flush(Duration::from_secs(5)));
+        assert_eq!(r.st.drafts.count().unwrap(), 0);
+    }
+
+    /// The drafts folder refusing the park: the box keeps the draft, the line says so in red, and nothing waits.
+    #[test]
+    fn a_refused_park_keeps_the_draft() {
+        let r = rig();
+        r.ctl.fresh_show();
+        reopened(&r, "my draft");
+        r.st.refuse_drafts();
+        r.ctl.discard("my draft");
+        assert_eq!((r.ctl.take_load(), r.ctl.compose().text.as_str()), (None, "my draft"));
+        assert_eq!(line(&r.ctl), (Some(DRAFT_BLOCKED.into()), true));
+        assert_eq!(r.ctl.compose().line_button(), None);
+        assert!(none_waits(&r.ctl));
+        assert_eq!(parked(&r.st), None);
+        assert!(r.ctl.discard_shown(), "still the draft, to discard once the folder takes it");
+        r.st.allow_drafts();
     }
 }

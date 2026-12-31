@@ -17,7 +17,7 @@ use super::room::{FOOTER_H, PAD, PAD_TOP};
 use super::view::PanelView;
 use super::PANEL_W;
 use crate::fonts::Fonts;
-use crate::keys::{self, NewNote, OpenBrowse, OpenRecent, OpenSettings, RestoreDraft, ToggleAutoShot};
+use crate::keys::{self, Discard, NewNote, OpenBrowse, OpenRecent, OpenSettings, RestoreDraft, ToggleAutoShot};
 use crate::settings::SettingsGlobal;
 use crate::theme::{color, ThemeGlobal, RADIUS_PX};
 use crate::Named;
@@ -37,7 +37,8 @@ const MENU_SEPARATOR_H: f32 = 11.0;
 const MENU_PAD_Y: f32 = 10.0;
 
 /// What the last frame measured of the footer, in the window: the line's slot (between the left buttons and Close),
-/// the line, whether the line is cut, the line's button, and ⋯. A change of the slot or the cut draws again.
+/// the line, whether the line is cut, the line's button, ⋯, and the trash button while it shows. A change of the slot
+/// or the cut draws again.
 #[derive(Default)]
 pub struct Measured {
     pub slot: Cell<Option<Bounds<Pixels>>>,
@@ -45,6 +46,7 @@ pub struct Measured {
     pub cut: Cell<bool>,
     pub button: Cell<Option<Bounds<Pixels>>>,
     pub more: Cell<Option<Bounds<Pixels>>>,
+    pub trash: Cell<Option<Bounds<Pixels>>>,
 }
 
 /// A canvas the size of what it is in, that keeps its bounds in `cell` as each frame lays it out.
@@ -66,8 +68,9 @@ pub fn menu_at(items: &[Item], button: Bounds<Pixels>, room_above: Pixels) -> Po
 
 /// The ⋯ menu's rows, as the Slint app's `OverflowMenu` has them, with `keys::label`'s keys (`mac`: as the Mac writes
 /// them). Recent and Browse are off (call 1); Restore is on while a new note's draft can come back (call 2).
-/// Auto-screenshot is the Mac's alone. Task 12 adds the last row, by `top`.
-pub fn menu_items(c: &Compose, _top: Top, mac: bool) -> Vec<Item> {
+/// Auto-screenshot is the Mac's alone. Discard Draft is last, while discard applies with `top` on top
+/// (`route::discard_shown`).
+pub fn menu_items(c: &Compose, top: Top, mac: bool) -> Vec<Item> {
     let row = |name: &str, key: &str| format!("{name} {}", keys::label_for(key, mac));
     let mut items = vec![
         Item::row(row("Recent notes", "alt-up"), OpenRecent).enabled(false),
@@ -81,6 +84,10 @@ pub fn menu_items(c: &Compose, _top: Top, mac: bool) -> Vec<Item> {
     items.push(Item::Separator);
     items.push(Item::row(row("Browse notes", "cmd-shift-b"), OpenBrowse).enabled(false));
     items.push(Item::row(row("Settings…", "cmd-,"), OpenSettings));
+    if route::discard_shown(top, c.discardable()) {
+        items.push(Item::Separator);
+        items.push(Item::row(row("Discard Draft", "cmd-shift-backspace"), Discard));
+    }
     items
 }
 
@@ -94,6 +101,7 @@ pub fn footer(view: &PanelView, cx: &mut Context<PanelView>) -> impl IntoElement
     let mac = cfg!(target_os = "macos");
     let tip = |name: &str, key: &str| format!("{name} {}", keys::label(key));
     let mut row = div().flex_none().h(px(FOOTER_H as f32)).pt(px(GAP)).flex().gap(px(GAP));
+    let more = m.clone();
     // Call 1: Search, Recent and Browse are drawn, dimmed, and do nothing.
     row = row
         .child(icon_button("search", "Search", tip("Search", "cmd-f"), SEARCH, &k).opacity(0.4))
@@ -104,9 +112,21 @@ pub fn footer(view: &PanelView, cx: &mut Context<PanelView>) -> impl IntoElement
                 .relative()
                 .hover(|s| s.bg(color(k.hover)))
                 .on_click(cx.listener(|v, _, window, cx| v.open_menu(window, cx)))
-                .child(keep_bounds(move |b| m.more.set(Some(b)))),
+                .child(keep_bounds(move |b| more.more.set(Some(b)))),
         );
-    // Task 12: the trash button. Task 13 makes the camera act.
+    // Red, while discard applies: it asks first (`PanelView::ask_discard`), and the prompt opens over it.
+    m.trash.set(None);
+    if ctl.discard_shown() {
+        let t = m.clone();
+        row = row.child(
+            inked_icon_button("trash", "Discard draft", tip("Discard draft", "cmd-shift-backspace"), TRASH, k.error)
+                .relative()
+                .hover(|s| s.bg(color(k.hover)))
+                .on_click(cx.listener(|v, _, window, cx| v.ask_discard(window, cx)))
+                .child(keep_bounds(move |b| t.trash.set(Some(b)))),
+        );
+    }
+    // Task 13 makes the camera act.
     if mac {
         row = row.child(
             icon_button("camera", "Attach screenshot", tip("Attach screenshot", "cmd-shift-s"), CAMERA, &k)
@@ -234,7 +254,7 @@ fn line_slot(view: &PanelView, c: &Compose, k: &Tokens, cx: &mut Context<PanelVi
                     .active(|s| s.bg(color(k.pressed)))
                     .text_size(px(LINE_PX))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .on_click(cx.listener(|v, _, _, cx| v.line_button(cx)))
+                    .on_click(cx.listener(|v, _, window, cx| v.line_button(window, cx)))
                     .child(action.label())
                     .child(keep_bounds(move |b| at.button.set(Some(b)))),
             );
@@ -339,6 +359,7 @@ const BROWSE: &[u8] = include_bytes!("../../../notrino/ui/icons/browse.svg");
 const CAMERA: &[u8] = include_bytes!("../../../notrino/ui/icons/camera.svg");
 const PICTURE: &[u8] = include_bytes!("../../../notrino/ui/icons/picture.svg");
 const UNDO: &[u8] = include_bytes!("../../../notrino/ui/icons/undo.svg");
+const TRASH: &[u8] = include_bytes!("../../../notrino/ui/icons/trash.svg");
 
 /// A footer button, empty: a screen reader's `name` for it, its `tip`. A press keeps the keyboard where it is (the card
 /// sees to that).
@@ -361,7 +382,12 @@ fn button(id: &'static str, name: impl Into<SharedString>, tip: impl Into<Shared
 /// A button with an icon (the Slint app's icons, in the text's color), a little below the middle as the Slint app
 /// draws it.
 fn icon_button(id: &'static str, name: &str, tip: String, icon: &'static [u8], k: &Tokens) -> Stateful<Div> {
-    button(id, name.to_string(), tip).pt(px(2.5)).child(svg().data(icon).size(px(ICON)).text_color(color(k.fg)))
+    inked_icon_button(id, name, tip, icon, k.fg)
+}
+
+/// `icon_button`, its icon in `ink`.
+fn inked_icon_button(id: &'static str, name: &str, tip: String, icon: &'static [u8], ink: Rgba) -> Stateful<Div> {
+    button(id, name.to_string(), tip).pt(px(2.5)).child(svg().data(icon).size(px(ICON)).text_color(color(ink)))
 }
 
 fn text_button(id: &'static str, name: &str, tip: impl Into<SharedString>, text: impl Into<SharedString>, k: &Tokens) -> Stateful<Div> {

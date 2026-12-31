@@ -1,5 +1,5 @@
 //! The panel's actions and the keys bound to them, and how a key is written in the app.
-use gpui::{actions, App, KeyBinding, Keystroke, OperatingSystem};
+use gpui::{actions, App, KeyBinding, Keystroke, NoAction, OperatingSystem};
 
 actions!(
     panel,
@@ -7,7 +7,7 @@ actions!(
         QuitApp, Save, RowStart, RowEnd, SelectRowStart, SelectRowEnd, DeleteToRowStart, ItemIndent, ItemOutdent, Bold,
         Italic, NoKey, IgnoreSpelling, ToggleSpelling, AttachPicture, NewNote, OpenSettings, OpenBrowse, OpenSearch,
         OpenRecent, SwitchMode, RestoreDraft, ToggleFormatBar, OpenMenu, LineButton, ToggleAutoShot, PopupUp, PopupDown,
-        PopupAccept, PopupClose
+        PopupAccept, PopupClose, Discard, ConfirmYes, ConfirmNo
     ]
 );
 
@@ -17,14 +17,17 @@ pub const PANEL: &str = "NotrinoPanel";
 /// The key context the card adds while the `#` or `[[` popup is open and nothing is composing: then it has these keys.
 pub const POPUP: &str = "NotrinoPopup";
 
+/// The key context of the prompt a discard asks first, while it has the keyboard: then only its keys act.
+pub const CONFIRM: &str = "NotrinoConfirm";
+
 /// The key context of gpui-component's fields.
 const FIELD: &str = "Input";
 
-/// The panel's keys, its editor's and its popup's, bound once, after `gpui_component::init`. The field's own ⌘↩ inserts
-/// nothing and lets the key go on: then this one saves. Esc is no binding of the card's: the card hears it as a key
-/// (`PanelView::key_down`), which tells a held key from a new press. The field's own Escape goes first, and lets the key
-/// go on when it has nothing to do. ⌘F is the field's search too: bound in the field's context as well, after the
-/// library's, so the panel's wins.
+/// The panel's keys, its editor's, its popup's and its prompt's, bound once, after `gpui_component::init`. The field's
+/// own ⌘↩ inserts nothing and lets the key go on: then this one saves. Esc is no binding of the card's: the card hears
+/// it as a key (`PanelView::key_down`), which tells a held key from a new press. The field's own Escape goes first, and
+/// lets the key go on when it has nothing to do. ⌘F is the field's search too: bound in the field's context as well,
+/// after the library's, so the panel's wins.
 pub fn bind_panel(cx: &mut App) {
     // GPUI's bindings take no "secondary".
     let k = |mac: &'static str, other: &'static str| if cfg!(target_os = "macos") { mac } else { other };
@@ -38,10 +41,20 @@ pub fn bind_panel(cx: &mut App) {
         KeyBinding::new("alt-up", OpenRecent, Some(PANEL)),
         KeyBinding::new(k("cmd-e", "ctrl-e"), SwitchMode, Some(PANEL)),
         KeyBinding::new(k("alt-cmd-z", "ctrl-alt-z"), RestoreDraft, Some(PANEL)),
+        KeyBinding::new(k("shift-cmd-backspace", "ctrl-shift-backspace"), Discard, Some(PANEL)),
     ]);
     bind_editor(cx);
     cx.bind_keys([KeyBinding::new(k("cmd-f", "ctrl-f"), OpenSearch, Some(FIELD))]);
     bind_popup(cx);
+    // The prompt's, as the Slint app's: Return says yes, Esc no, and ⌘Q still quits. No other key does anything: Tab
+    // would hand the keyboard to the editor (the window's root binds it).
+    cx.bind_keys([
+        KeyBinding::new("enter", ConfirmYes, Some(CONFIRM)),
+        KeyBinding::new("escape", ConfirmNo, Some(CONFIRM)),
+        KeyBinding::new(k("cmd-q", "ctrl-q"), QuitApp, Some(CONFIRM)),
+        KeyBinding::new("tab", NoAction, Some(CONFIRM)),
+        KeyBinding::new("shift-tab", NoAction, Some(CONFIRM)),
+    ]);
 }
 
 /// The popup's keys, as the Slint app's: ↑ and ↓ move its selection and ↩ picks, also with ⌥ or ⇧ held; ⇥ picks, and
