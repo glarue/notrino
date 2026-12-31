@@ -17,6 +17,7 @@ use notrino_app::panel::textkeys::{indent_item, row_span};
 
 use super::frames;
 use super::intake::PasteHook;
+use super::links;
 use super::menu;
 use super::spelling::{self, Hook, Speller};
 use super::styling::{self, Styler};
@@ -83,6 +84,8 @@ pub struct Editor {
     paste: Option<PasteHook>,
     /// Whether the menu's "Attach Picture…" is on.
     can_attach: Rc<dyn Fn() -> bool>,
+    /// Picked and loaded links show as pills (`links::PILLS`).
+    pills: bool,
     /// What `content_h` answers, whatever the text.
     #[cfg(test)]
     pub(super) pinned_h: Option<f32>,
@@ -141,6 +144,7 @@ impl Editor {
             height: px((FONT_PX * LINE_HEIGHT).round() + 2. * INSET_Y),
             paste: None,
             can_attach: Rc::new(|| false),
+            pills: links::PILLS,
             #[cfg(test)]
             pinned_h: None,
             _subscriptions,
@@ -292,13 +296,14 @@ impl Editor {
         self.load("", window, cx);
     }
 
-    /// `text`, with the caret at its end and nothing to undo.
+    /// `text`, with the caret at its end and nothing to undo. Its links show as pills (`links::content`).
     pub fn load(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let end = text.len();
         self.held_undo = None;
         self.speller.start_over();
+        let content = if self.pills { links::content(text) } else { text.into() };
         self.field.update(cx, |f, cx| {
-            f.set_value(text.to_string(), window, cx);
+            f.set_value(content, window, cx);
             f.set_selected_range(end..end, cx);
         });
         self.reveal_caret(cx);
@@ -329,6 +334,39 @@ impl Editor {
             end_undo_step(f, cx);
         });
         // `Edited` follows. Looked at here, `text` is right even if a mark comes in this same update.
+        self.look(window, cx);
+        true
+    }
+
+    /// A link picked: `markdown` in place of `range`, shown as a pill with `label`; with pills off, or one the
+    /// library won't take, as text. The text is the Markdown all the same. One undo step, the caret after it. False,
+    /// and nothing done, while composing.
+    pub fn insert_link(
+        &mut self,
+        range: Range<usize>,
+        markdown: &str,
+        label: &str,
+        target: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.field_composes(cx) {
+            return false;
+        }
+        if !self.pills {
+            return self.replace(range, markdown, window, cx);
+        }
+        let token = links::token(markdown, label, target);
+        let made = self.field.update(cx, |f, cx| {
+            end_undo_step(f, cx);
+            let made = f.replace_range_with_token(range.clone(), token, window, cx);
+            end_undo_step(f, cx);
+            made
+        });
+        if let Err(e) = made {
+            log::warn!("editor: a link went in as text, not as a pill: {e}");
+            return self.replace(range, markdown, window, cx);
+        }
         self.look(window, cx);
         true
     }
@@ -440,6 +478,12 @@ impl Editor {
     #[cfg(test)]
     pub(super) fn styler(&self) -> &Styler {
         &self.styler
+    }
+
+    /// Pills on or off, as `links::PILLS` would set them.
+    #[cfg(test)]
+    pub(super) fn set_pills(&mut self, on: bool) {
+        self.pills = on;
     }
 
     /// The field itself, for what is drawn in it and for focus. Its value holds what is being composed: read `text`.
@@ -703,6 +747,7 @@ impl Render for Editor {
                             None => menu,
                         })
                         .when_some(self.paste.clone(), |field, paste| field.on_paste(move |item, _, _| paste(item)))
+                        .token(|token, _, cx| links::pill(token, cx))
                         .font_family(cx.global::<Fonts>().ui.clone())
                         .text_size(px(FONT_PX))
                         .line_height(relative(LINE_HEIGHT)),
@@ -894,7 +939,20 @@ mod tests {
         fn caret_at(&mut self) -> Point<Pixels> {
             self.get(|e, cx| e.caret_bounds(cx)).expect("the caret was drawn").center()
         }
+
+        /// The link `[[gc` picks, in place of `range`, as the picker puts it in.
+        fn link(&mut self, range: Range<usize>) -> bool {
+            self.with(|e, window, cx| e.insert_link(range, GC_LINK, "GC windows", GC_TARGET, window, cx))
+        }
+
+        /// The field's pills: where each is, and its label.
+        fn pills(&mut self) -> Vec<(Range<usize>, String)> {
+            self.field.read_with(self.cx, |f, _| f.tokens().iter().map(|s| (s.range(), s.token().label().to_string())).collect())
+        }
     }
+
+    const GC_TARGET: &str = "../../../2026/11/2026-11-05/0942-gc-windows.md";
+    const GC_LINK: &str = "[GC windows](../../../2026/11/2026-11-05/0942-gc-windows.md)";
 
     // --- text an input method is composing
 
@@ -1656,6 +1714,115 @@ mod tests {
         assert!(!r.get(|e, cx| e.on_last_row(cx)));
         r.undo();
         assert_eq!(r.text(), text);
+    }
+
+    // --- link pills (`links`)
+
+    #[gpui::test]
+    fn a_picked_link_shows_its_label_and_the_text_is_the_same_markdown(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("see [[gc", 8..8);
+        assert!(r.link(4..8));
+        let text = format!("see {GC_LINK}");
+        assert_eq!(r.text(), text);
+        assert_eq!(r.pills(), [(4..text.len(), "GC windows".to_string())]);
+    }
+
+    #[gpui::test]
+    fn backspace_after_a_pill_removes_the_whole_link_and_undo_brings_it_back_as_a_pill(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("see [[gc", 8..8);
+        r.link(4..8);
+        let text = format!("see {GC_LINK}");
+        assert_eq!(r.caret(), text.len());
+        press(r.cx, "backspace");
+        assert_eq!((r.text().as_str(), r.pills()), ("see ", vec![]));
+        r.undo();
+        assert_eq!((r.text(), r.pills()), (text, vec![(4..4 + GC_LINK.len(), "GC windows".to_string())]));
+        r.undo();
+        assert_eq!((r.text().as_str(), r.pills(), r.caret()), ("see [[gc", vec![], 8), "the pick was one step");
+    }
+
+    #[gpui::test]
+    fn a_selection_across_a_pill_copies_the_markdown(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("see [[gc", 8..8);
+        r.link(4..8);
+        r.typed(" now");
+        let text = r.text();
+        r.with(|e, _, cx| e.field().update(cx, |f, cx| f.set_selected_range(2..text.len() - 2, cx)));
+        press(r.cx, "secondary-c");
+        let clip = r.cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(clip.as_deref(), Some(&text[2..text.len() - 2]));
+        assert_eq!(clip.as_deref(), Some(format!("e {GC_LINK} n").as_str()));
+    }
+
+    #[gpui::test]
+    fn a_pill_is_never_made_while_composing(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("see [[gc", 8..8);
+        r.mark("に");
+        assert!(!r.link(4..8));
+        assert_eq!(r.pills(), []);
+        assert_eq!((r.text().as_str(), r.whole().as_str()), ("see [[gc", "see [[gcに"));
+    }
+
+    /// Bold over a pill writes its Markdown in the marks: the pill is text again, and ⌘Z brings it back.
+    #[gpui::test]
+    fn bold_across_a_pill_turns_it_back_into_text(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("see [[gc", 8..8);
+        r.link(4..8);
+        r.typed(" now");
+        let text = r.text();
+        r.with(|e, _, cx| e.field().update(cx, |f, cx| f.set_selected_range(2..text.len() - 2, cx)));
+        press(r.cx, "secondary-b");
+        let inner = &text[2..text.len() - 2];
+        assert_eq!((r.text(), r.selection()), (format!("se**{inner}**ow"), 4..4 + inner.len()));
+        assert_eq!(r.pills(), []);
+        r.undo();
+        assert_eq!((r.text(), r.pills()), (text, vec![(4..4 + GC_LINK.len(), "GC windows".to_string())]));
+        // A selection that reaches into it takes it whole.
+        r.start("see [[gc", 8..8);
+        r.link(4..8);
+        r.with(|e, _, cx| e.field().update(cx, |f, cx| f.set_selected_range(0..6, cx)));
+        r.act(Italic);
+        assert_eq!((r.text(), r.pills()), (format!("*see {GC_LINK}*"), vec![]));
+    }
+
+    /// The real text system wraps the paragraph; the pill is one unit in it. A space that ends a wrapped row ends where
+    /// the next row starts, so only its start is on its row.
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn a_pill_in_a_wrapping_paragraph_keeps_the_rows_whole(cx: &mut TestAppContext) {
+        let (before, after) = ("The quick brown fox jumps over ", " and the lazy dog runs home again");
+        let ts = std::sync::Arc::new(gpui_platform_apple::AppleTextSystem::new());
+        *cx = TestAppContext::build_with_text_system(gpui::TestDispatcher::new(0), None, ts);
+        let mut r = rig_wide(cx, px(200.));
+        let at = before.len();
+        r.start(&format!("{before}[[gc{after}"), at + 4..at + 4);
+        r.link(at..at + 4);
+        crate::testrig::next_frame(r.cx);
+        let (text, line, pill) = (r.text(), px(r.line()), at..at + GC_LINK.len());
+        assert_eq!(r.pills(), [(pill.clone(), "GC windows".to_string())]);
+        let rows = r.field.read_with(r.cx, |f, _| f.display_map().display_row_count());
+        assert!(rows >= 3, "the paragraph wraps: {rows} rows");
+        let shown = r.field.read_with(r.cx, |f, _| f.text_bounds()).expect("drawn");
+        let inside = |b: Bounds<Pixels>| {
+            b.left() >= shown.left() && b.right() <= shown.right() && b.top() >= shown.top() && b.bottom() <= shown.bottom()
+        };
+        let bounds = |r: &mut Rig, range: Range<usize>| r.field.read_with(r.cx, |f, _| f.range_to_bounds(&range)).expect("laid out");
+        for (i, c) in text.char_indices().filter(|(i, _)| !pill.contains(i)) {
+            let b = bounds(&mut r, i..i + c.len_utf8());
+            let ends_a_row = c == ' ' && b.size.height > line && inside(Bounds::new(b.origin, gpui::size(px(0.), line)));
+            assert!(inside(b) || ends_a_row, "{c:?} at {i}: {b:?}, outside {shown:?}");
+        }
+        assert_eq!(at, 31, "the pill's selector below");
+        let drawn = r.cx.debug_bounds("pill#31").expect("the pill was drawn");
+        assert!(inside(drawn), "the pill: {drawn:?}, outside {shown:?}");
+        assert!(drawn.size.height <= line, "one row tall: {drawn:?}");
+        assert_eq!(drawn.top(), bounds(&mut r, pill.start..pill.start).top(), "on the row its text starts on");
+        assert_eq!(bounds(&mut r, pill), drawn, "and its text takes no more than it");
     }
 
     // --- what the panel asks of it

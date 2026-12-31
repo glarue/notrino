@@ -332,6 +332,73 @@ pub fn link_markdown(pick: &Pick, from_dir: Option<&Path>) -> String {
     }
 }
 
+/// A link as the picker writes it (`link_markdown`), found in a text (`links_in`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkAt {
+    /// The whole `[label](target)`, in bytes of the text.
+    pub range: Range<usize>,
+    /// Its text, unescaped.
+    pub label: String,
+    /// Its destination as written, without the angle brackets around one with a space.
+    pub target: String,
+}
+
+/// Every `[label](target)` the picker writes (a relative `.md` path or a page key), outside code, in order. Only the
+/// picker's shape: its label escapes `\`, `[` and `]`, and its target has no title. Not an image (`![…](…)`), nor a
+/// link with code in it.
+pub fn links_in(text: &str) -> Vec<LinkAt> {
+    let code = notrino_core::md::code_ranges(text);
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = text[from..].find('[').map(|i| from + i) {
+        let escaped = text[..i].bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
+        let link = (!escaped && !text[..i].ends_with('!')).then(|| link_at(text, i)).flatten();
+        match link.filter(|l| !code.iter().any(|c| c.start < l.range.end && l.range.start < c.end)) {
+            Some(l) => {
+                from = l.range.end;
+                out.push(l);
+            }
+            None => from = i + 1,
+        }
+    }
+    out
+}
+
+/// The picker's link that starts at byte `i`, a `[`.
+fn link_at(text: &str, i: usize) -> Option<LinkAt> {
+    let mut label = String::new();
+    let mut chars = text[i + 1..].char_indices();
+    let close = loop {
+        match chars.next()? {
+            (_, '\\') => match chars.next()? {
+                (_, c @ ('\\' | '[' | ']')) => label.push(c),
+                _ => return None,
+            },
+            (at, ']') => break i + 1 + at,
+            (_, '[' | '\n') => return None,
+            (_, c) => label.push(c),
+        }
+    };
+    // After `](`, the target, in `<` `>` when it has a space or a parenthesis (`encode_dest`), then `)`.
+    let rest = text[close + 1..].strip_prefix('(')?;
+    let open = close + 2;
+    let (target, end) = match rest.strip_prefix('<') {
+        Some(inside) => {
+            let len = inside.find(['>', '<', '\n'])?;
+            inside[len..].starts_with(">)").then(|| (&inside[..len], open + len + 3))?
+        }
+        None => {
+            let len = rest.find(|c: char| matches!(c, ')' | '(' | '<' | '>') || c.is_whitespace())?;
+            rest[len..].starts_with(')').then(|| (&rest[..len], open + len + 1))?
+        }
+    };
+    let note = target.ends_with(".md") && !target.starts_with('/') && !target.contains("://");
+    if label.is_empty() || !(note || PageUri::parse(target).is_some()) {
+        return None;
+    }
+    Some(LinkAt { range: i..end, label, target: target.to_string() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -656,5 +723,36 @@ mod tests {
         assert_eq!(link_markdown(&p, Some(&dir("2026/11/2026-11-05"))), "[GC windows](0942-gc-windows.md)");
         assert_eq!(link_markdown(&p, Some(&dir("2025/01/2025-01-02"))), "[GC windows](../../../2026/11/2026-11-05/0942-gc-windows.md)");
         assert_eq!(link_markdown(&p, Some(&dir("Daily"))), "[GC windows](../2026/11/2026-11-05/0942-gc-windows.md)");
+    }
+
+    #[test]
+    fn links_in_finds_the_pickers_links_and_skips_code() {
+        let picked = "[GC windows](../../../2026/11/2026-11-05/0942-gc-windows.md)";
+        let page = "[#Work](notrino://tag/work)";
+        let spaced = link_markdown(&gc("2026/11/2026-11-05/0943-my note.md", "a [b] (c)"), None);
+        assert_eq!(spaced, r"[a \[b\] (c)](<../../../2026/11/2026-11-05/0943-my note.md>)");
+        let text = format!(
+            "see {picked} and {page}, `{picked}`\n```\n{page}\n```\n{spaced} [web](https://e.com) ![pic](p.md) [t](c.txt) \\{picked}"
+        );
+        let at = |link: &str| {
+            let start = text.find(link).unwrap();
+            start..start + link.len()
+        };
+        let found = links_in(&text);
+        assert_eq!(
+            found,
+            [
+                LinkAt { range: at(picked), label: "GC windows".into(), target: "../../../2026/11/2026-11-05/0942-gc-windows.md".into() },
+                LinkAt { range: at(page), label: "#Work".into(), target: "notrino://tag/work".into() },
+                LinkAt { range: at(&spaced), label: "a [b] (c)".into(), target: "../../../2026/11/2026-11-05/0943-my note.md".into() },
+            ]
+        );
+        // What a pick writes is one link, all of it.
+        for pick in [gc("2026/11/2026-11-05/0942-gc-windows.md", "GC windows"), Pick::Page { uri: PageUri::Day(day("2026-11-16")), label: "2026-11-16".into() }] {
+            let md = link_markdown(&pick, None);
+            let found = links_in(&md);
+            assert!(matches!(&found[..], [l] if l.range == (0..md.len())), "{md}: {found:?}");
+        }
+        assert_eq!(links_in("[](a.md) [a](b.md"), []);
     }
 }

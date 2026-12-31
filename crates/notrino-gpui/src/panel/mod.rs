@@ -9,6 +9,7 @@ pub mod footer;
 pub mod frames;
 pub mod host;
 pub mod intake;
+pub mod links;
 pub mod menu;
 pub mod ops;
 pub mod popup;

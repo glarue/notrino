@@ -3263,6 +3263,50 @@ pub(crate) mod tests {
         assert_eq!(field_text(cx), "#work");
     }
 
+    /// The field's pills: where each is, and its label.
+    fn pills(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Vec<(std::ops::Range<usize>, String)> {
+        let f = field(view, cx);
+        f.read_with(cx, |f, _| f.tokens().iter().map(|s| (s.range(), s.token().label().to_string())).collect())
+    }
+
+    /// The draft's text is what was saved: the pills come back with it.
+    #[gpui::test]
+    fn a_restored_draft_shows_its_links_as_pills(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        let page_link = "[#Work](notrino://tag/work)";
+        let text = format!("see {GC_LINK} and {page_link}\n`{GC_LINK}`");
+        seed_draft(&state(&view, cx), &text);
+        show(&view, cx);
+        keys(cx, "secondary-z");
+        assert_eq!(field_text(cx), text);
+        let page = text.find(page_link).unwrap();
+        let shown = [(4..4 + GC_LINK.len(), "GC windows".to_string()), (page..page + page_link.len(), "#Work".to_string())];
+        assert_eq!(pills(&view, cx), shown, "not the one in code");
+    }
+
+    /// Pills off (`links::PILLS`): a pick and a restore leave the Markdown as text, and nothing else changes.
+    #[gpui::test]
+    fn with_pills_off_the_picker_leaves_raw_text(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        on_the_16th(&view, cx);
+        note_at(&state(&view, cx), "GC windows", GC);
+        show(&view, cx);
+        type_text(cx, "see [[gc");
+        keys(cx, "enter");
+        assert_eq!(pills(&view, cx), [(4..4 + GC_LINK.len(), "GC windows".to_string())], "on, it is a pill");
+        let editor = view.read_with(cx, |v, _| v.editor.clone());
+        cx.update(|_, cx| editor.update(cx, |e, _| e.set_pills(false)));
+        type_text(cx, " [[gc");
+        keys(cx, "enter");
+        let text = format!("see {GC_LINK} {GC_LINK}");
+        assert_eq!((field_text(cx), caret(&view, cx)), (text.clone(), text.len()));
+        assert_eq!(pills(&view, cx).len(), 1, "the second pick is text");
+        keys(cx, "secondary-z");
+        assert_eq!(field_text(cx), format!("see {GC_LINK} [[gc"), "one undo step, as with pills");
+        cx.update(|window, cx| editor.update(cx, |e, cx| e.load(&text, window, cx)));
+        assert_eq!((field_text(cx), pills(&view, cx)), (text, vec![]));
+    }
+
     /// A press outside the popup closes it and goes no further: on × here (the Slint app's test pressed ⋯, whose system
     /// menu a test can't show), and on the card's edge. Typing opens it again; with it closed, × closes the panel.
     #[gpui::test]

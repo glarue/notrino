@@ -143,7 +143,7 @@ impl CaretPopup {
         if e.is_composing() {
             return false;
         }
-        let (text, caret) = (e.text(cx), e.caret(cx));
+        let (text, caret, links) = (e.text(cx), e.caret(cx), self.popup.mode() == Mode::Link);
         let accepted = self.popup.accept(COMPOSE, &text, caret, i, linkpick::note_dir(None).as_deref());
         if !self.popup.is_open() {
             self.closed(room, cx);
@@ -151,7 +151,12 @@ impl CaretPopup {
         match accepted {
             Accepted::Edit { range, insert } => {
                 self.hush(cx);
-                self.editor.update(cx, |e, cx| e.replace(range, &insert, window, cx));
+                // A link shows as a pill (`Editor::insert_link`); one `links_in` doesn't read whole stays text.
+                let link = links.then(|| linkpick::links_in(&insert)).into_iter().flatten().find(|l| l.range == (0..insert.len()));
+                self.editor.update(cx, |e, cx| match link {
+                    Some(l) => e.insert_link(range, &insert, &l.label, &l.target, window, cx),
+                    None => e.replace(range, &insert, window, cx),
+                });
                 true
             }
             Accepted::NotOurs => false,
