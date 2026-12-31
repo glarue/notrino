@@ -755,4 +755,30 @@ mod tests {
         }
         assert_eq!(links_in("[](a.md) [a](b.md"), []);
     }
+
+    #[test]
+    fn links_in_reads_every_target_the_picker_writes_and_no_indented_code() {
+        let page = |uri: PageUri, label: &str| link_markdown(&Pick::Page { uri, label: label.into() }, None);
+        let hash = link_markdown(&gc("2026/11/2026-11-05/0944-c#.md", "C sharp"), None);
+        let percent = link_markdown(&gc("2026/11/2026-11-05/0945-100%.md", "All of it"), None);
+        let app = page(PageUri::App("app:my app".into()), "My App");
+        let project = page(PageUri::Project("garden".into()), "Garden");
+        assert_eq!(hash, "[C sharp](../../../2026/11/2026-11-05/0944-c%23.md)");
+        assert_eq!(percent, "[All of it](../../../2026/11/2026-11-05/0945-100%25.md)");
+        assert_eq!((app.as_str(), project.as_str()), ("[My App](notrino://app/app%3Amy%20app)", "[Garden](notrino://project/garden)"));
+        let text = format!("{hash} {percent}\n{app} {project}\n\n    [code](a.md)\n\nafter \\\\[x](b.md) \\[y](c.md)");
+        let all = links_in(&text);
+        let found: Vec<(&str, &str, &str)> = all.iter().map(|l| (&text[l.range.clone()], l.label.as_str(), l.target.as_str())).collect();
+        assert_eq!(
+            found,
+            [
+                (hash.as_str(), "C sharp", "../../../2026/11/2026-11-05/0944-c%23.md"),
+                (percent.as_str(), "All of it", "../../../2026/11/2026-11-05/0945-100%25.md"),
+                (app.as_str(), "My App", "notrino://app/app%3Amy%20app"),
+                (project.as_str(), "Garden", "notrino://project/garden"),
+                ("[x](b.md)", "x", "b.md"),
+            ],
+            "not the indented code, nor the escaped bracket; an escaped backslash leaves the link"
+        );
+    }
 }

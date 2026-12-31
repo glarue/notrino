@@ -16,6 +16,7 @@ use notrino_app::sizer::Claim;
 
 use super::compose_ctl::ComposeCtl;
 use super::editor::Editor;
+use super::links;
 use super::room::Room;
 use super::view::PanelView;
 use super::PANEL_W;
@@ -143,7 +144,7 @@ impl CaretPopup {
         if e.is_composing() {
             return false;
         }
-        let (text, caret, links) = (e.text(cx), e.caret(cx), self.popup.mode() == Mode::Link);
+        let (text, caret, a_link) = (e.text(cx), e.caret(cx), self.popup.mode() == Mode::Link);
         let accepted = self.popup.accept(COMPOSE, &text, caret, i, linkpick::note_dir(None).as_deref());
         if !self.popup.is_open() {
             self.closed(room, cx);
@@ -151,8 +152,8 @@ impl CaretPopup {
         match accepted {
             Accepted::Edit { range, insert } => {
                 self.hush(cx);
-                // A link shows as a pill (`Editor::insert_link`); one `links_in` doesn't read whole stays text.
-                let link = links.then(|| linkpick::links_in(&insert)).into_iter().flatten().find(|l| l.range == (0..insert.len()));
+                // A link shows as a pill (`Editor::insert_link`) where a load would show one.
+                let link = a_link.then(|| links::picked(&text, range.clone(), &insert)).flatten();
                 self.editor.update(cx, |e, cx| match link {
                     Some(l) => e.insert_link(range, &insert, &l.label, &l.target, window, cx),
                     None => e.replace(range, &insert, window, cx),

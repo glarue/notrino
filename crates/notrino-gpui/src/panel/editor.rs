@@ -1750,6 +1750,7 @@ mod tests {
         r.link(4..8);
         r.typed(" now");
         let text = r.text();
+        assert_eq!(r.pills().len(), 1, "a pill to copy across");
         r.with(|e, _, cx| e.field().update(cx, |f, cx| f.set_selected_range(2..text.len() - 2, cx)));
         press(r.cx, "secondary-c");
         let clip = r.cx.read_from_clipboard().and_then(|c| c.text());
@@ -1765,6 +1766,35 @@ mod tests {
         assert!(!r.link(4..8));
         assert_eq!(r.pills(), []);
         assert_eq!((r.text().as_str(), r.whole().as_str()), ("see [[gc", "see [[gcに"));
+    }
+
+    /// What an input method composes beside a pill, after it or before it, never joins it or cuts it: the pill moves
+    /// with it, and the text is the Markdown and what was committed.
+    #[gpui::test]
+    fn composing_beside_a_pill_leaves_it_whole(cx: &mut TestAppContext) {
+        let mut r = rig(cx);
+        r.start("see [[gc", 8..8);
+        r.link(4..8);
+        let (link, pill) = (format!("see {GC_LINK}"), |at: usize| vec![(at..at + GC_LINK.len(), "GC windows".to_string())]);
+        // After it.
+        r.mark("に");
+        r.mark("にほ");
+        assert_eq!((r.text(), r.whole(), r.pills()), (link.clone(), format!("{link}にほ"), pill(4)));
+        press(r.cx, "escape");
+        assert_eq!((r.text(), r.whole(), r.pills()), (link.clone(), link.clone(), pill(4)), "canceled");
+        r.mark("に");
+        r.commit("日本");
+        assert_eq!((r.text(), r.pills()), (format!("{link}日本"), pill(4)));
+        // Before it.
+        r.with(|e, _, cx| e.field().update(cx, |f, cx| f.set_selected_range(4..4, cx)));
+        r.mark("にほ");
+        assert_eq!((r.text(), r.whole()), (format!("{link}日本"), format!("see にほ{GC_LINK}日本")));
+        assert_eq!(r.pills(), pill(10), "it moved with what is composed");
+        press(r.cx, "escape");
+        assert_eq!((r.text(), r.pills()), (format!("{link}日本"), pill(4)), "canceled");
+        r.mark("か");
+        r.commit("仮");
+        assert_eq!((r.text(), r.pills()), (format!("see 仮{GC_LINK}日本"), pill(7)));
     }
 
     /// Bold over a pill writes its Markdown in the marks: the pill is text again, and ⌘Z brings it back.

@@ -3284,6 +3284,49 @@ pub(crate) mod tests {
         assert_eq!(pills(&view, cx), shown, "not the one in code");
     }
 
+    /// What a pick writes is the Markdown wherever the text goes: the controller hears it, the autosave writes it, and a
+    /// hide keeps it as a draft.
+    #[gpui::test]
+    fn a_picked_links_markdown_reaches_the_controller_and_the_draft(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        on_the_16th(&view, cx);
+        let st = state(&view, cx);
+        note_at(&st, "GC windows", GC);
+        show(&view, cx);
+        type_text(cx, "see [[gc");
+        keys(cx, "enter");
+        let text = format!("see {GC_LINK}");
+        assert_eq!(pills(&view, cx).len(), 1);
+        assert_eq!(ctl(&view, cx).compose().text, text);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(current_draft(&st), Some(text.clone()), "autosaved");
+        hide(&view, cx);
+        assert_eq!(drafts(&st), [text], "kept at the hide");
+    }
+
+    /// A pick is a pill only where a load of the same text makes one: not in a `~~~` or an indented code block, nor
+    /// after a `!`, where the Markdown is code or a picture. Both read it with `links_in`.
+    #[gpui::test]
+    fn a_pick_where_a_load_shows_text_stays_text(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        on_the_16th(&view, cx);
+        note_at(&state(&view, cx), "GC windows", GC);
+        show(&view, cx);
+        let editor = view.read_with(cx, |v, _| v.editor.clone());
+        for (before, pills_too) in [("~~~\n", false), ("    ", false), ("!", false), ("see ", true)] {
+            cx.update(|window, cx| editor.update(cx, |e, cx| e.clear(window, cx)));
+            type_text(cx, &format!("{before}[[gc"));
+            keys(cx, "enter");
+            let text = format!("{before}{GC_LINK}");
+            assert_eq!(field_text(cx), text);
+            let picked = pills(&view, cx);
+            assert_eq!(picked.len(), usize::from(pills_too), "{before:?}: {picked:?}");
+            cx.update(|window, cx| editor.update(cx, |e, cx| e.load(&text, window, cx)));
+            assert_eq!(pills(&view, cx), picked, "{before:?}: a load agrees");
+        }
+    }
+
     /// Pills off (`links::PILLS`): a pick and a restore leave the Markdown as text, and nothing else changes.
     #[gpui::test]
     fn with_pills_off_the_picker_leaves_raw_text(cx: &mut TestAppContext) {

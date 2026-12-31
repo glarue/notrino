@@ -1,9 +1,11 @@
 //! A link picked from the `[[` picker shows as a pill: its label, in the link color on a tint. The field's text stays
 //! the Markdown the picker wrote, so what is saved is the same with pills or without; the library keeps each pill
 //! (gpui-component's inline tokens) as one unit, which a key steps over and deletes whole.
+use std::ops::Range;
+
 use gpui::{div, prelude::*, px, App};
 use gpui_component::input::{InlineToken, InlineTokenContext, InputContent};
-use notrino_app::linkpick;
+use notrino_app::linkpick::{self, LinkAt};
 
 use crate::theme::{color, ThemeGlobal};
 
@@ -46,6 +48,14 @@ pub fn content(text: &str) -> InputContent {
         }
     }
     content
+}
+
+/// The link a pick writes, `insert` in place of `range` in `text`, as a load of the text after it reads it (`content`):
+/// none where a load shows text, in code or after a `!`. So a pick and the same text restored look the same.
+pub fn picked(text: &str, range: Range<usize>, insert: &str) -> Option<LinkAt> {
+    let after = format!("{}{insert}{}", &text[..range.start], &text[range.end..]);
+    let at = range.start..range.start + insert.len();
+    linkpick::links_in(&after).into_iter().find(|l| l.range == at)
 }
 
 /// A pill: shows `label`, holds `markdown`. The target names what it links to.
