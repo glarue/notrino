@@ -7,7 +7,7 @@ actions!(
         QuitApp, Save, RowStart, RowEnd, SelectRowStart, SelectRowEnd, DeleteToRowStart, ItemIndent, ItemOutdent, Bold,
         Italic, NoKey, IgnoreSpelling, ToggleSpelling, AttachPicture, NewNote, OpenSettings, OpenBrowse, OpenSearch,
         OpenRecent, SwitchMode, RestoreDraft, ToggleFormatBar, OpenMenu, LineButton, ToggleAutoShot, PopupUp, PopupDown,
-        PopupAccept, PopupClose, Discard, ConfirmYes, ConfirmNo
+        PopupAccept, PopupClose, Discard, ConfirmNo
     ]
 );
 
@@ -17,7 +17,8 @@ pub const PANEL: &str = "NotrinoPanel";
 /// The key context the card adds while the `#` or `[[` popup is open and nothing is composing: then it has these keys.
 pub const POPUP: &str = "NotrinoPopup";
 
-/// The key context of the prompt a discard asks first, while it has the keyboard: then only its keys act.
+/// The key context of the prompt a discard asks first, while it has the keyboard: then only its keys act. Its Return
+/// is no binding: the prompt hears it as a key (`PanelView::confirm_key`), which tells a held key from a new press.
 pub const CONFIRM: &str = "NotrinoConfirm";
 
 /// The key context of gpui-component's fields.
@@ -46,10 +47,9 @@ pub fn bind_panel(cx: &mut App) {
     bind_editor(cx);
     cx.bind_keys([KeyBinding::new(k("cmd-f", "ctrl-f"), OpenSearch, Some(FIELD))]);
     bind_popup(cx);
-    // The prompt's, as the Slint app's: Return says yes, Esc no, and ⌘Q still quits. No other key does anything: Tab
-    // would hand the keyboard to the editor (the window's root binds it).
+    // The prompt's, as the Slint app's: Esc says no, and ⌘Q still quits. No other key does anything: Tab would hand
+    // the keyboard to the editor (the window's root binds it).
     cx.bind_keys([
-        KeyBinding::new("enter", ConfirmYes, Some(CONFIRM)),
         KeyBinding::new("escape", ConfirmNo, Some(CONFIRM)),
         KeyBinding::new(k("cmd-q", "ctrl-q"), QuitApp, Some(CONFIRM)),
         KeyBinding::new("tab", NoAction, Some(CONFIRM)),

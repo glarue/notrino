@@ -1652,8 +1652,8 @@ pub(crate) mod tests {
     // the view's)
 
     /// The prompt for the tests' draft, `my draft`, and the Undo line of its discard.
-    const PROMPT: &str = "Discard \"my draft\"?";
-    const DISCARDED: &str = "Discarded \"my draft\"";
+    pub(crate) const PROMPT: &str = "Discard \"my draft\"?";
+    pub(crate) const DISCARDED: &str = "Discarded \"my draft\"";
 
     /// A pasted picture, as a draft keeps it.
     fn pasted() -> PictureSource {

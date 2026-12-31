@@ -37,7 +37,7 @@ use crate::dispatch::defer_native;
 use crate::fonts::Fonts;
 use crate::keys::{self, LineButton, NewNote, OpenBrowse, OpenMenu, OpenRecent, OpenSearch, OpenSettings, QuitApp};
 use crate::keys::{PopupAccept, PopupClose, PopupDown, PopupUp, RestoreDraft, Save, SwitchMode, ToggleFormatBar};
-use crate::keys::{ConfirmNo, ConfirmYes, Discard, ToggleSpelling};
+use crate::keys::{ConfirmNo, Discard, ToggleSpelling};
 use crate::settings::{MotionGlobal, SettingsGlobal};
 use crate::theme::{color, ThemeGlobal, FONT_PX};
 
@@ -223,10 +223,17 @@ impl PanelView {
             if self.deps.ctl.has_load() && !self.ending.replace(true) {
                 self.load_after_composition(window, cx);
             }
-        } else if let Some(text) = self.deps.ctl.take_load() {
-            self.editor.update(cx, |e, cx| e.load(&text, window, cx));
+        } else {
+            self.load_if_any(window, cx);
         }
         cx.notify();
+    }
+
+    /// The editor takes the text the controller has for it, if it has any (`ComposeCtl::take_load`).
+    fn load_if_any(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = self.deps.ctl.take_load() {
+            self.editor.update(cx, |e, cx| e.load(&text, window, cx));
+        }
     }
 
     /// Text for the editor while an input method composes (a late save's clear): the composition ends first, in a
@@ -304,8 +311,14 @@ impl PanelView {
         cx.notify();
     }
 
-    /// Gives the editor GPUI's focus (and starts its caret, which blinks once the window is active).
+    /// Gives the editor GPUI's focus (and starts its caret, which blinks once the window is active). While the prompt
+    /// asks, the prompt gets it instead: a raise (the hotkey, the screenshot's hotkey, the tray's New Note) never takes
+    /// the keyboard from under it.
     pub fn focus_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.asking.is_some() {
+            window.focus(&self.confirm_focus, cx);
+            return;
+        }
         self.editor.update(cx, |e, cx| e.focus(window, cx));
         self.note_focus(window, cx);
     }
@@ -477,9 +490,7 @@ impl PanelView {
         }
         let text = self.text(cx);
         if self.deps.ctl.restore(&text) {
-            if let Some(text) = self.deps.ctl.take_load() {
-                self.editor.update(cx, |e, cx| e.load(&text, window, cx));
-            }
+            self.load_if_any(window, cx);
         }
         cx.notify();
     }
@@ -579,14 +590,17 @@ impl PanelView {
         let claim = prompt::reach(size, anchor.top() - card_top);
         self.room.claim_above(Claim::Popup, claim, cx);
         self.asking = Some(Asking { confirm, size, claim, drawn: Rc::default() });
-        window.focus(&self.confirm_focus, cx);
+        self.focus_field(window, cx);
         cx.notify();
     }
 
-    /// Return on the prompt: yes, once it has been drawn (the Slint app's rule: else a quick Return would discard with
-    /// no prompt in sight).
-    fn confirm_yes(&mut self, _: &ConfirmYes, window: &mut Window, cx: &mut Context<Self>) {
-        if self.asking.as_ref().is_some_and(|a| a.drawn.get()) {
+    /// A key on the prompt that no binding of its own took, as the Slint app's: Return says yes, whatever else is held
+    /// (⇧↩ and ⌘↩ too), but not a held one, and only once the prompt has been drawn (else a quick Return would discard
+    /// with no prompt in sight). Every key stops here.
+    fn confirm_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        let drawn = self.asking.as_ref().is_some_and(|a| a.drawn.get());
+        if ev.keystroke.key == "enter" && !ev.is_held && drawn {
             self.answer(true, window, cx);
         }
     }
@@ -601,9 +615,7 @@ impl PanelView {
         if yes {
             let text = self.text(cx);
             self.deps.ctl.discard(&text);
-            if let Some(text) = self.deps.ctl.take_load() {
-                self.editor.update(cx, |e, cx| e.load(&text, window, cx));
-            }
+            self.load_if_any(window, cx);
         }
         self.focus_field(window, cx);
         cx.notify();
@@ -637,9 +649,7 @@ impl PanelView {
             Some(LineAction::Undo) if !self.editor.read(cx).is_composing() => {
                 let text = self.text(cx);
                 self.deps.ctl.undo_line(&text);
-                if let Some(text) = self.deps.ctl.take_load() {
-                    self.editor.update(cx, |e, cx| e.load(&text, window, cx));
-                }
+                self.load_if_any(window, cx);
                 cx.notify();
             }
             Some(LineAction::Undo) | None => {}
@@ -691,8 +701,8 @@ impl Render for PanelView {
             a.confirm.render(at, a.size, &k, a.drawn.clone(), no, yes)
         });
         // Over the card and under the popup, the bubble or the prompt, for as long as one is open. The wheel still
-        // scrolls the text. While the prompt asks, it holds the keyboard and the prompt's keys (`keys::CONFIRM`), and
-        // the prompt is drawn on it.
+        // scrolls the text. While the prompt asks, it holds the keyboard, the prompt's keys (`keys::CONFIRM`) and its
+        // Return (`confirm_key`), and the prompt is drawn on it.
         let catcher = (self.bubble.is_some() || self.popup.is_open() || self.asking.is_some()).then(|| {
             let catcher = div().absolute().top_0().left_0().size_full().block_mouse_except_scroll();
             let catcher = catcher.on_any_mouse_down(cx.listener(Self::caught));
@@ -700,7 +710,7 @@ impl Render for PanelView {
                 true => catcher
                     .track_focus(&self.confirm_focus)
                     .key_context(keys::CONFIRM)
-                    .on_action(cx.listener(Self::confirm_yes))
+                    .on_key_down(cx.listener(Self::confirm_key))
                     .on_action(cx.listener(|this, _: &ConfirmNo, window, cx| {
                         this.answer(false, window, cx);
                     }))
@@ -784,7 +794,7 @@ impl Render for PanelView {
 pub(crate) mod tests {
     use super::*;
     use crate::dispatch::run_deferred;
-    use crate::panel::compose_ctl::tests::{current_draft, drafts, hooks, note_files, Heard};
+    use crate::panel::compose_ctl::tests::{current_draft, drafts, hooks, note_files, Heard, DISCARDED, PROMPT};
     use crate::panel::compose_ctl::{Hooks, SaveHooks};
     use crate::panel::ops::FakePanel;
     use crate::panel::popup::HINT;
@@ -2387,10 +2397,6 @@ pub(crate) mod tests {
 
     // --- discarding a reopened draft (the Slint app's `app/draft_discard.rs`; the controller has the rest)
 
-    /// The prompt for the tests' draft, `my draft`, and the line of its discard.
-    const PROMPT: &str = "Discard \"my draft\"?";
-    const DISCARDED: &str = "Discarded \"my draft\"";
-
     /// Keeps the draft `text` and reopens it into the blank box with ⌥⌘Z: it is the newest.
     fn reopened(view: &Entity<PanelView>, cx: &mut VisualTestContext, text: &str) {
         seed_draft(&state(view, cx), text);
@@ -2609,23 +2615,40 @@ pub(crate) mod tests {
         assert!(drafts(&st).is_empty());
     }
 
-    /// Return says yes only once the prompt has been drawn (the Slint app's): one in the update that opens it says
-    /// nothing, by the key's action or its handler. After a frame, it discards.
+    /// Return says yes only once the prompt has been drawn (the Slint app's). A key draws a window that changed before
+    /// it is heard, so a Return in the update that opens the prompt finds it drawn where the card has room for it, and
+    /// discards. It can beat the prompt only while the prompt waits for room the window hasn't grown into yet: there one
+    /// in that update says nothing, nor does one after, until the window has grown and the prompt is drawn.
     #[gpui::test]
     fn return_before_the_prompt_is_drawn_answers_nothing(cx: &mut TestAppContext) {
         let (view, cx, _) = panel(cx);
+        let enter = gpui::Keystroke::parse("enter").expect("a key");
+        let ask_and_return = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| v.ask_discard(window, cx));
+                window.dispatch_keystroke(enter.clone(), cx);
+            });
+            cx.run_until_parked();
+        };
         show(&view, cx);
         reopened(&view, cx, "my draft");
-        cx.update(|window, cx| {
-            view.update(cx, |v, cx| v.ask_discard(window, cx));
-            window.dispatch_action(Box::new(ConfirmYes), cx);
-            view.update(cx, |v, cx| v.confirm_yes(&ConfirmYes, window, cx));
-        });
-        cx.run_until_parked();
+        ask_and_return(cx);
+        assert!(!asking(&view, cx) && parked(&view, cx).is_some(), "drawn before the key was heard: discarded");
+        hide(&view, cx);
+
+        // A short card the window hasn't grown from yet: the prompt reaches past its top, and waits.
+        show_on(&view, cx, Rect { h: 100, ..CARD }, WORK);
+        seed_draft(&state(&view, cx), "my draft");
+        keys(cx, "alt-secondary-z");
+        assert_eq!(field_text(cx), "my draft");
+        ask_and_return(cx);
+        assert!(asking(&view, cx), "the Return in the update that opened it said nothing");
+        assert!(claim(&view, cx).is_some_and(|c| c > 0) && find(cx, PROMPT).is_none(), "it waits for its room");
+        keys(cx, "enter");
         assert!(asking(&view, cx), "still asking");
         assert_eq!((field_text(cx), parked(&view, cx)), ("my draft".to_string(), None), "nothing discarded");
         settle(cx);
-        assert!(asks(cx, PROMPT));
+        assert!(asks(cx, PROMPT), "drawn once the window has grown");
         keys(cx, "enter");
         settle(cx);
         assert!(!asking(&view, cx));
@@ -2633,7 +2656,68 @@ pub(crate) mod tests {
         assert!(parked(&view, cx).is_some(), "discarded");
     }
 
-    /// While the prompt asks it has the keyboard: typing, Tab, ⌘↩ and ⌘N do nothing, ⌘Q still quits, and a press off
+    /// `n` repeats of `key` as the system sends them while it is held down, with no press first: a key held from before.
+    fn held(cx: &mut VisualTestContext, key: &'static str, n: usize) {
+        let k = gpui::Keystroke::parse(key).expect("a key");
+        for _ in 0..n {
+            cx.simulate_event(gpui::KeyDownEvent { keystroke: k.clone(), is_held: true, prefer_character_input: false });
+        }
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: k });
+    }
+
+    /// Return on the prompt as the Slint app's: a held one says nothing; ⇧↩ and ⌘↩ say yes, as ↩ does.
+    #[gpui::test]
+    fn a_held_return_answers_nothing_and_shift_or_cmd_return_answer_yes(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        for how in ["shift-enter", "secondary-enter"] {
+            show(&view, cx);
+            reopened(&view, cx, "my draft");
+            click(cx, "Discard draft");
+            settle(cx);
+            held(cx, "enter", 3);
+            settle(cx);
+            assert!(asks(cx, PROMPT), "{how}: a held Return says nothing");
+            assert_eq!((field_text(cx), parked(&view, cx)), ("my draft".to_string(), None), "{how}");
+            keys(cx, how);
+            settle(cx);
+            assert!(!asking(&view, cx), "{how}: yes");
+            assert_eq!(field_text(cx), "", "{how}: and no newline typed");
+            assert!(parked(&view, cx).is_some(), "{how}: discarded");
+            hide(&view, cx);
+        }
+    }
+
+    /// A raise while the prompt asks (the hotkey over a covered panel, the screenshot's hotkey, the tray's New Note: the
+    /// shell host's raise asks for `focus_field`) leaves the prompt the keyboard: typing goes nowhere, Esc still says
+    /// no, and Return still says yes.
+    #[gpui::test]
+    fn a_raise_while_the_prompt_asks_leaves_it_the_keyboard(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        reopened(&view, cx, "my draft");
+        let ask_and_raise = |cx: &mut VisualTestContext| {
+            click(cx, "Discard draft");
+            settle(cx);
+            cx.update(|window, cx| view.update(cx, |v, cx| v.focus_field(window, cx)));
+            settle(cx);
+            assert!(asks(cx, PROMPT));
+        };
+        ask_and_raise(cx);
+        type_text(cx, "x");
+        assert_eq!(field_text(cx), "my draft", "the editor heard none of it");
+        keys(cx, "escape");
+        settle(cx);
+        assert!(!asking(&view, cx), "Esc says no");
+        assert_eq!((field_text(cx), parked(&view, cx)), ("my draft".to_string(), None));
+        ask_and_raise(cx);
+        keys(cx, "enter");
+        settle(cx);
+        assert!(!asking(&view, cx), "Return says yes");
+        assert_eq!(field_text(cx), "");
+        assert!(parked(&view, cx).is_some(), "discarded");
+    }
+
+    /// While the prompt asks it has the keyboard: typing, Tab, ⌘N and ⌥⌘Z do nothing, ⌘Q still quits, and a press off
     /// it says no and acts on nothing under it. The editor has the keyboard back after.
     #[gpui::test]
     fn the_prompt_takes_only_its_keys_and_a_press_off_it_says_no(cx: &mut TestAppContext) {
@@ -2644,7 +2728,7 @@ pub(crate) mod tests {
         settle(cx);
         assert!(asks(cx, PROMPT));
         type_text(cx, "xyz");
-        keys(cx, "tab shift-tab secondary-enter secondary-n backspace");
+        keys(cx, "tab shift-tab secondary-n alt-secondary-z backspace");
         settle(cx);
         assert!(asks(cx, PROMPT), "still asking");
         assert_eq!(field_text(cx), "my draft", "the editor heard none of it");
