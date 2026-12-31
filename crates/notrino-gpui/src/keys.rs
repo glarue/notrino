@@ -6,20 +6,25 @@ actions!(
     [
         QuitApp, Save, RowStart, RowEnd, SelectRowStart, SelectRowEnd, DeleteToRowStart, ItemIndent, ItemOutdent, Bold,
         Italic, NoKey, IgnoreSpelling, ToggleSpelling, AttachPicture, NewNote, OpenSettings, OpenBrowse, OpenSearch,
-        OpenRecent, SwitchMode, RestoreDraft, ToggleFormatBar, OpenMenu, LineButton, ToggleAutoShot
+        OpenRecent, SwitchMode, RestoreDraft, ToggleFormatBar, OpenMenu, LineButton, ToggleAutoShot, PopupUp, PopupDown,
+        PopupAccept, PopupClose
     ]
 );
 
 /// The key context of the panel's card.
 pub const PANEL: &str = "NotrinoPanel";
 
+/// The key context the card adds while the `#` or `[[` popup is open and nothing is composing: then it has these keys.
+pub const POPUP: &str = "NotrinoPopup";
+
 /// The key context of gpui-component's fields.
 const FIELD: &str = "Input";
 
-/// The panel's keys and its editor's, bound once, after `gpui_component::init`. The field's own ⌘↩ inserts nothing and
-/// lets the key go on: then this one saves. Esc is no binding: the card hears it as a key (`PanelView::key_down`), which
-/// tells a held key from a new press. The field's own Escape goes first, and lets the key go on when it has nothing to
-/// do. ⌘F is the field's search too: bound in the field's context as well, after the library's, so the panel's wins.
+/// The panel's keys, its editor's and its popup's, bound once, after `gpui_component::init`. The field's own ⌘↩ inserts
+/// nothing and lets the key go on: then this one saves. Esc is no binding of the card's: the card hears it as a key
+/// (`PanelView::key_down`), which tells a held key from a new press. The field's own Escape goes first, and lets the key
+/// go on when it has nothing to do. ⌘F is the field's search too: bound in the field's context as well, after the
+/// library's, so the panel's wins.
 pub fn bind_panel(cx: &mut App) {
     // GPUI's bindings take no "secondary".
     let k = |mac: &'static str, other: &'static str| if cfg!(target_os = "macos") { mac } else { other };
@@ -36,6 +41,28 @@ pub fn bind_panel(cx: &mut App) {
     ]);
     bind_editor(cx);
     cx.bind_keys([KeyBinding::new(k("cmd-f", "ctrl-f"), OpenSearch, Some(FIELD))]);
+    bind_popup(cx);
+}
+
+/// The popup's keys, as the Slint app's: ↑ and ↓ move its selection and ↩ picks, also with ⌥ or ⇧ held; ⇥ picks, and
+/// Esc closes it. In the field's context, after the library's and the editor's, so these win while the popup has the
+/// keys. One the popup doesn't take goes on to theirs.
+fn bind_popup(cx: &mut App) {
+    let at = format!("{POPUP} > {FIELD}");
+    let at = Some(at.as_str());
+    cx.bind_keys([
+        KeyBinding::new("up", PopupUp, at),
+        KeyBinding::new("alt-up", PopupUp, at),
+        KeyBinding::new("shift-up", PopupUp, at),
+        KeyBinding::new("down", PopupDown, at),
+        KeyBinding::new("alt-down", PopupDown, at),
+        KeyBinding::new("shift-down", PopupDown, at),
+        KeyBinding::new("enter", PopupAccept, at),
+        KeyBinding::new("alt-enter", PopupAccept, at),
+        KeyBinding::new("shift-enter", PopupAccept, at),
+        KeyBinding::new("tab", PopupAccept, at),
+        KeyBinding::new("escape", PopupClose, at),
+    ]);
 }
 
 /// The editor's keys, bound once, after `gpui_component::init`: a later binding wins, so in a field these take the

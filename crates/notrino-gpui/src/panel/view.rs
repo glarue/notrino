@@ -6,13 +6,16 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{canvas, div, prelude::*, px, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton};
-use gpui::{MouseDownEvent, Pixels, Point, Size, Subscription, Window};
-use gpui_component::input::Undo;
+use gpui::{canvas, deferred, div, point, prelude::*, px, size, AnyElement, App, Bounds, Context, Div, Entity};
+use gpui::{FocusHandle, Focusable, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, Size};
+use gpui::{Subscription, Window};
+use gpui_component::input::{Redo, Undo};
 use gpui_component::native_menu::NativeMenu;
 use notrino_app::appstate::AppState;
+use notrino_app::linkpick;
 use notrino_app::placement::Rect;
 use notrino_app::panel::compose::LineAction;
+use notrino_app::panel::popup::{Accepted, Field, Mode, Popup};
 use notrino_app::settings::store::{Apply, SettingsStore};
 use notrino_app::shell::Input;
 use notrino_app::sizer::Claim;
@@ -26,6 +29,7 @@ use super::footer::{self, Measured, FORMAT_BAR_H};
 use super::frames::{self, Frames};
 use super::menu::{self, Item};
 use super::ops::{NullPanel, PanelOps};
+use super::popup::{self, AtCaret, ROW_H};
 use super::prompt::Bubble;
 use super::room::{Room, CHROME_H, EDITOR_MAX, EDITOR_MIN, PAD, PAD_TOP};
 use super::spelling::Speller;
@@ -33,12 +37,16 @@ use super::{CARD_RADIUS, PANEL_W};
 use crate::dispatch::defer_native;
 use crate::fonts::Fonts;
 use crate::keys::{self, LineButton, NewNote, OpenBrowse, OpenMenu, OpenRecent, OpenSearch, OpenSettings, QuitApp};
-use crate::keys::{RestoreDraft, Save, SwitchMode, ToggleFormatBar, ToggleSpelling};
+use crate::keys::{PopupAccept, PopupClose, PopupDown, PopupUp, RestoreDraft, Save, SwitchMode, ToggleFormatBar};
+use crate::keys::ToggleSpelling;
 use crate::settings::{MotionGlobal, SettingsGlobal};
 use crate::theme::{color, ThemeGlobal, FONT_PX};
 
 /// The card's outline. It takes its room from the padding, as the Slint app draws it over the card.
 const BORDER: f32 = 1.0;
+
+/// The popup's field: compose's editor, which can be typed in.
+const COMPOSE: Field = Field::Editor { read_only: false };
 
 /// What the panel has of the app. Made at launch: the settings store takes a settings file changed later for a hand
 /// edit, which it keeps.
@@ -107,6 +115,14 @@ pub struct PanelView {
     format_bar: bool,
     measured: Rc<Measured>,
     bubble: Option<Open>,
+    /// The `#` and `[[` popup at the caret (`follow`).
+    popup: Popup,
+    /// The link query the popup's rows are for, while it shows links: a caret moved inside it keeps them.
+    link_for: Option<(usize, String)>,
+    /// The room the popup claimed above the card, as its last draw placed it (`popup_at_caret`).
+    popup_claim: Option<i32>,
+    /// The next edit is our own (`hush`): it opens no popup.
+    quiet: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -158,6 +174,10 @@ impl PanelView {
             format_bar: false,
             measured: Rc::default(),
             bubble: None,
+            popup: Popup::default(),
+            link_for: None,
+            popup_claim: None,
+            quiet: false,
             _subscriptions,
         }
     }
@@ -187,6 +207,10 @@ impl PanelView {
     }
 
     fn redrawn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A note just saved is in the next `[[`.
+        if self.deps.ctl.take_notes_changed() {
+            self.popup.forget_link_sources();
+        }
         // The bubble shows the line it opened on: another line closes it.
         let line = self.deps.ctl.compose().line_full();
         if self.bubble.as_ref().is_some_and(|b| line.as_deref() != Some(&*b.bubble.text)) {
@@ -269,6 +293,7 @@ impl PanelView {
     pub fn fresh_show(&mut self, card: Rect, work: Rect, window: &mut Window, cx: &mut Context<Self>) {
         self.room.shown(card, work);
         self.bubble = None;
+        self.drop_popup();
         self.deps.ctl.fresh_show();
         self.load_from_ctl(window, cx);
         self.frames.new_show();
@@ -281,9 +306,11 @@ impl PanelView {
         self.note_focus(window, cx);
     }
 
-    /// The window is gone: what is being composed goes, and the committed text is kept as a dismissed draft
-    /// (`ComposeCtl::hidden`). The editor is left blank, or with the text the drafts folder refused.
+    /// The window is gone: the popup first, so it follows nothing done to the editor here; then what is being composed
+    /// goes, and the committed text is kept as a dismissed draft (`ComposeCtl::hidden`). The editor is left blank, or
+    /// with the text the drafts folder refused.
     pub fn hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_popup();
         self.room.hidden();
         self.bubble = None;
         let text = self.editor.update(cx, |e, cx| {
@@ -315,7 +342,9 @@ impl PanelView {
                     self.frames.edited(&text);
                 }
                 self.deps.ctl.edited(&text);
+                self.follow(true, cx);
             }
+            EditorEvent::Moved => self.follow(false, cx),
             EditorEvent::Focused => self.note_focus(window, cx),
             // The input method drops it too, once this update is over; then an Undo takes back what it held back
             // (`Editor::finish_undo`), so an empty composition the input method answers with finds no selection.
@@ -354,14 +383,15 @@ impl PanelView {
     }
 
     /// A key in the card, after the bindings let it go on (the field's Escape does, with nothing to do): Esc closes the
-    /// innermost thing, the bubble first (Tasks 11 and 12 add theirs), and else the panel. Held, it does nothing after
-    /// its first step. A key while an input method composes never gets here: the editor keeps Esc then.
+    /// innermost thing, the popup or the bubble (Task 12 adds its own), and else the panel. The popup's own Esc
+    /// (`popup_close`) goes first where the field has the keyboard. Held, it does nothing after its first step. A key
+    /// while an input method composes never gets here: the editor keeps Esc then.
     fn key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if ev.keystroke.key != "escape" || ev.keystroke.modifiers.modified() {
             return;
         }
         cx.stop_propagation();
-        if ev.is_held || self.close_bubble(cx) {
+        if ev.is_held || self.close_popup(cx) || self.close_bubble(cx) {
             return;
         }
         (self.raise)(Input::Esc);
@@ -379,10 +409,12 @@ impl PanelView {
     /// ⌘↩: the compose controller saves the committed text (`ComposeCtl::save`), on the job task's next turn, outside
     /// any GPUI update: the hide that follows hides the window. Nothing while an input method composes: what it holds
     /// isn't text yet, and the key may be its own. Nothing over a box with nothing to save (`ComposeCtl::can_save`).
+    /// What the link picker searches is out of date then.
     pub(super) fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor.read(cx).is_composing() || !self.deps.ctl.can_save() {
             return;
         }
+        self.popup.forget_link_sources();
         let (view, handle, mut app, ctl) = (cx.weak_entity(), window.window_handle(), cx.to_async(), self.deps.ctl.clone());
         defer_native(move || {
             // Composing may have begun since the key.
@@ -478,7 +510,7 @@ impl PanelView {
     }
 
     /// A click on the cut line: the bubble opens with the line whole (or closes). It claims the room it reaches past the
-    /// card's top first (none in a card with room) and is drawn once the window has it (`bubble_ready`).
+    /// card's top first (none in a card with room) and is drawn once the window has it (`room_ready`).
     pub(super) fn toggle_bubble(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.close_bubble(cx) {
             return;
@@ -503,15 +535,16 @@ impl PanelView {
         true
     }
 
-    /// The bubble may be drawn: the window has the room it claimed, or all the room there is.
-    fn bubble_ready(&self, claim: i32) -> bool {
+    /// The bubble or the popup may be drawn: the window has the room it claimed above the card, or all the room there is.
+    fn room_ready(&self, claim: i32) -> bool {
         self.room.card_top() >= claim.min(self.room.room_above())
     }
 
-    /// A press while the bubble is open, which nothing under it gets (the Slint app's catcher under its popups): a left
-    /// one closes the bubble, and does what the line's button does when it is on it.
-    fn pressed_under_bubble(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
-        if ev.button != MouseButton::Left {
+    /// A press while the popup or the bubble is open, which nothing under them gets (the Slint app's catcher under its
+    /// popups): a left one closes the popup; or it closes the bubble, and does what the line's button does when it is on
+    /// it.
+    fn pressed_under_popup(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        if ev.button != MouseButton::Left || self.close_popup(cx) {
             return;
         }
         let on_button = self.measured.button.get().is_some_and(|b| b.contains(&ev.position));
@@ -519,6 +552,160 @@ impl PanelView {
         if on_button {
             self.line_button(cx);
         }
+    }
+
+    /// The popup follows an edit (`edited`) or a move of the caret: it opens, changes or closes for the text before the
+    /// caret (`Popup::update`). A move never opens it, nor does our own pick, an undo or a redo (`quiet`). A selection
+    /// closes it and ends the link query. A caret moved inside the link query on show keeps its rows, which a pick puts
+    /// in place of the whole query. Nothing while an input method composes.
+    fn follow(&mut self, edited: bool, cx: &mut Context<Self>) {
+        let opens = edited && !std::mem::take(&mut self.quiet);
+        if self.editor.read(cx).is_composing() || !(opens || self.popup.is_open()) {
+            return;
+        }
+        let e = self.editor.read(cx);
+        let (text, caret, selection) = (e.text(cx), e.caret(cx), e.selection(cx));
+        if !selection.is_empty() {
+            self.close_popup(cx);
+            self.popup.forget_link_sources();
+            return;
+        }
+        if !edited && self.link_for.as_ref().is_some_and(|q| linkpick::accept_range(&text, caret, q).is_some()) {
+            return;
+        }
+        let was_open = self.popup.is_open();
+        let open = self.popup.update(&self.deps.st, COMPOSE, &text, caret, self.deps.ctl.today());
+        if !open {
+            self.popup_closed(cx);
+            return;
+        }
+        self.link_for = (self.popup.mode() == Mode::Link).then(|| linkpick::link_query(&text, caret)).flatten();
+        if !was_open {
+            // One at a time.
+            self.close_bubble(cx);
+        }
+        cx.notify();
+    }
+
+    /// The next edit is our own (a pick, an undo, a redo): it opens no popup. Until then, or until this turn is over.
+    fn hush(&mut self, cx: &mut Context<Self>) {
+        self.quiet = true;
+        cx.spawn(async move |view, cx| {
+            let _ = view.update(cx, |v, _| v.quiet = false);
+        })
+        .detach();
+    }
+
+    /// The popup has the keys: it is open and nothing is composing. The card's key context says so to the bindings.
+    fn popup_keys(&self, cx: &App) -> bool {
+        self.popup.is_open() && !self.editor.read(cx).is_composing()
+    }
+
+    /// ↑ and ↓ move the selection a row, and wrap; on the hint row they do nothing. A key the popup hasn't goes on to
+    /// the editor.
+    fn popup_step(&mut self, down: bool, cx: &mut Context<Self>) {
+        if !self.popup_keys(cx) {
+            return cx.propagate();
+        }
+        self.popup.step(down);
+        cx.notify();
+    }
+
+    /// ↩ and ⇥ pick the selected row. When the caret has left what the rows were for, the popup closes and the key goes
+    /// on to the editor.
+    fn popup_accept(&mut self, _: &PopupAccept, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.popup_keys(cx) || !self.pick_popup_row(self.popup.selected(), window, cx) {
+            cx.propagate();
+        }
+    }
+
+    /// Esc closes the popup, and does nothing else.
+    fn popup_close(&mut self, _: &PopupClose, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.popup_keys(cx) || !self.close_popup(cx) {
+            cx.propagate();
+        }
+    }
+
+    /// Row `i` picked, with a key or a click: what it writes goes in place of what it completes, as one undo step, with
+    /// no space after it and the caret after it (`Popup::accept`; a link from compose climbs to the root). False when
+    /// the key is the editor's: the caret left what the rows were for. On the hint row nothing goes in, the popup stays
+    /// and the key is taken. Nothing while an input method composes.
+    pub(super) fn pick_popup_row(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let e = self.editor.read(cx);
+        if e.is_composing() {
+            return false;
+        }
+        let (text, caret) = (e.text(cx), e.caret(cx));
+        let accepted = self.popup.accept(COMPOSE, &text, caret, i, linkpick::note_dir(None).as_deref());
+        if !self.popup.is_open() {
+            self.popup_closed(cx);
+        }
+        match accepted {
+            Accepted::Edit { range, insert } => {
+                self.hush(cx);
+                self.editor.update(cx, |e, cx| e.replace(range, &insert, window, cx));
+                true
+            }
+            Accepted::NotOurs => false,
+            // The hint row; and what only the search bar's popup answers.
+            Accepted::Taken | Accepted::Closed | Accepted::Query { .. } => true,
+        }
+    }
+
+    /// Closes the popup and gives its room back; false when it wasn't open. The link sources stay for the rest of their
+    /// query.
+    fn close_popup(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.popup.is_open() {
+            return false;
+        }
+        self.popup.close();
+        self.popup_closed(cx);
+        true
+    }
+
+    /// The popup closed: its room goes back.
+    fn popup_closed(&mut self, cx: &mut Context<Self>) {
+        self.link_for = None;
+        if self.popup_claim.take().is_some() {
+            self.room.release(Claim::Popup, cx);
+        }
+        cx.notify();
+    }
+
+    /// At a show and a hide, where the room drops every claim itself: the popup is closed, and the link query over.
+    fn drop_popup(&mut self) {
+        self.popup.close();
+        self.popup.forget_link_sources();
+        (self.link_for, self.popup_claim) = (None, None);
+    }
+
+    /// The popup as the frame being drawn has the caret (`AtCaret`), and where it goes in the window. Placed in the card
+    /// (`popup::place`), it claims the room it reaches past the card's top once the frame is over (a draw tells no
+    /// change), and is drawn once the window has it, as the bubble is.
+    pub(super) fn popup_at_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<(AnyElement, Point<Pixels>)> {
+        let caret = self.editor.read(cx).caret_bounds(cx).filter(|_| self.popup.is_open())?;
+        let card_h = self.room.card_h() as f32;
+        let card_top = window.viewport_size().height - px(card_h);
+        let caret = Bounds { origin: point(caret.left(), caret.top() - card_top), size: caret.size };
+        let rows = if self.popup.hint() { 1 } else { self.popup.rows().len() };
+        let at = popup::place(caret, ROW_H, rows, size(px(PANEL_W), px(card_h)), self.room.room_above() as f32);
+        let reach = at.over_top.ceil() as i32;
+        if self.popup_claim != Some(reach) {
+            self.popup_claim = Some(reach);
+            let view = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = view.update(cx, |v, cx| {
+                    if let Some(claim) = v.popup_claim {
+                        v.room.claim_above(Claim::Popup, claim, cx);
+                    }
+                });
+            });
+        }
+        if !self.room_ready(reach) {
+            return None;
+        }
+        let origin = popup::origin(at, self.popup.wide(), card_top);
+        Some((popup::popup(&self.popup, at, cx).into_any_element(), origin))
     }
 
     /// The line's button: Restart restarts to the update ready; Undo is Task 12's.
@@ -554,22 +741,29 @@ impl Render for PanelView {
         let chrome_h = self.chrome_h();
         self.editor.update(cx, |e, cx| e.set_height(px((card_h - chrome_h).max(0) as f32), cx));
         let footer = footer::footer(self, cx);
-        let bubble = self.bubble.as_ref().filter(|b| self.bubble_ready(b.claim)).zip(self.measured.line.get()).map(|(b, line)| {
+        let bubble = self.bubble.as_ref().filter(|b| self.room_ready(b.claim)).zip(self.measured.line.get()).map(|(b, line)| {
             let at = Bubble::place(b.size, line, window.viewport_size().width);
             let error = self.deps.ctl.compose().line_is_error();
             b.bubble.render(at, b.size, error, &k)
         });
-        // Over the card and under the bubble, for as long as it is open. The wheel still scrolls the text.
-        let catcher = self.bubble.is_some().then(|| {
+        // Over the card and under the popup or the bubble, for as long as one is open. The wheel still scrolls the text.
+        let catcher = (self.bubble.is_some() || self.popup.is_open()).then(|| {
             div().absolute().top_0().left_0().size_full().block_mouse_except_scroll().on_any_mouse_down(cx.listener(
                 |this, ev, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
                     this.pressed(ev, cx);
-                    this.pressed_under_bubble(ev, cx);
+                    this.pressed_under_popup(ev, cx);
                 },
             ))
         });
+        // Drawn last, at the caret of the frame being drawn.
+        let popup = self.popup.is_open().then(|| deferred(AtCaret::new(cx.weak_entity())));
+        let mut context = KeyContext::default();
+        context.add(keys::PANEL);
+        if self.popup_keys(cx) {
+            context.add(keys::POPUP);
+        }
         let (view, frames) = (cx.weak_entity(), self.frames.clone());
         // Painted last in every frame. A text's first layout tells how it wraps to no observer, so the room is asked
         // again once the frame is done.
@@ -583,7 +777,7 @@ impl Render for PanelView {
             },
         );
         let card = card(&k)
-            .key_context(keys::PANEL)
+            .key_context(context)
             .track_focus(&self.focus)
             // A press on the card leaves the keyboard where it is: GPUI would give it to the card.
             .on_any_mouse_down(cx.listener(|this, ev, window, cx| {
@@ -591,6 +785,13 @@ impl Render for PanelView {
                 this.pressed(ev, cx);
             }))
             .on_key_down(cx.listener(Self::key_down))
+            // Before the field: what an undo or a redo does to the text opens no popup.
+            .capture_action(cx.listener(|this, _: &Undo, _, cx| this.hush(cx)))
+            .capture_action(cx.listener(|this, _: &Redo, _, cx| this.hush(cx)))
+            .on_action(cx.listener(|this, _: &PopupUp, _, cx| this.popup_step(false, cx)))
+            .on_action(cx.listener(|this, _: &PopupDown, _, cx| this.popup_step(true, cx)))
+            .on_action(cx.listener(Self::popup_accept))
+            .on_action(cx.listener(Self::popup_close))
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::toggle_spelling))
@@ -622,7 +823,7 @@ impl Render for PanelView {
             .children(footer::corner_mark(cx))
             .child(after.absolute().size_0());
         // The window is larger than the card while something has room above it, and on Windows as the card shrinks.
-        div().size_full().flex().flex_col().justify_end().child(card).children(catcher).children(bubble)
+        div().size_full().flex().flex_col().justify_end().child(card).children(catcher).children(bubble).children(popup)
     }
 }
 
@@ -2212,5 +2413,516 @@ pub(crate) mod tests {
         assert_eq!(*raised.borrow(), [Input::RestartToUpdate]);
         show(&view, cx);
         assert!(find(cx, "Restart").is_none(), "once");
+    }
+
+    // --- the `#` and `[[` popup
+
+    fn at(s: &str) -> chrono::DateTime<chrono::FixedOffset> {
+        chrono::DateTime::parse_from_rfc3339(s).unwrap()
+    }
+
+    /// Saves and indexes `text` as a note written at `when`.
+    fn save_note(st: &AppState, text: &str, when: chrono::DateTime<chrono::FixedOffset>) {
+        let r = notrino_app::service::save_logic(st, text, None, false, &[], when).unwrap();
+        notrino_app::service::index_saved(st, &r.rel);
+    }
+
+    /// `save_note` at `when` (RFC 3339).
+    fn note_at(st: &AppState, text: &str, when: &str) {
+        save_note(st, text, at(when));
+    }
+
+    /// The Slint app's tags: #work in two notes, #home and #wine in one each.
+    fn seed_tags(st: &AppState) {
+        for (i, t) in ["a #work", "b #work", "c #home", "d #wine"].iter().enumerate() {
+            save_note(st, t, chrono::Local::now().fixed_offset() - chrono::Duration::seconds(60 - i as i64));
+        }
+    }
+
+    /// The panel's clock at noon on 2026-11-16.
+    fn on_the_16th(view: &Entity<PanelView>, cx: &mut VisualTestContext) {
+        ctl(view, cx).set_now(at("2026-11-16T12:00:00-08:00"));
+    }
+
+    const GC: &str = "2026-11-05T09:42:00-08:00";
+    /// The link `[[gc` picks: from compose it climbs to the root, as the draft may be saved in another day's folder.
+    const GC_LINK: &str = "[GC windows](../../../2026/11/2026-11-05/0942-gc-windows.md)";
+
+    /// The popup as the view has it: its rows stay after it closes.
+    #[derive(Debug)]
+    struct Shown {
+        open: bool,
+        labels: Vec<String>,
+        details: Vec<String>,
+        selected: usize,
+        wide: bool,
+        hint: bool,
+    }
+
+    fn popup_of(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Shown {
+        view.read_with(cx, |v, _| {
+            let p = &v.popup;
+            Shown {
+                open: p.is_open(),
+                labels: p.rows().iter().map(|r| r.label.clone()).collect(),
+                details: p.rows().iter().map(|r| r.detail.clone()).collect(),
+                selected: p.selected(),
+                wide: p.wide(),
+                hint: p.hint(),
+            }
+        })
+    }
+
+    fn popup_open(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> bool {
+        popup_of(view, cx).open
+    }
+
+    /// How many times the link picker loaded what it searches.
+    fn link_loads(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> usize {
+        view.read_with(cx, |v, _| v.popup.loads())
+    }
+
+    /// The caret at byte `at`, as a click would leave it.
+    fn put_caret(view: &Entity<PanelView>, cx: &mut VisualTestContext, at: usize) {
+        let f = field(view, cx);
+        cx.update(|_, cx| f.update(cx, |f, cx| f.set_selected_range(at..at, cx)));
+        cx.run_until_parked();
+    }
+
+    /// Where the frame last drawn has the caret, in the window.
+    fn caret_at(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Bounds<Pixels> {
+        tree(cx);
+        view.read_with(cx, |v, cx| v.editor.read(cx).caret_bounds(cx)).expect("the caret was drawn")
+    }
+
+    #[gpui::test]
+    fn typing_hash_word_opens_popup(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        seed_tags(&state(&view, cx));
+        show(&view, cx);
+        type_text(cx, "#wo");
+        let p = popup_of(&view, cx);
+        assert!(p.open && !p.wide, "{p:?}");
+        assert_eq!((p.labels, p.selected), (vec!["#work".to_string()], 0));
+        assert!(find(cx, "Tag suggestions").is_some(), "drawn: {:#?}", tree(cx));
+        let rows: Vec<String> = by_role(cx, "ListItem").into_iter().map(|f| f.label).collect();
+        assert_eq!(rows, ["#work"]);
+    }
+
+    #[gpui::test]
+    fn bare_hash_no_popup(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        seed_tags(&state(&view, cx));
+        show(&view, cx);
+        type_text(cx, "#");
+        assert!(!popup_open(&view, cx));
+        type_text(cx, "zzz");
+        assert!(!popup_open(&view, cx), "no tag matches: closed");
+    }
+
+    #[gpui::test]
+    fn enter_accepts_and_undo_reverts(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        seed_tags(&state(&view, cx));
+        show(&view, cx);
+        type_text(cx, "#wo");
+        keys(cx, "enter");
+        assert_eq!(field_text(cx), "#work", "no trailing space, no newline");
+        assert!(!popup_open(&view, cx), "closes after accepting");
+        keys(cx, "secondary-z");
+        assert_eq!(field_text(cx), "#wo");
+        assert!(!popup_open(&view, cx), "undo does not reopen it");
+    }
+
+    #[gpui::test]
+    fn tab_accepts(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        seed_tags(&state(&view, cx));
+        show(&view, cx);
+        type_text(cx, "see #ho");
+        keys(cx, "tab");
+        assert_eq!(field_text(cx), "see #home");
+    }
+
+    #[gpui::test]
+    fn esc_closes_tag_popup_only(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        seed_tags(&state(&view, cx));
+        show(&view, cx);
+        type_text(cx, "#wo");
+        keys(cx, "escape");
+        assert!(!popup_open(&view, cx));
+        assert!(raised.borrow().is_empty(), "the panel is not hidden: {:?}", raised.borrow());
+        assert_eq!(field_text(cx), "#wo");
+        keys(cx, "escape");
+        assert_eq!(*raised.borrow(), [Input::Esc], "the next Esc hides");
+    }
+
+    /// ↑ and ↓ are the popup's while it is open, ⌥↑ too: the caret stays, and Recent doesn't open.
+    #[gpui::test]
+    fn arrows_move_selection_not_history(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        seed_tags(&state(&view, cx));
+        show(&view, cx);
+        type_text(cx, "#w");
+        assert_eq!(popup_of(&view, cx).labels, ["#work", "#wine"]);
+        keys(cx, "down");
+        assert_eq!(popup_of(&view, cx).selected, 1);
+        keys(cx, "alt-up");
+        assert_eq!(popup_of(&view, cx).selected, 0);
+        keys(cx, "up");
+        assert_eq!(popup_of(&view, cx).selected, 1, "wraps");
+        keys(cx, "up");
+        assert_eq!((caret(&view, cx), raised.borrow().len()), (2, 0), "the first-line ↑ moved nothing else");
+        keys(cx, "down");
+        keys(cx, "enter");
+        assert_eq!(field_text(cx), "#wine");
+    }
+
+    #[gpui::test]
+    fn zero_tags_shows_the_hint_row_and_enter_is_a_no_op(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        type_text(cx, "#a");
+        let p = popup_of(&view, cx);
+        assert!(p.open && p.hint, "{p:?}");
+        assert_eq!(find(cx, popup::HINT).map(|f| f.role).as_deref(), Some("Label"));
+        keys(cx, "enter");
+        assert_eq!(field_text(cx), "#a", "Enter in a hint-only popup does nothing");
+        assert!(popup_open(&view, cx));
+    }
+
+    #[gpui::test]
+    fn opening_the_popup_does_not_touch_the_compose_draft(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        seed_tags(&state(&view, cx));
+        show(&view, cx);
+        type_text(cx, "#wo");
+        assert!(popup_open(&view, cx));
+        assert_eq!(ctl(&view, cx).compose().text, "#wo");
+    }
+
+    /// What the popup is placed by: the caret in the window's coordinates, inside the card at the window's bottom.
+    #[gpui::test]
+    fn caret_position_is_exported_in_window_coordinates(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        type_text(cx, "ab");
+        let first = caret_at(&view, cx);
+        type_text(cx, "cd");
+        assert!(caret_at(&view, cx).left() > first.left(), "moves right with the caret");
+        assert!(first.top() > card_top(&view, cx), "inside the bottom-anchored card: {first:?}");
+        type_text(cx, "\nx");
+        assert!(caret_at(&view, cx).top() > first.top(), "and down a line");
+    }
+
+    #[gpui::test]
+    fn two_brackets_open_the_link_popup_with_days_and_recent_notes(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        on_the_16th(&view, cx);
+        let st = state(&view, cx);
+        note_at(&st, "older note", "2026-11-10T09:00:00-08:00");
+        note_at(&st, "newer note", "2026-11-12T09:00:00-08:00");
+        show(&view, cx);
+        type_text(cx, "[[");
+        let p = popup_of(&view, cx);
+        assert!(p.open && p.wide && !p.hint, "{p:?}");
+        assert_eq!(p.labels, ["Today", "Yesterday", "newer note", "older note"]);
+        assert_eq!(p.details, ["day", "day", "Nov 12", "Nov 10"]);
+        assert_eq!(p.selected, 0);
+        settle(cx);
+        let list = find(cx, "Link suggestions").and_then(|f| f.bounds).expect("drawn");
+        assert_eq!(f32::from(list.size.width), 320.);
+        let detail = testrig::bounds_at(cx, "Nov 12", "detail2").expect("the detail column");
+        assert_eq!(f32::from(detail.size.width), 96.0, "the detail column");
+        assert!(find(cx, "Tag suggestions").is_none());
+    }
+
+    #[gpui::test]
+    fn typing_narrows_and_enter_inserts_a_relative_link_as_one_undo_step(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        on_the_16th(&view, cx);
+        let st = state(&view, cx);
+        note_at(&st, "GC windows", GC);
+        note_at(&st, "lunch", "2026-11-06T12:00:00-08:00");
+        show(&view, cx);
+        type_text(cx, "see [[gc");
+        assert_eq!(popup_of(&view, cx).labels, ["GC windows"]);
+        keys(cx, "enter");
+        let link = format!("see {GC_LINK}");
+        assert_eq!(field_text(cx), link, "no trailing space, no newline");
+        assert_eq!(caret(&view, cx), link.len(), "the caret is after it");
+        assert!(!popup_open(&view, cx));
+        keys(cx, "secondary-z");
+        assert_eq!(field_text(cx), "see [[gc");
+        assert!(!popup_open(&view, cx), "undo does not reopen it");
+    }
+
+    #[gpui::test]
+    fn at_at_opens_it_too_and_a_tag_row_inserts_a_page_link(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        on_the_16th(&view, cx);
+        note_at(&state(&view, cx), "plans #Work", GC);
+        show(&view, cx);
+        type_text(cx, "@@wo");
+        let p = popup_of(&view, cx);
+        assert!(p.open);
+        assert_eq!((p.labels[0].as_str(), p.details[0].as_str()), ("#Work", "tag"));
+        keys(cx, "enter");
+        assert_eq!(field_text(cx), "[#Work](notrino://tag/work)");
+    }
+
+    #[gpui::test]
+    fn esc_closes_the_link_popup_only(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        on_the_16th(&view, cx);
+        note_at(&state(&view, cx), "GC windows", GC);
+        show(&view, cx);
+        type_text(cx, "[[gc");
+        assert!(popup_open(&view, cx));
+        keys(cx, "escape");
+        assert!(!popup_open(&view, cx));
+        assert!(raised.borrow().is_empty(), "the panel is not hidden: {:?}", raised.borrow());
+        assert_eq!(field_text(cx), "[[gc");
+        keys(cx, "escape");
+        assert_eq!(*raised.borrow(), [Input::Esc], "the next Esc hides");
+    }
+
+    #[gpui::test]
+    fn no_candidates_closes_the_popup_and_enter_is_the_editors(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        on_the_16th(&view, cx);
+        note_at(&state(&view, cx), "GC windows", GC);
+        show(&view, cx);
+        type_text(cx, "[[");
+        assert!(popup_open(&view, cx));
+        type_text(cx, "zzzz");
+        assert!(!popup_open(&view, cx), "nothing matches: closed, with no hint row");
+        keys(cx, "enter");
+        assert_eq!(field_text(cx), "[[zzzz\n");
+    }
+
+    /// The caret moved out of the query without an edit. The Slint app's popup stayed, stale, until a key closed it;
+    /// here it closes as the caret leaves. Enter is the editor's.
+    #[gpui::test]
+    fn a_stale_link_popup_only_closes_and_enter_is_the_editors(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        on_the_16th(&view, cx);
+        note_at(&state(&view, cx), "GC windows", GC);
+        show(&view, cx);
+        type_text(cx, "see [[gc");
+        assert!(popup_open(&view, cx));
+        put_caret(&view, cx, 2);
+        assert!(!popup_open(&view, cx), "the caret left the query");
+        keys(cx, "enter");
+        assert!(!popup_open(&view, cx));
+        assert_eq!(field_text(cx), "se\ne [[gc");
+    }
+
+    /// The caret moved inside the query the rows show (no edit since): the rows stay, and Enter puts the pick in place
+    /// of the whole query, with no newline.
+    #[gpui::test]
+    fn enter_with_the_caret_inside_a_visible_link_query_accepts_it(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        on_the_16th(&view, cx);
+        note_at(&state(&view, cx), "GC windows", GC);
+        show(&view, cx);
+        let editor = view.read_with(cx, |v, _| v.editor.clone());
+        for at in [7, 6] {
+            cx.update(|window, cx| editor.update(cx, |e, cx| e.clear(window, cx)));
+            type_text(cx, "see [[gc");
+            assert!(popup_open(&view, cx));
+            put_caret(&view, cx, at);
+            assert_eq!(popup_of(&view, cx).labels, ["GC windows"], "caret {at}");
+            keys(cx, "enter");
+            assert!(!popup_open(&view, cx));
+            assert_eq!(field_text(cx), format!("see {GC_LINK}"), "caret {at}");
+        }
+    }
+
+    #[gpui::test]
+    fn the_popup_switches_between_tags_and_links(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        on_the_16th(&view, cx);
+        seed_tags(&state(&view, cx));
+        show(&view, cx);
+        type_text(cx, "#wo");
+        let p = popup_of(&view, cx);
+        assert_eq!((p.labels, p.wide), (vec!["#work".to_string()], false));
+        type_text(cx, " [[");
+        let p = popup_of(&view, cx);
+        assert!(p.open && p.wide, "{p:?}");
+        assert_eq!(p.labels[..2], ["Today", "Yesterday"]);
+        keys(cx, "backspace backspace backspace");
+        assert_eq!(field_text(cx), "#wo");
+        let p = popup_of(&view, cx);
+        assert!(p.open && !p.wide, "{p:?}");
+        assert_eq!(p.labels, ["#work"]);
+        keys(cx, "enter");
+        assert_eq!(field_text(cx), "#work");
+    }
+
+    /// A press outside the popup closes it and goes no further: on × here (the Slint app's test pressed ⋯, whose system
+    /// menu a test can't show), and on the card's edge. Typing opens it again; with it closed, × closes the panel.
+    #[gpui::test]
+    fn outside_click_closes_the_tag_popup_without_acting_underneath(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        seed_tags(&state(&view, cx));
+        show(&view, cx);
+        type_text(cx, "#wo");
+        assert!(popup_open(&view, cx));
+        click(cx, "Close");
+        assert!(!popup_open(&view, cx));
+        assert!(raised.borrow().is_empty(), "the click did not reach the button: {:?}", raised.borrow());
+        assert_eq!(field_text(cx), "#wo");
+        type_text(cx, "r");
+        assert!(popup_open(&view, cx), "typing opens it again");
+        let edge = gpui::point(px(600.), card_top(&view, cx) + px(5.));
+        cx.simulate_click(edge, Modifiers::none());
+        assert!(!popup_open(&view, cx));
+        assert_eq!((field_text(cx), caret(&view, cx)), ("#wor".to_string(), 4));
+        click(cx, "Close");
+        assert_eq!(*raised.borrow(), [Input::Close]);
+    }
+
+    /// The Slint app's rows take a click too: it picks the row, and the keyboard stays in the editor.
+    #[gpui::test]
+    fn a_click_on_a_row_picks_it(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        seed_tags(&state(&view, cx));
+        show(&view, cx);
+        type_text(cx, "#w");
+        settle(cx);
+        testrig::click_at(cx, "#wine", 1);
+        assert_eq!(field_text(cx), "#wine");
+        assert!(!popup_open(&view, cx));
+        type_text(cx, "!");
+        assert_eq!(field_text(cx), "#wine!");
+    }
+
+    #[gpui::test]
+    fn a_tag_after_an_emoji_is_replaced_whole(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        seed_tags(&state(&view, cx));
+        show(&view, cx);
+        type_text(cx, "👩‍👩‍👧 #wo");
+        assert_eq!(popup_of(&view, cx).labels, ["#work"]);
+        keys(cx, "enter");
+        assert_eq!(field_text(cx), "👩‍👩‍👧 #work");
+    }
+
+    /// "#w" opens it; while "に" is composed, ↓ and ↩ change neither the selection nor the text. Once the input method
+    /// commits, they are the popup's again.
+    #[gpui::test]
+    fn while_composing_the_popup_takes_no_key(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        let st = state(&view, cx);
+        seed_tags(&st);
+        save_note(&st, "e #wonder", chrono::Local::now().fixed_offset());
+        show(&view, cx);
+        type_text(cx, "#w");
+        assert_eq!(popup_of(&view, cx).labels, ["#work", "#wine", "#wonder"]);
+        let f = field(&view, cx);
+        mark_text(cx, &f, "に");
+        keys(cx, "down");
+        keys(cx, "enter");
+        let now = view.read_with(cx, |v, cx| (v.popup.selected(), v.editor.read(cx).text(cx), v.editor.read(cx).is_composing()));
+        assert_eq!(now, (0, "#w".to_string(), true));
+        assert_eq!(f.read_with(cx, |f, _| f.text().to_string()), "#wに", "what is composed stays");
+        commit_text(cx, &f, "o");
+        assert_eq!(popup_of(&view, cx).labels, ["#work", "#wonder"]);
+        keys(cx, "down");
+        assert_eq!(popup_of(&view, cx).selected, 1);
+        keys(cx, "enter");
+        assert_eq!(field_text(cx), "#wonder");
+    }
+
+    /// Eight rows over the first line reach past the card's top: the popup claims that reach before it is drawn, and is
+    /// drawn above the caret once the window has grown by it. Closed, it gives the room back.
+    #[gpui::test]
+    fn a_popup_reaching_above_the_card_claims_that_room_first(cx: &mut TestAppContext) {
+        let (view, ops, cx) = panel_in_a_window(cx);
+        on_the_16th(&view, cx);
+        let st = state(&view, cx);
+        for day in 10..16 {
+            note_at(&st, &format!("note of the {day}th"), &format!("2026-11-{day}T09:00:00-08:00"));
+        }
+        settle(cx);
+        ops.calls.take();
+        type_text(cx, "[[");
+        assert_eq!(popup_of(&view, cx).labels.len(), 8);
+        let caret_top = caret_at(&view, cx).top() - card_top(&view, cx);
+        let reach = f32::from(px(4. + 8. * 24. + 8.) - caret_top).ceil() as i32;
+        assert!(reach > 0, "{caret_top:?}");
+        assert_eq!(claim(&view, cx), Some(reach), "claimed at its first frame");
+        assert!(find(cx, "Link suggestions").is_none(), "not drawn before the window has the room");
+        settle(cx);
+        assert_eq!(ops.at.get(), Rect { y: CARD.y - reach, h: CARD.h + reach, ..CARD }, "the window grew by the reach");
+        let list = find(cx, "Link suggestions").and_then(|f| f.bounds).expect("drawn once the window has the room");
+        let gap = f32::from(caret_at(&view, cx).top() - list.bottom());
+        assert!((gap - 4.).abs() < 0.5, "4 px above the caret (as laid out, to the pixel): {gap}");
+        assert!(list.top() < card_top(&view, cx), "past the card's top: {list:?}");
+        keys(cx, "escape");
+        settle(cx);
+        assert_eq!((claim(&view, cx), ops.at.get()), (None, CARD), "its room given back");
+    }
+
+    /// A hide closes the popup before it does anything else, and ends the link query: the next one loads again. The text
+    /// the drafts folder refused comes back into the editor at the show, and opens nothing.
+    #[gpui::test]
+    fn a_hide_closes_the_popup_first(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        on_the_16th(&view, cx);
+        let st = state(&view, cx);
+        note_at(&st, "GC windows", GC);
+        st.refuse_drafts();
+        show(&view, cx);
+        type_text(cx, "[[gc");
+        settle(cx);
+        assert!(find(cx, "Link suggestions").is_some());
+        assert_eq!((link_loads(&view, cx), claim(&view, cx)), (1, Some(0)));
+        hide(&view, cx);
+        assert!(!popup_open(&view, cx));
+        assert_eq!(claim(&view, cx), None, "its room went with the window");
+        show(&view, cx);
+        assert_eq!(field_text(cx), "[[gc", "the text the drafts folder refused");
+        assert!(!popup_open(&view, cx), "a text loaded opens nothing");
+        assert!(find(cx, "Link suggestions").is_none());
+        type_text(cx, " w");
+        assert_eq!(popup_of(&view, cx).labels, ["GC windows"]);
+        assert_eq!(link_loads(&view, cx), 2, "the hide ended the query");
+        st.allow_drafts();
+    }
+
+    /// The view's part of the Slint app's `the_link_picker_loads_its_sources_once_per_query`: one query loads what the
+    /// picker searches once, keystroke by keystroke; the note a save wrote is in the notes once it is indexed, and the
+    /// notes changing ends the query, so the next keystroke offers it.
+    #[gpui::test]
+    fn a_note_just_saved_is_offered_by_the_next_link_popup(cx: &mut TestAppContext) {
+        let (view, cx, s) = saving_panel(cx, |_| {});
+        type_text(cx, "GC windows");
+        let hold = s.st.io.hold();
+        cmd_return(cx);
+        assert_eq!(s.shell.take(), ["begin", "end", "saved"], "the save hides the panel");
+        show(&view, cx);
+        for key in ["[", "[", "g", "c"] {
+            type_text(cx, key);
+        }
+        assert!(!popup_open(&view, cx), "not saved yet: nothing matches");
+        assert_eq!(link_loads(&view, cx), 1, "one query, one load");
+        drop(hold);
+        land(&s, cx);
+        assert_eq!(s.notes(), 1);
+        // Indexed off this thread; then the notes changed (`notes_hook`, through a loop the rig doesn't run).
+        let since = std::time::Instant::now();
+        while notrino_app::service::recent_logic(&s.st, None, 10).unwrap().is_empty() {
+            assert!(since.elapsed() < Duration::from_secs(10), "the note was never indexed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        s.ctl.notes_changed();
+        settle(cx);
+        type_text(cx, " w");
+        assert_eq!(popup_of(&view, cx).labels, ["GC windows"]);
+        assert_eq!(link_loads(&view, cx), 2);
     }
 }

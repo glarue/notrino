@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use gpui::{div, prelude::*, px, relative, Action, App, Bounds, Context, Entity, EntityInputHandler as _, EventEmitter};
 use gpui::{Focusable as _, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Subscription, Window};
-use gpui_component::input::{Backspace, Copy, CorrectSpelling, Cut, Escape, Indent, IndentInline, Outdent, OutdentInline};
+use gpui_component::input::{Backspace, Copy, CorrectSpelling, Cut, Enter, Escape, Indent, IndentInline, Outdent};
 use gpui_component::input::{InputEvent, Misspelling, Rope, RopeExt as _, Textarea, TextareaState};
-use gpui_component::input::{Paste, Redo, SelectAll, Undo};
+use gpui_component::input::{OutdentInline, Paste, Redo, SelectAll, Undo};
 use gpui_component::Size;
 use notrino_app::panel::textkeys::{indent_item, row_span};
 
@@ -512,7 +512,8 @@ impl Editor {
     /// While composing, the library's ⌘] and ⌘[ commit the half-composed text and never end the undo step it opened,
     /// and its Redo records that text as a step. Cut and Copy take what the input method has selected of it, and Paste
     /// replaces it, while the input method still has it and puts it in again. A selection made meanwhile is lost at the
-    /// next letter. They do nothing then.
+    /// next letter. Its ↩ drops the half-composed text and starts a line (the input method has the key first; one it
+    /// lets go reaches the field). They do nothing then.
     fn hold_while_composing(&mut self, cx: &mut Context<Self>) {
         if self.field_composes(cx) {
             cx.stop_propagation();
@@ -651,6 +652,11 @@ impl Render for Editor {
             .capture_action(cx.listener(|e, _: &Copy, _, cx| e.hold_while_composing(cx)))
             .capture_action(cx.listener(|e, _: &Paste, _, cx| e.hold_while_composing(cx)))
             .capture_action(cx.listener(|e, _: &SelectAll, _, cx| e.hold_while_composing(cx)))
+            .capture_action(cx.listener(|e, a: &Enter, _, cx| {
+                if !a.secondary {
+                    e.hold_while_composing(cx);
+                }
+            }))
             .capture_action(cx.listener(Self::correct))
             .capture_action(cx.listener(Self::escape))
             .capture_action(cx.listener(Self::undo))

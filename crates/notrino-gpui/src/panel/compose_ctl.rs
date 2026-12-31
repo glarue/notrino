@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use notrino_app::appstate::AppState;
 use notrino_app::error::{self, AppError, Notice, Op};
 use notrino_app::io_worker::Arrived;
@@ -94,6 +94,8 @@ pub struct ComposeCtl {
     came_back: Arc<Mutex<Vec<CameBack>>>,
     /// The time a save is given, when a test fixes it (`set_now`).
     clock: Cell<Option<DateTime<FixedOffset>>>,
+    /// The notes changed since the view last asked (`take_notes_changed`).
+    notes_new: Cell<bool>,
     me: Weak<ComposeCtl>,
     id: u64,
 }
@@ -115,6 +117,7 @@ impl ComposeCtl {
             save_hooks: RefCell::default(),
             came_back: Arc::default(),
             clock: Cell::new(None),
+            notes_new: Cell::new(false),
             me: me.clone(),
             id,
         });
@@ -505,15 +508,26 @@ impl ComposeCtl {
 
     /// The notes changed (a save was indexed, the watcher or a wake found changes), or a wake tried the drafts waiting in
     /// memory again: the drafts are listed again (`Compose::refresh_drafts`; 2b adds the notes list), and the icon
-    /// follows the drafts waiting in memory (`sync_waiting`).
+    /// follows the drafts waiting in memory (`sync_waiting`). The view hears of it at the redraw (`take_notes_changed`).
     pub fn notes_changed(&self) {
+        self.notes_new.set(true);
         self.compose.borrow_mut().refresh_drafts(&self.st);
         self.sync_waiting();
         self.render();
     }
 
+    /// Whether the notes changed since the last call: what the link picker searches is out of date.
+    pub fn take_notes_changed(&self) -> bool {
+        self.notes_new.take()
+    }
+
     fn now(&self) -> DateTime<FixedOffset> {
         self.clock.get().unwrap_or_else(|| chrono::Local::now().fixed_offset())
+    }
+
+    /// The day the link picker's Today is.
+    pub fn today(&self) -> NaiveDate {
+        self.now().date_naive()
     }
 
     /// Fixes the time saves are given (tests only).
