@@ -1,4 +1,4 @@
-//! Spell checking behind a small trait: NSSpellChecker on macOS, nothing elsewhere.
+//! Spell checking behind a small trait: NSSpellChecker on macOS, ISpellChecker on Windows, nothing elsewhere.
 //! All ranges are UTF-8 byte ranges into the text handed in (what Slint's text offsets use).
 use std::ops::Range;
 use std::time::{Duration, Instant};
@@ -9,6 +9,8 @@ pub mod para;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(windows)]
+pub mod windows;
 
 pub trait SpellChecker: Send {
     /// Whether it checks anything: `NoSpell` doesn't, so the app offers no spelling at all.
@@ -31,10 +33,15 @@ pub trait SpellChecker: Send {
     fn ignore(&self, word: &str);
 }
 
-/// The platform's spell checker.
+/// The platform's spell checker. On Windows `NoSpell` when the system has none to give (`WinSpell::new`).
 pub fn system() -> Box<dyn SpellChecker> {
     #[cfg(target_os = "macos")]
     return Box::new(macos::MacSpell::new());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return match self::windows::WinSpell::new() {
+        Some(s) => Box::new(s),
+        None => Box::new(none::NoSpell),
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
     return Box::new(none::NoSpell);
 }
