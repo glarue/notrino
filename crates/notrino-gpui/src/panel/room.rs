@@ -144,6 +144,11 @@ impl Room {
         s.sizer.rest().top - s.ceiling
     }
 
+    /// What claimed `px` above the card may be drawn: the window has that room, or all the room there is.
+    pub fn has_room(&self, px: i32) -> bool {
+        self.card_top() >= px.min(self.room_above())
+    }
+
     /// What `c` claims now, if anything.
     #[cfg(test)]
     pub fn claim(&self, c: Claim) -> Option<i32> {
