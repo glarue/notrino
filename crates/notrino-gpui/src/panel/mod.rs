@@ -3,10 +3,12 @@
 //! shell host drives it through (`ops`), and the native window on this system (`host`).
 pub mod compose_ctl;
 pub mod editor;
+pub mod footer;
 pub mod frames;
 pub mod host;
 pub mod menu;
 pub mod ops;
+pub mod prompt;
 pub mod room;
 pub mod spelling;
 pub mod styling;

@@ -4,8 +4,9 @@ use gpui::{actions, App, KeyBinding, Keystroke, OperatingSystem};
 actions!(
     panel,
     [
-        Dismiss, QuitApp, Save, RowStart, RowEnd, SelectRowStart, SelectRowEnd, DeleteToRowStart, ItemIndent, ItemOutdent,
-        Bold, Italic, NoKey, IgnoreSpelling, ToggleSpelling, AttachPicture
+        QuitApp, Save, RowStart, RowEnd, SelectRowStart, SelectRowEnd, DeleteToRowStart, ItemIndent, ItemOutdent, Bold,
+        Italic, NoKey, IgnoreSpelling, ToggleSpelling, AttachPicture, NewNote, OpenSettings, OpenBrowse, OpenSearch,
+        OpenRecent, SwitchMode, RestoreDraft, ToggleFormatBar, OpenMenu, LineButton, ToggleAutoShot
     ]
 );
 
@@ -15,17 +16,26 @@ pub const PANEL: &str = "NotrinoPanel";
 /// The key context of gpui-component's fields.
 const FIELD: &str = "Input";
 
-/// The panel's keys and its editor's, bound once, after `gpui_component::init`. The field's own Escape (context "Input",
-/// deeper) goes first, and lets the key go on when it has nothing to do; then this one dismisses the panel. Its own
-/// ⌘↩ inserts nothing and lets the key go on too: then this one saves.
+/// The panel's keys and its editor's, bound once, after `gpui_component::init`. The field's own ⌘↩ inserts nothing and
+/// lets the key go on: then this one saves. Esc is no binding: the card hears it as a key (`PanelView::key_down`), which
+/// tells a held key from a new press. The field's own Escape goes first, and lets the key go on when it has nothing to
+/// do. ⌘F is the field's search too: bound in the field's context as well, after the library's, so the panel's wins.
 pub fn bind_panel(cx: &mut App) {
-    let (quit, save) = if cfg!(target_os = "macos") { ("cmd-q", "cmd-enter") } else { ("ctrl-q", "ctrl-enter") };
+    // GPUI's bindings take no "secondary".
+    let k = |mac: &'static str, other: &'static str| if cfg!(target_os = "macos") { mac } else { other };
     cx.bind_keys([
-        KeyBinding::new("escape", Dismiss, Some(PANEL)),
-        KeyBinding::new(quit, QuitApp, Some(PANEL)),
-        KeyBinding::new(save, Save, Some(PANEL)),
+        KeyBinding::new(k("cmd-q", "ctrl-q"), QuitApp, Some(PANEL)),
+        KeyBinding::new(k("cmd-enter", "ctrl-enter"), Save, Some(PANEL)),
+        KeyBinding::new(k("cmd-n", "ctrl-n"), NewNote, Some(PANEL)),
+        KeyBinding::new(k("cmd-,", "ctrl-,"), OpenSettings, Some(PANEL)),
+        KeyBinding::new(k("shift-cmd-b", "ctrl-shift-b"), OpenBrowse, Some(PANEL)),
+        KeyBinding::new(k("cmd-f", "ctrl-f"), OpenSearch, Some(PANEL)),
+        KeyBinding::new("alt-up", OpenRecent, Some(PANEL)),
+        KeyBinding::new(k("cmd-e", "ctrl-e"), SwitchMode, Some(PANEL)),
+        KeyBinding::new(k("alt-cmd-z", "ctrl-alt-z"), RestoreDraft, Some(PANEL)),
     ]);
     bind_editor(cx);
+    cx.bind_keys([KeyBinding::new(k("cmd-f", "ctrl-f"), OpenSearch, Some(FIELD))]);
 }
 
 /// The editor's keys, bound once, after `gpui_component::init`: a later binding wins, so in a field these take the
@@ -72,7 +82,8 @@ pub fn label(spec: &str) -> String {
     label_for(spec, cfg!(target_os = "macos"))
 }
 
-fn label_for(spec: &str, mac: bool) -> String {
+/// `label` as the Mac (`mac`) or the other systems write it.
+pub fn label_for(spec: &str, mac: bool) -> String {
     // "cmd" stays the platform key here; what it is called off the Mac is this function's own rule.
     let Ok(stroke) = Keystroke::parse_with_os(spec, OperatingSystem::Mac) else {
         debug_assert!(false, "{spec:?} is no key");
@@ -123,5 +134,12 @@ mod tests {
             assert_eq!(label_for(spec, false), other);
         }
         assert_eq!(label("cmd-enter"), if cfg!(target_os = "macos") { "⌘↩" } else { "Ctrl+Enter" });
+    }
+
+    #[test]
+    fn key_labels_follow_the_system() {
+        let mac = cfg!(target_os = "macos");
+        assert_eq!(label("cmd-enter"), if mac { "⌘↩" } else { "Ctrl+Enter" });
+        assert_eq!(label("alt-up"), if mac { "⌥↑" } else { "Alt+↑" });
     }
 }

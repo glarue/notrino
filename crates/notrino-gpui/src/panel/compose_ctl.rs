@@ -228,6 +228,45 @@ impl ComposeCtl {
         }
     }
 
+    /// ⌥⌘Z, ↺, the ⋯ menu's row, and ⌘Z over a box that holds nothing, with `text` in the editor: the Slint app's
+    /// `Ctl::restore_draft` with no id, the new note's part. The newest draft of a new note comes back (call 2: never one
+    /// with a note of its own, which stays listed). The text is written as the current draft first
+    /// (`Compose::ready_to_restore`); refused there, nothing is restored and the line says why. Over text the refusal's
+    /// line says to clear it (`Compose::restore_draft`). True when a draft came back: `take_load` gives its text.
+    pub fn restore(self: &Rc<Self>, text: &str) -> bool {
+        self.compose.borrow_mut().text = text.to_string();
+        // Task 12: a box that holds nothing, with a discard waiting for its Undo, takes that back first (`undo_discard`).
+        let newest = service::list_drafts_logic(&self.st).ok().and_then(|v| v.into_iter().find(|d| d.target.is_none()));
+        let id = newest.map(|d| d.id);
+        if id.is_some() {
+            let ready = self.compose.borrow_mut().ready_to_restore(&self.st);
+            self.sync_waiting(); // the write retried them
+            if !ready {
+                self.render();
+                self.kick();
+                return false;
+            }
+        }
+        let restored = match id.as_deref() {
+            Some(id) => self.compose.borrow_mut().restore_draft(&self.st, Some(id)),
+            // With none of its own, text in the box still gets the refusal's line, which comes before any list.
+            None if !text.trim().is_empty() => self.compose.borrow_mut().restore_draft(&self.st, None),
+            None => false,
+        };
+        if restored {
+            *self.load.borrow_mut() = Some(self.compose.borrow().text.clone());
+        }
+        self.render();
+        self.kick();
+        restored
+    }
+
+    /// The drafts are listed again (`Compose::refresh_drafts`): before the ⋯ menu opens, so its Restore row is right.
+    pub fn refresh_drafts(&self) {
+        self.compose.borrow_mut().refresh_drafts(&self.st);
+        self.render();
+    }
+
     /// Text the editor is to hold now (a show's, or the text a refused dismissal kept), once.
     pub fn take_load(&self) -> Option<String> {
         self.load.borrow_mut().take()
@@ -1083,7 +1122,8 @@ pub(crate) mod tests {
 
     /// The first show after an update is ready shows its line, with Restart, for `READY_HINT_MS`; the next show doesn't.
     /// A newer version ready says so once too, and its line ends once the update isn't ready. (The Slint app's test
-    /// also has a delete's Undo over the line, and Restart itself: they come with the footer's buttons.)
+    /// also has Restart itself, which is the view's `the_ready_line_restarts_from_its_button`, and a delete's Undo over
+    /// the line: Task 12.)
     #[test]
     fn the_ready_hint_shows_once() {
         let r = rig();
@@ -1107,6 +1147,78 @@ pub(crate) mod tests {
         assert_eq!(shown(&r.ctl), hint("0.1.2"));
         r.ctl.end_ready_hint();
         assert_eq!(shown(&r.ctl), (None, None), "the line ends with the update");
+    }
+
+    // --- restore (⌥⌘Z, ↺, the menu's row, ⌘Z over a box that holds nothing)
+
+    /// The panel opened again while the save is out, and its kept draft restored: once the save lands, the editor still
+    /// holds the text (saving it again makes the note twice; nothing is lost).
+    #[test]
+    fn a_draft_restored_meanwhile_is_not_deleted_when_its_save_lands() {
+        let r = rig();
+        r.ctl.fresh_show();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        r.ctl.fresh_show();
+        assert_eq!(r.ctl.take_load(), None, "blank");
+        assert!(r.ctl.restore(""));
+        assert_eq!(r.ctl.take_load().as_deref(), Some("a"));
+        drop(hold);
+        land(&r);
+        assert_eq!(r.ctl.take_load(), None, "the editor keeps its text");
+        assert_eq!(r.ctl.compose().text, "a");
+        assert_eq!(note_files(r._d.path()).len(), 1);
+    }
+
+    /// A save is out (the notes folder held) and its hide keeps its text as the draft it takes back. The panel opened
+    /// again, that draft is restored and a hide keeps it again: the new draft is the one the save takes back, so nothing
+    /// says "Draft kept", and once the save lands no draft repeats the note.
+    #[test]
+    fn a_draft_restored_while_a_save_stalls_is_taken_back_once_it_lands() {
+        let r = rig_with_short_timeouts();
+        r.ctl.fresh_show();
+        r.ctl.edited("a");
+        let hold = r.st.io.hold();
+        r.ctl.save("a");
+        hide_after_save(&r, "a");
+        r.ctl.fresh_show();
+        assert!(r.ctl.restore(""));
+        assert_eq!(r.ctl.take_load().as_deref(), Some("a"));
+        assert!(r.ctl.release("a"));
+        r.ctl.hidden("a");
+        assert!(r.heard.said().is_empty(), "the save may still write it all");
+        drop(hold);
+        land(&r);
+        assert!(drafts(&r.st).is_empty());
+        assert_eq!((r.heard.said(), note_files(r._d.path()).len()), (vec!["Saved".to_string()], 1));
+    }
+
+    /// The notes folder stops answering (held here) as a draft is restored: the restore never waits on it (the drafts are
+    /// in this computer's data folder), so the draft is in the editor and out of the list.
+    #[test]
+    fn a_restore_while_the_notes_folder_stalls_goes_on() {
+        let r = rig_with(|st| st.timeouts.draft = ms(20));
+        r.st.drafts.push("my draft", None, DraftMode::New, None, None, &[], now()).unwrap().expect("a draft");
+        let hold = r.st.io.hold();
+        assert!(r.ctl.restore(""));
+        assert_eq!(r.ctl.take_load().as_deref().map(str::trim), Some("my draft"));
+        assert_eq!(r.ctl.compose().line(), None);
+        assert!(drafts(&r.st).is_empty());
+        drop(hold);
+    }
+
+    /// Over text nothing is restored, and the line says why; the draft stays listed.
+    #[test]
+    fn a_restore_over_text_is_refused_with_its_line() {
+        let r = rig();
+        r.st.drafts.push("kept", None, DraftMode::New, None, None, &[], now()).unwrap().expect("a draft");
+        r.ctl.fresh_show();
+        r.ctl.edited("typed");
+        assert!(!r.ctl.restore("typed"));
+        assert_eq!(line(&r.ctl), (Some("Editor isn't empty · clear it to restore".into()), true));
+        assert_eq!((drafts(&r.st), r.ctl.take_load()), (vec!["kept".to_string()], None));
     }
 
     /// The ready line never covers another: a blocked line up at a show keeps it waiting, not taken, for a later show

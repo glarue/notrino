@@ -6,34 +6,39 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{canvas, div, prelude::*, px, App, Context, Div, Entity, FocusHandle, Focusable, MouseDownEvent, Role};
-use gpui::{Subscription, Window};
+use gpui::{canvas, div, prelude::*, px, App, Context, Div, Entity, FocusHandle, Focusable, KeyDownEvent, MouseDownEvent};
+use gpui::{Pixels, Point, Size, Subscription, Window};
+use gpui_component::input::Undo;
+use gpui_component::native_menu::NativeMenu;
 use notrino_app::appstate::AppState;
 use notrino_app::placement::Rect;
+use notrino_app::panel::compose::LineAction;
 use notrino_app::settings::store::{Apply, SettingsStore};
 use notrino_app::shell::Input;
+use notrino_app::sizer::Claim;
 use notrino_app::spell::SpellChecker;
 use notrino_app::theme::tokens::Tokens;
 use notrino_core::Settings;
 
 use super::compose_ctl::ComposeCtl;
 use super::editor::{Editor, EditorEvent};
+use super::footer::{self, Measured, FORMAT_BAR_H};
 use super::frames::{self, Frames};
+use super::menu::{self, Item};
 use super::ops::{NullPanel, PanelOps};
-use super::room::{Room, CHROME_H, EDITOR_MAX, EDITOR_MIN, FOOTER_H, PAD, PAD_TOP};
+use super::prompt::Bubble;
+use super::room::{Room, CHROME_H, EDITOR_MAX, EDITOR_MIN, PAD, PAD_TOP};
 use super::spelling::Speller;
 use super::{CARD_RADIUS, PANEL_W};
 use crate::dispatch::defer_native;
 use crate::fonts::Fonts;
-use crate::keys::{self, Dismiss, QuitApp, Save, ToggleSpelling};
+use crate::keys::{self, LineButton, NewNote, OpenBrowse, OpenMenu, OpenRecent, OpenSearch, OpenSettings, QuitApp};
+use crate::keys::{RestoreDraft, Save, SwitchMode, ToggleFormatBar, ToggleSpelling};
 use crate::settings::{MotionGlobal, SettingsGlobal};
-use crate::theme::{color, ThemeGlobal, FONT_PX, RADIUS_PX};
-use crate::Named;
+use crate::theme::{color, ThemeGlobal, FONT_PX};
 
 /// The card's outline. It takes its room from the padding, as the Slint app draws it over the card.
 const BORDER: f32 = 1.0;
-/// Above the footer's buttons.
-const FOOTER_GAP: f32 = 6.0;
 
 /// What the panel has of the app. Made at launch: the settings store takes a settings file changed later for a hand
 /// edit, which it keeps.
@@ -98,7 +103,18 @@ pub struct PanelView {
     /// A composition is ending before the controller's text loads (`load_after_composition`).
     ending: Cell<bool>,
     frames: Rc<Frames>,
+    /// Aa's bar shows.
+    format_bar: bool,
+    measured: Rc<Measured>,
+    bubble: Option<Open>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The bubble while it is open: how large it is, and the room it claimed above the card, which it waits for.
+struct Open {
+    bubble: Bubble,
+    size: Size<Pixels>,
+    claim: i32,
 }
 
 impl PanelView {
@@ -124,12 +140,26 @@ impl PanelView {
             cx.observe_global::<SettingsGlobal>(|this, cx| {
                 let on = cx.global::<SettingsGlobal>().0.spell_check;
                 this.editor.update(cx, |e, cx| e.set_spelling(on, cx));
+                cx.notify(); // where the mark goes
             }),
         ];
         deps.redraw.set(Self::redraw_hook(window, cx));
         let ops: Rc<dyn PanelOps> = Rc::new(NullPanel::default());
         let room = Self::room_over(ops.clone(), window, cx);
-        PanelView { raise, deps, editor, focus: cx.focus_handle(), room, ops, ending: Cell::new(false), frames: Rc::default(), _subscriptions }
+        PanelView {
+            raise,
+            deps,
+            editor,
+            focus: cx.focus_handle(),
+            room,
+            ops,
+            ending: Cell::new(false),
+            frames: Rc::default(),
+            format_bar: false,
+            measured: Rc::default(),
+            bubble: None,
+            _subscriptions,
+        }
     }
 
     /// The panel's native window, which grows and shrinks with the card.
@@ -157,6 +187,11 @@ impl PanelView {
     }
 
     fn redrawn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The bubble shows the line it opened on: another line closes it.
+        let line = self.deps.ctl.compose().line_full();
+        if self.bubble.as_ref().is_some_and(|b| line.as_deref() != Some(&*b.bubble.text)) {
+            self.close_bubble(cx);
+        }
         if self.editor.read(cx).is_composing() {
             if self.deps.ctl.has_load() && !self.ending.replace(true) {
                 self.load_after_composition(window, cx);
@@ -233,6 +268,7 @@ impl PanelView {
     /// A new show, on `card`, at rest: blank, or with the text a dismissal the drafts folder refused kept.
     pub fn fresh_show(&mut self, card: Rect, work: Rect, window: &mut Window, cx: &mut Context<Self>) {
         self.room.shown(card, work);
+        self.bubble = None;
         self.deps.ctl.fresh_show();
         self.load_from_ctl(window, cx);
         self.frames.new_show();
@@ -249,6 +285,7 @@ impl PanelView {
     /// (`ComposeCtl::hidden`). The editor is left blank, or with the text the drafts folder refused.
     pub fn hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.room.hidden();
+        self.bubble = None;
         let text = self.editor.update(cx, |e, cx| {
             e.drop_composition(window, cx);
             e.text(cx)
@@ -305,14 +342,34 @@ impl PanelView {
         }
     }
 
+    /// What the card holds besides the editor: the padding and the footer, and Aa's bar while it shows.
+    fn chrome_h(&self) -> i32 {
+        CHROME_H + if self.format_bar { FORMAT_BAR_H } else { 0 }
+    }
+
     /// Asks for the card its text wants. The same again costs nothing.
     fn fit(&self, cx: &mut Context<Self>) {
         let text_h = self.editor.read(cx).content_h(cx).ceil() as i32;
-        self.room.want(CHROME_H + text_h.clamp(EDITOR_MIN, EDITOR_MAX), cx);
+        self.room.want(self.chrome_h() + text_h.clamp(EDITOR_MIN, EDITOR_MAX), cx);
     }
 
-    fn dismiss(&mut self, _: &Dismiss, _: &mut Window, _: &mut Context<Self>) {
+    /// A key in the card, after the bindings let it go on (the field's Escape does, with nothing to do): Esc closes the
+    /// innermost thing, the bubble first (Tasks 11 and 12 add theirs), and else the panel. Held, it does nothing after
+    /// its first step. A key while an input method composes never gets here: the editor keeps Esc then.
+    fn key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.key != "escape" || ev.keystroke.modifiers.modified() {
+            return;
+        }
+        cx.stop_propagation();
+        if ev.is_held || self.close_bubble(cx) {
+            return;
+        }
         (self.raise)(Input::Esc);
+    }
+
+    /// The footer's ×.
+    pub(super) fn close(&self) {
+        (self.raise)(Input::Close);
     }
 
     fn quit(&mut self, _: &QuitApp, _: &mut Window, _: &mut Context<Self>) {
@@ -322,7 +379,7 @@ impl PanelView {
     /// ⌘↩: the compose controller saves the committed text (`ComposeCtl::save`), on the job task's next turn, outside
     /// any GPUI update: the hide that follows hides the window. Nothing while an input method composes: what it holds
     /// isn't text yet, and the key may be its own. Nothing over a box with nothing to save (`ComposeCtl::can_save`).
-    fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
         if self.editor.read(cx).is_composing() || !self.deps.ctl.can_save() {
             return;
         }
@@ -352,6 +409,115 @@ impl PanelView {
         // Logged when it fails; the next change tries again.
         let _ = self.deps.settings.flush();
     }
+
+    pub(super) fn format_bar(&self) -> bool {
+        self.format_bar
+    }
+
+    pub(super) fn measured(&self) -> &Rc<Measured> {
+        &self.measured
+    }
+
+    /// Aa: its bar shows or goes, and the card asks for its 30 px or gives them back.
+    pub(super) fn toggle_format_bar(&mut self, cx: &mut Context<Self>) {
+        self.format_bar = !self.format_bar;
+        self.fit(cx);
+        cx.notify();
+    }
+
+    /// The bar's B and I: the selection is wrapped in `marker`, as ⌘B and ⌘I do (`Editor::wrap`).
+    pub(super) fn wrap(&mut self, marker: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.wrap(marker, window, cx));
+    }
+
+    /// ⌥⌘Z, ↺, the menu's row, and ⌘Z over a box that holds nothing (`undo_passed_on`): the newest draft of a new note
+    /// comes back into the editor, its caret at the end, with nothing to undo (`ComposeCtl::restore`). Nothing while an
+    /// input method composes.
+    pub(super) fn restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.read(cx).is_composing() {
+            return;
+        }
+        let text = self.text(cx);
+        if self.deps.ctl.restore(&text) {
+            if let Some(text) = self.deps.ctl.take_load() {
+                self.editor.update(cx, |e, cx| e.load(&text, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The field's Undo with nothing to undo goes on to here (pick 2): over a box that holds nothing it restores.
+    fn undo_passed_on(&mut self, _: &Undo, window: &mut Window, cx: &mut Context<Self>) {
+        if self.text(cx).is_empty() {
+            self.restore(window, cx);
+        }
+    }
+
+    /// The ⋯ menu's rows, with the drafts listed again first, so that Restore is right.
+    pub(super) fn menu_items(&self) -> Vec<Item> {
+        let ctl = &self.deps.ctl;
+        ctl.refresh_drafts();
+        footer::menu_items(&ctl.compose(), ctl.top(), cfg!(target_os = "macos"))
+    }
+
+    /// The ⋯ menu, the system's, at `at`. It runs from a task of its own (`NativeMenu::show`); a row picked comes back
+    /// as its action, to the keyboard's element, and on to the card.
+    pub(super) fn open_menu(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        menu::build(self.menu_items(), NativeMenu::new()).show(at, window, cx);
+    }
+
+    /// A click on the cut line: the bubble opens with the line whole, or closes. It asks for its room above the card
+    /// first and is drawn once the window has it (`bubble_ready`).
+    pub(super) fn toggle_bubble(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_bubble(cx) {
+            return;
+        }
+        let Some(text) = self.deps.ctl.compose().line_full() else { return };
+        let bubble = Bubble { text: text.into() };
+        let size = bubble.size(cx.global::<Fonts>().ui.clone(), window);
+        let claim = f32::from(size.height + px(super::prompt::GAP)).ceil() as i32;
+        self.room.claim_above(Claim::Popup, claim, cx);
+        self.bubble = Some(Open { bubble, size, claim });
+        cx.notify();
+    }
+
+    /// Closes the bubble and gives its room back; false when it wasn't open.
+    fn close_bubble(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.bubble.take().is_none() {
+            return false;
+        }
+        self.room.release(Claim::Popup, cx);
+        cx.notify();
+        true
+    }
+
+    /// The bubble may be drawn: the window has the room it claimed, or all the room there is.
+    fn bubble_ready(&self, claim: i32) -> bool {
+        self.room.card_top() >= claim.min(self.room.room_above())
+    }
+
+    /// A press outside the bubble closes it; one on the line is the line's (its click closes it).
+    fn pressed_out_of_bubble(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        if !self.measured.line.get().is_some_and(|l| l.contains(&ev.position)) {
+            self.close_bubble(cx);
+        }
+    }
+
+    /// The line's button: Restart restarts to the update ready; Undo is Task 12's.
+    pub(super) fn line_button(&mut self, _: &mut Context<Self>) {
+        let action = self.deps.ctl.compose().line_button();
+        if action == Some(LineAction::Restart) {
+            (self.raise)(Input::RestartToUpdate);
+        }
+    }
+
+    /// ⌘N: over the new note it does nothing, and the text stays (a note's is 2b's).
+    fn new_note(&mut self, _: &NewNote, _: &mut Window, _: &mut Context<Self>) {}
+
+    /// ⌘, and the menu's Settings… row.
+    fn open_settings(&mut self, _: &OpenSettings, _: &mut Window, _: &mut Context<Self>) {
+        (self.raise)(Input::OpenSettings);
+    }
 }
 
 /// The card, empty: its color, corners and outline (on Windows the panel's only edge). `k` is as see-through as the
@@ -361,26 +527,20 @@ fn card(k: &Tokens) -> Div {
 }
 
 impl Render for PanelView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<ThemeGlobal>();
         let k = theme.tokens.see_through(theme.card_alpha);
         let ui_font = cx.global::<Fonts>().ui.clone();
         // The room gives at most what the text wanted (`fit`), so the editor takes all that is left of it.
         let card_h = self.room.card_h();
-        self.editor.update(cx, |e, cx| e.set_height(px((card_h - CHROME_H).max(0) as f32), cx));
-        let close = div()
-            .id("close")
-            .role(Role::Button)
-            .named("Close")
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .rounded(px(RADIUS_PX))
-            .hover(|s| s.bg(color(k.hover)))
-            .cursor_pointer()
-            .on_click(cx.listener(|this, _, _, _| (this.raise)(Input::Close)))
-            .child("×");
-        let footer = div().flex_none().h(px(FOOTER_H as f32)).pt(px(FOOTER_GAP)).flex().justify_end().child(close);
+        let chrome_h = self.chrome_h();
+        self.editor.update(cx, |e, cx| e.set_height(px((card_h - chrome_h).max(0) as f32), cx));
+        let footer = footer::footer(self, cx);
+        let bubble = self.bubble.as_ref().filter(|b| self.bubble_ready(b.claim)).zip(self.measured.line.get()).map(|(b, line)| {
+            let at = Bubble::place(b.size, line, window.viewport_size().width);
+            let error = self.deps.ctl.compose().line_is_error();
+            b.bubble.render(at, b.size, error, &k).on_mouse_down_out(cx.listener(|this, ev, _, cx| this.pressed_out_of_bubble(ev, cx)))
+        });
         let (view, frames) = (cx.weak_entity(), self.frames.clone());
         // Painted last in every frame. A text's first layout tells how it wraps to no observer, so the room is asked
         // again once the frame is done.
@@ -401,10 +561,22 @@ impl Render for PanelView {
                 window.prevent_default();
                 this.pressed(ev, cx);
             }))
-            .on_action(cx.listener(Self::dismiss))
+            .on_key_down(cx.listener(Self::key_down))
             .on_action(cx.listener(Self::quit))
             .on_action(cx.listener(Self::save))
             .on_action(cx.listener(Self::toggle_spelling))
+            .on_action(cx.listener(Self::undo_passed_on))
+            .on_action(cx.listener(|this, _: &RestoreDraft, window, cx| this.restore(window, cx)))
+            .on_action(cx.listener(Self::new_note))
+            .on_action(cx.listener(Self::open_settings))
+            .on_action(cx.listener(|this, _: &ToggleFormatBar, _, cx| this.toggle_format_bar(cx)))
+            .on_action(cx.listener(|this, _: &OpenMenu, window, cx| this.open_menu(window.mouse_position(), window, cx)))
+            .on_action(cx.listener(|this, _: &LineButton, _, cx| this.line_button(cx)))
+            // Call 1: bound, and nothing yet.
+            .on_action(|_: &OpenSearch, _, _| {})
+            .on_action(|_: &OpenRecent, _, _| {})
+            .on_action(|_: &OpenBrowse, _, _| {})
+            .on_action(|_: &SwitchMode, _, _| {})
             .flex_none()
             .w(px(PANEL_W))
             .h(px(card_h as f32))
@@ -418,9 +590,10 @@ impl Render for PanelView {
             .text_color(color(k.fg))
             .child(self.editor.clone())
             .child(footer)
+            .children(footer::corner_mark(cx))
             .child(after.absolute().size_0());
         // The window is larger than the card while something has room above it, and on Windows as the card shrinks.
-        div().size_full().flex().flex_col().justify_end().child(card)
+        div().size_full().flex().flex_col().justify_end().child(card).children(bubble)
     }
 }
 
@@ -431,7 +604,8 @@ pub(crate) mod tests {
     use crate::panel::compose_ctl::tests::{current_draft, drafts, hooks, note_files, Heard};
     use crate::panel::compose_ctl::{Hooks, SaveHooks};
     use crate::panel::ops::FakePanel;
-    use crate::testrig::{self, by_role, click, commit_text, find, keys, mark_text, next_frame, type_text};
+    use crate::panel::room::FOOTER_H;
+    use crate::testrig::{self, by_role, click, commit_text, find, keys, mark_text, next_frame, tree, type_text};
     use gpui::{Bounds, Modifiers, MouseButton, Pixels, TestAppContext, VisualTestContext};
     use gpui_component::input::TextareaState;
     use notrino_app::motion::config::{EditorCfg, MotionConfig};
@@ -565,7 +739,8 @@ pub(crate) mod tests {
         assert_eq!(fields[0].label, "");
     }
 
-    /// Where the text and Close are drawn in the card, which is at the window's bottom.
+    /// Where the text and the footer's last buttons, Close then Save, are drawn in the card, which is at the window's
+    /// bottom.
     #[gpui::test]
     fn the_text_and_the_footer_sit_where_the_slint_app_has_them(cx: &mut TestAppContext) {
         let (view, cx, _) = panel(cx);
@@ -576,8 +751,10 @@ pub(crate) mod tests {
         let at = |b: Bounds<Pixels>| (f32::from(b.left()), f32::from(b.top()) - top);
         let text = f.read_with(cx, |f, _| f.text_bounds()).expect("the field was drawn");
         assert_eq!(at(text), (14. + 6., 26. + 4.), "the padding, then the editor's own 6 and 4");
+        let save = find(cx, "Save").and_then(|c| c.bounds).expect("Save was drawn");
+        assert_eq!(f32::from(save.right()), 640. - 14.);
         let close = find(cx, "Close").and_then(|c| c.bounds).expect("Close was drawn");
-        assert_eq!(f32::from(close.right()), 640. - 14.);
+        assert_eq!(f32::from(close.right()) + 6., f32::from(save.left()), "Close, then Save");
         assert_eq!((f32::from(close.top()) - top, f32::from(close.bottom()) - top), (26. + 167. + 6., 240. - 14.));
     }
 
@@ -1480,5 +1657,420 @@ pub(crate) mod tests {
         assert_eq!((editor_text(&view, cx), s.ctl.compose().text.clone()), (String::new(), String::new()));
         assert_eq!(s.line().0.as_deref(), Some("Saved"));
         assert!(s.heard.said().is_empty(), "the panel showed it");
+    }
+
+    // --- the footer, the ⋯ menu, the panel's keys, restore, and the line with its bubble
+
+    /// The view's app state.
+    fn state(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Arc<AppState> {
+        view.read_with(cx, |v, _| v.deps.st.clone())
+    }
+
+    fn ctl(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> Rc<ComposeCtl> {
+        view.read_with(cx, |v, _| v.deps.ctl.clone())
+    }
+
+    fn caret(view: &Entity<PanelView>, cx: &mut VisualTestContext) -> usize {
+        view.read_with(cx, |v, cx| v.editor.read(cx).caret(cx))
+    }
+
+    /// What the shell host's hide asks.
+    fn hide(view: &Entity<PanelView>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| view.update(cx, |v, cx| v.hidden(window, cx)));
+        cx.run_until_parked();
+    }
+
+    /// A dismissed draft of a new note, `text`, as a hide keeps one.
+    fn seed_draft(st: &AppState, text: &str) {
+        let now = chrono::Local::now().fixed_offset();
+        assert!(notrino_app::service::dismiss_logic(st, Some(text), None, None, None, None, &[], now).entry.is_some());
+    }
+
+    /// `panel`, with what the controller's hooks were given heard.
+    fn panel_hearing(cx: &mut TestAppContext) -> (Entity<PanelView>, &mut VisualTestContext, Raised, Rc<Heard>) {
+        let raised = Raised::default();
+        let r = raised.clone();
+        let (dir, deps, heard) = deps_with(Default::default(), Box::new(NoSpell), |_| {});
+        let (view, cx) = testrig::open(cx, move |window, cx| {
+            keys::bind_panel(cx);
+            let raise = move |i| {
+                // The notes folder stays for as long as the view.
+                let _ = &dir;
+                r.borrow_mut().push(i)
+            };
+            PanelView::new(Rc::new(raise), deps, window, cx)
+        });
+        (view, cx, raised, heard)
+    }
+
+    /// `n` on the footer's line, drawn.
+    fn say(view: &Entity<PanelView>, cx: &mut VisualTestContext, n: notrino_app::error::Notice) {
+        ctl(view, cx).notify(n);
+        settle(cx);
+    }
+
+    /// A line too long for the footer.
+    const LONG: &str = "Notes folder isn't responding · text kept here";
+
+    /// The bubble showing `LONG`, if it is drawn.
+    fn bubble(cx: &mut VisualTestContext) -> Option<testrig::Found> {
+        by_role(cx, "Tooltip").into_iter().find(|f| f.label == LONG)
+    }
+
+    /// The ⋯ menu's row `label` picked: the system hands its action to the keyboard's element (`NativeMenu`).
+    fn pick(view: &Entity<PanelView>, cx: &mut VisualTestContext, label: &str) {
+        let items = view.read_with(cx, |v, _| v.menu_items());
+        let action = items.into_iter().find_map(|i| match i {
+            Item::Row { label: l, action, enabled: true, .. } if l == label => Some(action),
+            _ => None,
+        });
+        let action = action.unwrap_or_else(|| panic!("no row {label:?} that is on"));
+        cx.update(|window, cx| window.dispatch_action(action, cx));
+        cx.run_until_parked();
+    }
+
+    /// Whether the ⋯ menu's row `label` is on.
+    fn row_on(view: &Entity<PanelView>, cx: &mut VisualTestContext, label: &str) -> bool {
+        let items = view.read_with(cx, |v, _| v.menu_items());
+        items.iter().any(|i| matches!(i, Item::Row { label: l, enabled: true, .. } if l == label))
+    }
+
+    /// Esc pressed, and held for `repeats` more that the system sends while it is down.
+    fn held_escape(cx: &mut VisualTestContext, repeats: usize) {
+        let esc = gpui::Keystroke::parse("escape").expect("a key");
+        for held in std::iter::once(false).chain(std::iter::repeat_n(true, repeats)) {
+            cx.simulate_event(gpui::KeyDownEvent { keystroke: esc.clone(), is_held: held, prefer_character_input: false });
+        }
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: esc });
+    }
+
+    #[gpui::test]
+    fn the_footer_buttons_have_their_names(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        let buttons: Vec<String> = by_role(cx, "Button").into_iter().map(|f| f.label).collect();
+        for name in ["Search", "Recent notes", "Browse notes", "More actions", "Bold and italic", "Close", "Save"] {
+            assert!(buttons.iter().any(|b| b == name), "{name}: {buttons:?}");
+        }
+        assert_eq!(buttons.iter().any(|b| b == "Attach screenshot"), cfg!(target_os = "macos"), "{buttons:?}");
+    }
+
+    #[gpui::test]
+    fn search_recent_and_browse_do_nothing_yet(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        show(&view, cx);
+        type_text(cx, "ab");
+        for name in ["Search", "Recent notes", "Browse notes"] {
+            click(cx, name);
+        }
+        keys(cx, "secondary-f alt-up secondary-shift-b");
+        assert!(raised.borrow().is_empty(), "{:?}", raised.borrow());
+        assert_eq!((field_text(cx), caret(&view, cx)), ("ab".to_string(), 2));
+    }
+
+    #[gpui::test]
+    fn undo_in_a_blank_box_restores_and_in_an_emptied_box_undoes(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        seed_draft(&state(&view, cx), "old");
+        show(&view, cx);
+        keys(cx, "secondary-z");
+        assert_eq!((field_text(cx), caret(&view, cx)), ("old".to_string(), 3));
+        // The hide keeps it as a draft again.
+        hide(&view, cx);
+        show(&view, cx);
+        type_text(cx, "new");
+        keys(cx, "secondary-a backspace");
+        keys(cx, "secondary-z");
+        assert_eq!(field_text(cx), "new");
+        keys(cx, "secondary-z");
+        assert_eq!(field_text(cx), "", "the typing undone");
+        keys(cx, "secondary-z");
+        assert_eq!(field_text(cx), "old", "blank, and nothing left to undo");
+    }
+
+    #[gpui::test]
+    fn the_restore_button_shows_only_with_drafts_and_alt_cmd_z_does_the_same(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        assert!(find(cx, "Restore draft").is_none(), "no drafts");
+        seed_draft(&state(&view, cx), "one");
+        show(&view, cx);
+        click(cx, "Restore draft");
+        assert_eq!((field_text(cx), caret(&view, cx)), ("one".to_string(), 3));
+        assert!(find(cx, "Restore draft").is_none(), "none left");
+        hide(&view, cx);
+        show(&view, cx);
+        assert!(find(cx, "Restore draft").is_some());
+        keys(cx, "alt-secondary-z");
+        assert_eq!((field_text(cx), caret(&view, cx)), ("one".to_string(), 3));
+        assert!(find(cx, "Restore draft").is_none());
+    }
+
+    #[gpui::test]
+    fn a_notes_draft_is_never_restored_into_compose(cx: &mut TestAppContext) {
+        use notrino_app::service::{self, NoteRefDto};
+        let (view, cx, _) = panel(cx);
+        let st = state(&view, cx);
+        let note = NoteRefDto { id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(), rel_path: "a.md".into() };
+        let now = chrono::Local::now().fixed_offset();
+        let mode = Some(notrino_core::drafts::DraftMode::Edit);
+        assert!(service::dismiss_logic(&st, Some("an edit"), Some(&note), mode, None, None, &[], now).entry.is_some());
+        show(&view, cx);
+        assert!(!ctl(&view, cx).restore(""));
+        keys(cx, "alt-secondary-z secondary-z");
+        assert_eq!(field_text(cx), "");
+        let listed = service::list_drafts_logic(&st).unwrap();
+        assert!(listed.len() == 1 && listed[0].target.is_some(), "still listed: {listed:?}");
+    }
+
+    #[gpui::test]
+    fn only_a_cut_line_opens_in_full_and_takes_its_room_first(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        let ops = FakePanel::new();
+        let o = ops.clone();
+        cx.update(|window, cx| view.update(cx, |v, cx| v.set_ops(o, window, cx)));
+        show(&view, cx);
+        ops.show_at(CARD);
+        settle(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.measured.line.get()), None, "no line, nothing to open");
+        say(&view, cx, notrino_app::error::Notice::Success("Saved".into()));
+        assert_eq!(find(cx, "Saved").map(|f| f.role).as_deref(), Some("Label"), "a short line is no button");
+        say(&view, cx, notrino_app::error::Notice::Blocked(LONG.into()));
+        assert_eq!(find(cx, LONG).map(|f| f.role).as_deref(), Some("Button"), "named by its whole text");
+        click(cx, LONG);
+        assert!(bubble(cx).is_none(), "not before the window has the room");
+        assert_eq!(ops.at.get(), CARD);
+        run_deferred();
+        let grown = ops.at.get();
+        assert!(grown.h > CARD.h && grown.y + grown.h == CARD.y + CARD.h, "claimed above the card: {grown:?}");
+        settle(cx);
+        let b = bubble(cx).expect("drawn once the window has its room");
+        let line = find(cx, LONG).and_then(|f| f.bounds).expect("the line");
+        let at = testrig::bounds_at(cx, LONG, "bubble").expect("the bubble's bounds");
+        assert!(at.bottom() <= line.top() && at.top() >= px(0.), "above the line: {at:?} {line:?} {b:?}");
+        keys(cx, "escape");
+        settle(cx);
+        assert!(bubble(cx).is_none(), "Esc closes the bubble");
+        assert!(raised.borrow().is_empty(), "and only the bubble: {:?}", raised.borrow());
+        assert_eq!(ops.at.get(), CARD, "its room given back");
+    }
+
+    #[gpui::test]
+    fn cmd_comma_asks_for_settings_and_cmd_n_keeps_the_text(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        show(&view, cx);
+        type_text(cx, "ab");
+        keys(cx, "secondary-,");
+        assert_eq!(*raised.borrow(), [Input::OpenSettings]);
+        keys(cx, "secondary-n");
+        assert_eq!((field_text(cx), raised.borrow().len()), ("ab".to_string(), 1));
+    }
+
+    #[gpui::test]
+    fn a_held_escape_steps_once(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        show(&view, cx);
+        say(&view, cx, notrino_app::error::Notice::Blocked(LONG.into()));
+        click(cx, LONG);
+        settle(cx);
+        assert!(bubble(cx).is_some());
+        held_escape(cx, 3);
+        settle(cx);
+        assert!(bubble(cx).is_none(), "the first press closes the bubble");
+        assert!(raised.borrow().is_empty(), "the repeats do nothing: {:?}", raised.borrow());
+        keys(cx, "escape");
+        assert_eq!(*raised.borrow(), [Input::Esc]);
+    }
+
+    /// Esc while an input method composes cancels the composition and is no step: the next one is.
+    #[gpui::test]
+    fn escape_while_composing_only_ends_the_composition(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        show(&view, cx);
+        let f = field(&view, cx);
+        mark_text(cx, &f, "にほ");
+        keys(cx, "escape");
+        run_deferred();
+        assert!(raised.borrow().is_empty(), "{:?}", raised.borrow());
+        keys(cx, "escape");
+        assert_eq!(*raised.borrow(), [Input::Esc]);
+    }
+
+    /// A press anywhere outside the bubble closes it, and the press does what it does there.
+    #[gpui::test]
+    fn a_press_outside_the_bubble_closes_it(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        show(&view, cx);
+        say(&view, cx, notrino_app::error::Notice::Blocked(LONG.into()));
+        click(cx, LONG);
+        settle(cx);
+        assert!(bubble(cx).is_some());
+        click(cx, "Close");
+        settle(cx);
+        assert!(bubble(cx).is_none());
+        assert_eq!(*raised.borrow(), [Input::Close]);
+        click(cx, LONG);
+        settle(cx);
+        click(cx, LONG);
+        settle(cx);
+        assert!(bubble(cx).is_none(), "a second click on the line closes it");
+    }
+
+    /// The mark's selector: it is drawn from the brand file for the card's polarity.
+    fn mark_name(cx: &mut VisualTestContext) -> &'static str {
+        match cx.update(|_, cx| cx.global::<ThemeGlobal>().tokens.dark()) {
+            true => "mark-dark",
+            false => "mark-light",
+        }
+    }
+
+    /// Whether the mark is in the accessibility tree: none of its nodes is where the mark is drawn, and none is an
+    /// image.
+    fn mark_in_the_tree(cx: &mut VisualTestContext, mark: Bounds<Pixels>) -> bool {
+        tree(cx).iter().any(|f| f.bounds == Some(mark) || f.role == "Image")
+    }
+
+    #[gpui::test]
+    fn the_mark_sits_where_the_setting_says_and_is_not_in_the_tree(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        let name = mark_name(cx);
+        let bottom = f32::from(cx.update(|window, _| window.viewport_size().height));
+        let top = bottom - 240.;
+        let w = 16. * 62. / 72.;
+        let near = |a: f32, b: f32| (a - b).abs() < 0.5;
+        let _ = tree(cx);
+        let corner = cx.debug_bounds(name).expect("the mark, at the top right");
+        let (x, y) = (f32::from(corner.left()), f32::from(corner.top()) - top);
+        assert!(near(x, 640. - 14. - w * 58.2 / 62.) && near(y, 5. + 16. / 144.), "({x}, {y})");
+        assert!(!mark_in_the_tree(cx, corner));
+        cx.update(|_, cx| crate::settings::set(cx, Settings { mark_place: notrino_core::MarkPlace::Footer, ..Default::default() }));
+        settle(cx);
+        let _ = tree(cx);
+        let footer = cx.debug_bounds(name).expect("the mark, in the footer");
+        let middle = |b: Bounds<Pixels>| (f32::from(b.center().x), f32::from(b.center().y) - top);
+        let (x, y) = middle(footer);
+        assert!(near(x, 320.) && near(y, 240. - 14. - 27. / 2.), "on the footer's middle: ({x}, {y})");
+        assert!(!mark_in_the_tree(cx, footer));
+        assert_eq!(cx.debug_bounds(name), Some(footer), "only there");
+    }
+
+    #[gpui::test]
+    fn the_mark_follows_the_panel_polarity(cx: &mut TestAppContext) {
+        use notrino_core::{Appearance, ThemeMode};
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        for (mode, shown, gone) in [(ThemeMode::Dark, "mark-dark", "mark-light"), (ThemeMode::Light, "mark-light", "mark-dark")] {
+            cx.update(|_, cx| crate::theme::install(cx, &Appearance { mode, ..Default::default() }, false));
+            settle(cx);
+            let _ = tree(cx);
+            assert!(cx.debug_bounds(shown).is_some() && cx.debug_bounds(gone).is_none(), "{mode:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn the_mark_shows_with_the_footer_whatever_the_text(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        let shown = |cx: &mut VisualTestContext| {
+            let name = mark_name(cx);
+            let _ = tree(cx);
+            cx.debug_bounds(name).is_some()
+        };
+        assert!(shown(cx), "a blank box");
+        type_text(cx, "a");
+        assert!(shown(cx), "it stays while typing");
+        keys(cx, "secondary-a backspace");
+        assert!(shown(cx), "and after clearing");
+    }
+
+    #[gpui::test]
+    fn the_format_bar_asks_for_30_more_and_its_buttons_wrap(cx: &mut TestAppContext) {
+        let (view, ops, cx) = panel_in_a_window(cx);
+        settle(cx);
+        assert!(find(cx, "Bold").is_none());
+        click(cx, "Bold and italic");
+        settle(cx);
+        assert_eq!(ops.at.get(), Rect { y: 740 - 270, h: 270, ..CARD });
+        type_text(cx, "ab");
+        keys(cx, "secondary-a");
+        click(cx, "Bold");
+        assert_eq!(editor_text(&view, cx), "**ab**");
+        click(cx, "Italic");
+        assert_eq!(editor_text(&view, cx), "***ab***");
+        click(cx, "Bold and italic");
+        settle(cx);
+        assert_eq!(ops.at.get(), CARD, "the 30 px given back");
+        assert!(find(cx, "Bold").is_none());
+    }
+
+    /// The Slint app's test of the panel's keys, the new note's: ⌘Z on a blank box restores, and with text it is the
+    /// editor's undo; ⌘B and ⌘I wrap; ⌘↩ saves, with no newline. (Its ⌃⇧S is Task 13's.)
+    #[gpui::test]
+    fn compose_shortcuts_fire_their_callbacks(cx: &mut TestAppContext) {
+        let (view, cx, s) = saving_panel(cx, |st| seed_draft(st, "kept"));
+        keys(cx, "secondary-z");
+        assert_eq!(editor_text(&view, cx), "kept", "a blank box: ⌘Z restores");
+        type_text(cx, " abc");
+        keys(cx, "secondary-z");
+        assert_eq!(editor_text(&view, cx), "kept", "with text, ⌘Z is the editor's own");
+        keys(cx, "secondary-a secondary-b");
+        assert_eq!(editor_text(&view, cx), "**kept**");
+        keys(cx, "secondary-i");
+        assert_eq!(editor_text(&view, cx), "***kept***");
+        cmd_return(cx);
+        let notes = note_files(s.st.store.root());
+        assert_eq!(notes.len(), 1);
+        let body = notrino_core::frontmatter::parse(&std::fs::read_to_string(&notes[0]).unwrap()).unwrap().body;
+        assert_eq!(body.trim(), "***kept***", "no newline went in");
+    }
+
+    #[gpui::test]
+    fn restore_item_restores_the_newest_draft(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        seed_draft(&state(&view, cx), "old thought");
+        pick(&view, cx, &format!("Restore draft {}", keys::label("alt-cmd-z")));
+        assert_eq!(field_text(cx), "old thought");
+    }
+
+    /// The menu lists the drafts again as it opens: a draft kept since the show turns Restore on. Recent and Browse stay
+    /// off (call 1); the rest are on. (The Slint app's test also opens a note: 2b.)
+    #[gpui::test]
+    fn the_menu_lists_the_drafts_anew_as_it_opens(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        let restore = format!("Restore draft {}", keys::label("alt-cmd-z"));
+        assert!(!row_on(&view, cx, &restore), "no drafts");
+        seed_draft(&state(&view, cx), "kept");
+        assert!(row_on(&view, cx, &restore));
+        assert!(!row_on(&view, cx, &format!("Recent notes {}", keys::label("alt-up"))));
+        assert!(!row_on(&view, cx, &format!("Browse notes {}", keys::label("cmd-shift-b"))));
+        assert!(row_on(&view, cx, &format!("New note {}", keys::label("cmd-n"))));
+    }
+
+    #[gpui::test]
+    fn cmd_comma_and_the_menu_row_open_settings(cx: &mut TestAppContext) {
+        let (view, cx, raised) = panel(cx);
+        show(&view, cx);
+        keys(cx, "secondary-,");
+        assert_eq!(*raised.borrow(), [Input::OpenSettings]);
+        pick(&view, cx, &format!("Settings… {}", keys::label("cmd-,")));
+        assert_eq!(*raised.borrow(), [Input::OpenSettings, Input::OpenSettings]);
+    }
+
+    /// The footer's part of the Slint app's `the_ready_hint_shows_once` (the controller's is its twin there): the ready
+    /// line has Restart beside it, and Restart restarts to the update. (A delete's Undo over the line is Task 12's.)
+    #[gpui::test]
+    fn the_ready_line_restarts_from_its_button(cx: &mut TestAppContext) {
+        let (view, cx, raised, heard) = panel_hearing(cx);
+        heard.hints.borrow_mut().push("Nōtrino 0.1.1 is ready".into());
+        show(&view, cx);
+        assert!(find(cx, "Nōtrino 0.1.1 is ready").is_some(), "{:#?}", tree(cx));
+        assert_eq!(find(cx, "Restart").map(|f| f.role).as_deref(), Some("Button"));
+        click(cx, "Restart");
+        assert_eq!(*raised.borrow(), [Input::RestartToUpdate]);
+        show(&view, cx);
+        assert!(find(cx, "Restart").is_none(), "once");
     }
 }
