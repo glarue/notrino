@@ -120,6 +120,11 @@ pub enum Input {
     PickerOpened,
     /// That dialog closed.
     PickerClosed,
+    /// Files were dropped on the panel while it had the keyboard, and it gives the app they came from back: the resign
+    /// that causes is no click-away. Raised just before, and `FrontGivenBack` once the panel has the keyboard again.
+    GivingFrontBack,
+    /// That's done.
+    FrontGivenBack,
 }
 
 pub struct Shell {
@@ -134,6 +139,8 @@ pub struct Shell {
     pub viewer_open: Option<Opener>,
     /// The panel's picture dialog is up, a sheet on the shown panel.
     pub picker_open: bool,
+    /// The shown panel gives the app in front back after a drop (`Input::GivingFrontBack`).
+    pub giving_front_back: bool,
     show_gen: u64,
     saving: bool,
     /// A click-away arrived during a save: hide once it ends.
@@ -150,6 +157,7 @@ impl Shell {
             about_open: false,
             viewer_open: None,
             picker_open: false,
+            giving_front_back: false,
             show_gen: 0,
             saving: false,
             hide_after_save: false,
@@ -254,8 +262,8 @@ impl Shell {
             }
             Input::ResignActive => {
                 // The panel lost key to the viewer: not a click-away (the viewer's own resign tells one). Nor to its own
-                // picture dialog.
-                if self.viewer_open.is_some() || self.picker_open {
+                // picture dialog, nor as it gives the app in front back after a drop.
+                if self.viewer_open.is_some() || self.picker_open || self.giving_front_back {
                     return;
                 }
                 // The panel lost key to our own Settings, browse or About window: not a click-away.
@@ -371,6 +379,8 @@ impl Shell {
             // Only on a shown panel; its hide ends it too.
             Input::PickerOpened => self.picker_open = self.visible,
             Input::PickerClosed => self.picker_open = false,
+            Input::GivingFrontBack => self.giving_front_back = self.visible,
+            Input::FrontGivenBack => self.giving_front_back = false,
         }
     }
 
@@ -434,6 +444,7 @@ impl Shell {
         self.visible = false;
         self.hide_after_save = false;
         self.picker_open = false;
+        self.giving_front_back = false;
         if self.viewer_open == Some(Opener::Panel) {
             self.close_viewer(host);
         }
@@ -1147,6 +1158,30 @@ mod tests {
         assert!(!s.visible && !s.picker_open);
         s.handle(Input::PickerOpened, &mut h);
         assert!(!s.picker_open, "a hidden panel has no dialog");
+    }
+
+    /// After a drop while it has the keyboard, the panel gives the app the files came from back, which makes this app
+    /// resign: no click away, in Hide on click away. Once that is done, the panel losing the keyboard is one again; a
+    /// hide ends it, and a hidden panel gives nothing back.
+    #[test]
+    fn giving_the_front_app_back_after_a_drop_is_no_click_away() {
+        let (mut s, mut h) = shown(WindowBehavior::HideOnClickAway);
+        s.handle(Input::GivingFrontBack, &mut h);
+        assert!(s.giving_front_back);
+        h.key = false;
+        s.handle(Input::ResignActive, &mut h);
+        assert!(h.calls.is_empty() && s.visible, "the panel stays: {:?}", h.calls);
+        s.handle(Input::FrontGivenBack, &mut h);
+        assert!(!s.giving_front_back);
+        s.handle(Input::ResignActive, &mut h);
+        assert_eq!(h.calls, ["release", "hide", "dock:Accessory"], "a click away again");
+        // A hide while it is up ends it.
+        let (mut s, mut h) = shown(WindowBehavior::HideOnClickAway);
+        s.handle(Input::GivingFrontBack, &mut h);
+        s.handle(Input::Esc, &mut h);
+        assert!(!s.visible && !s.giving_front_back);
+        s.handle(Input::GivingFrontBack, &mut h);
+        assert!(!s.giving_front_back, "a hidden panel gives nothing back");
     }
 
     /// The keyboard left the app from the viewer: it closes, and in Hide on click away the panel hides too, handing

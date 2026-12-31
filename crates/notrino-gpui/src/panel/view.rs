@@ -867,13 +867,14 @@ impl Render for PanelView {
             .child(after.absolute().size_0());
         // Files dropped anywhere in the window (`intake::Drops`): GPUI makes the drop a mouse-up, which a listener on
         // the whole window sees, whatever is under the pointer and whatever came last, a key or a move.
-        let (drops, ctl, ops) = (self.drops.clone(), self.deps.ctl.clone(), self.ops.clone());
+        let (drops, ctl) = (self.drops.clone(), self.deps.ctl.clone());
+        let (ops, raise) = (self.ops.clone(), self.raise.clone());
         let drop_in = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
                 window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture && cx.has_active_drag() {
-                        drops.submitted(&ctl, &ops);
+                        drops.submitted(&ctl, &ops, &raise, cx);
                     }
                 })
             },
@@ -970,14 +971,22 @@ pub(crate) mod tests {
 
     /// The panel over a fake window with room above it.
     pub(crate) fn panel_in_a_window(cx: &mut TestAppContext) -> (Entity<PanelView>, Rc<FakePanel>, &mut VisualTestContext) {
-        let (view, cx, _) = panel(cx);
+        let (view, ops, cx, _) = panel_in_a_window_raising(cx);
+        (view, ops, cx)
+    }
+
+    /// `panel_in_a_window`, its inputs raised into a list.
+    pub(crate) fn panel_in_a_window_raising(
+        cx: &mut TestAppContext,
+    ) -> (Entity<PanelView>, Rc<FakePanel>, &mut VisualTestContext, Raised) {
+        let (view, cx, raised) = panel(cx);
         let ops = FakePanel::new();
         let o = ops.clone();
         cx.update(|window, cx| view.update(cx, |v, cx| v.set_ops(o, window, cx)));
         show(&view, cx);
         ops.show_at(CARD);
         ops.calls.take();
-        (view, ops, cx)
+        (view, ops, cx, raised)
     }
 
     /// What the shell host's show asks: `fresh_show`, then `focus_field`.

@@ -171,19 +171,20 @@ pub fn on_paste(ctl: &Rc<ComposeCtl>, ways: &WaysIn, item: &ClipboardItem) -> bo
 /// window's). GPUI's `on_drop` takes one only over an element it counts as hovered, and after a key, or under the
 /// catcher of the popup, the bubble or the prompt, nothing is. So the drag's files are kept from its moves, which
 /// `on_drag_move` sees wherever they are (`moved`), and the drop is the mouse-up GPUI makes of it, seen by a listener
-/// on the whole window (`submitted`). GPUI makes this app the active one at a drop; on the Mac the app the files came
-/// from is given back, the keyboard left where it was (item 20), unless the panel had the keyboard as they came in.
+/// on the whole window (`submitted`). GPUI makes this app the active one at a drop; on the Mac the app in front as the
+/// files came in is given back, the keyboard left where it was (item 20).
 #[derive(Default)]
 pub struct Drops {
     /// The drag's files, from its first move in the window until it drops or ends.
     files: RefCell<Option<Vec<PathBuf>>>,
-    /// The panel had the keyboard as the drag came in: nothing was remembered, and nothing is given back (the Mac's).
+    /// The panel had the keyboard as the drag came in: read where the app in front is remembered (the Mac's).
     was_key: Rc<Cell<bool>>,
 }
 
 impl Drops {
-    /// A move of a drag of `paths`, anywhere in the window. At the first, its files are kept. On the Mac, unless the
-    /// panel has the keyboard, the app in front is remembered in the drag's own record (`PanelOps::record_drag_front`).
+    /// A move of a drag of `paths`, anywhere in the window. At the first, its files are kept; on the Mac the app in
+    /// front is remembered in the drag's own record (`PanelOps::record_drag_front`), and whether the panel has the
+    /// keyboard. The panel never activates this app, so the app remembered is another's even then.
     pub fn moved(&self, paths: &ExternalPaths, ops: &Rc<dyn PanelOps>) {
         if self.files.borrow().is_some() {
             return;
@@ -195,29 +196,45 @@ impl Drops {
         let (ops, was_key) = (ops.clone(), self.was_key.clone());
         defer_native(move || {
             was_key.set(ops.is_key());
-            if !was_key.get() {
-                ops.record_drag_front();
-            }
+            ops.record_drag_front();
         });
     }
 
     /// A mouse-up while something is dragged: a drop, when files are. They go where pictures go
-    /// (`ComposeCtl::drop_files`), and on the Mac, whatever they attached, one native call makes the app they came from
-    /// the active one again (`PanelOps::restore_drag_front`); the panel isn't raised, as the Slint app's drop takes no
-    /// keyboard. Where the panel had the keyboard as they came in, nothing is done: giving an app back makes this one
-    /// inactive under its own panel, which Hide on click away would read as a click away.
-    pub fn submitted(&self, ctl: &Rc<ComposeCtl>, ops: &Rc<dyn PanelOps>) {
+    /// (`ComposeCtl::drop_files`), and on the Mac, whatever they attached, a native call makes the app in front as they
+    /// came in the active one again (`PanelOps::restore_drag_front`). Where the panel had the keyboard then and still
+    /// shows, it is raised after, keeping it; the restore makes this app resign under its own panel, so the shell is
+    /// told just before (`Input::GivingFrontBack`: no click-away), and that it is over (`FrontGivenBack`) on a later
+    /// turn, once the raise has run. Elsewhere the panel isn't raised: the Slint app's drop takes no keyboard.
+    pub fn submitted(&self, ctl: &Rc<ComposeCtl>, ops: &Rc<dyn PanelOps>, raise: &Rc<dyn Fn(Input)>, cx: &App) {
         let Some(files) = self.files.take() else { return };
         ctl.drop_files(files);
         if !MAC {
             return;
         }
-        let (ops, was_key) = (ops.clone(), self.was_key.clone());
+        let (ctl, ops, was_key, tell) = (ctl.clone(), ops.clone(), self.was_key.clone(), raise.clone());
+        let (raised, given_back) = futures::channel::oneshot::channel::<()>();
+        // The record, deferred at the drag's first move, runs before this.
         defer_native(move || {
-            if !was_key.get() {
-                ops.restore_drag_front();
+            if !was_key.get() || !ctl.visible() {
+                return ops.restore_drag_front();
             }
+            // `raise` defers it too: the shell hears it next in this turn, then the restore runs.
+            tell(Input::GivingFrontBack);
+            defer_native(move || {
+                ops.restore_drag_front();
+                ops.raise();
+                let _ = raised.send(());
+            });
         });
+        let tell = raise.clone();
+        cx.foreground_executor()
+            .spawn(async move {
+                if given_back.await.is_ok() {
+                    tell(Input::FrontGivenBack);
+                }
+            })
+            .detach();
     }
 
     /// No drag is under way: one that left the window ended with no drop, and the next starts afresh.
@@ -234,7 +251,7 @@ pub(crate) mod tests {
     use crate::panel::menu::Item;
     use crate::panel::ops::FakePanel;
     use crate::panel::view::tests::{ctl, field_text, hide, panel, panel_hearing, panel_in_a_window, popup_of};
-    use crate::panel::view::tests::{seed_tags, settle, show, state};
+    use crate::panel::view::tests::{panel_in_a_window_raising, seed_tags, settle, show, state};
     use crate::panel::view::PanelView;
     use crate::testrig::{by_role, click, keys, type_text};
     use attach::Incoming;
@@ -674,11 +691,11 @@ pub(crate) mod tests {
     /// GPUI makes this app the active one at a drop. On the Mac, with the panel not having the keyboard (the files come
     /// from Finder), the app in front is remembered at the drag's first move into the window, once, in a record of the
     /// drag's own; after the drop one native call makes it the active one again, and the panel isn't raised (the Slint
-    /// app's drop leaves the keyboard where it is). A drag that leaves remembers anew next time, and gives nothing
-    /// back. Elsewhere none of these is asked.
+    /// app's drop leaves the keyboard where it is) nor the shell told anything. A drag that leaves remembers anew next
+    /// time, and gives nothing back. Elsewhere none of these is asked.
     #[gpui::test]
     fn a_drop_gives_the_drags_app_back_and_leaves_the_keyboard_where_it_was(cx: &mut TestAppContext) {
-        let (view, ops, cx) = panel_in_a_window(cx);
+        let (view, ops, cx, raised) = panel_in_a_window_raising(cx);
         let src = tempfile::tempdir().unwrap();
         let at = on_card(&view, cx);
         ops.calls.take();
@@ -693,6 +710,7 @@ pub(crate) mod tests {
         assert_eq!(front_calls(&ops), on_mac(&["restore_drag_front"]), "Finder keeps the keyboard");
         settle(cx);
         assert_eq!(chip_labels(cx), ["shot.png"]);
+        assert!(raised.borrow().is_empty(), "nothing for the shell: {:?}", raised.borrow());
         drag_in(cx, at, &[file(&src, "c.png")]);
         drag_out(cx);
         settle(cx);
@@ -701,12 +719,13 @@ pub(crate) mod tests {
     }
 
     /// The panel has the keyboard as the drag comes in (from what doesn't take it: a screenshot's thumbnail, a Finder
-    /// window ⌘-dragged from behind): nothing is remembered and nothing given back or raised after the drop, so this
-    /// app is never made inactive under its own panel, which Hide on click away would read as a click away. The panel
-    /// keeps the keyboard, and the hide still gives back the app the show remembered.
+    /// window ⌘-dragged from behind), while another app is the active one: the panel never activates this one. The drop
+    /// did; on the Mac the app in front is given back and the panel raised, keeping the keyboard. The shell is told
+    /// just before, so this app's resign is no click-away, and once more on a later turn, once the raise has run. The
+    /// hide still gives back the app the show remembered.
     #[gpui::test]
-    fn a_drop_while_the_panel_has_the_keyboard_leaves_the_front_app_alone(cx: &mut TestAppContext) {
-        let (view, ops, cx) = panel_in_a_window(cx);
+    fn a_drop_while_the_panel_has_the_keyboard_gives_the_front_app_back_without_a_click_away(cx: &mut TestAppContext) {
+        let (view, ops, cx, raised) = panel_in_a_window_raising(cx);
         ops.front.set("Safari");
         // The shell's show remembers it.
         ops.record_front();
@@ -717,15 +736,21 @@ pub(crate) mod tests {
         drag_in(cx, at, &[file(&src, "b.png")]);
         drag_to(cx, at + point(px(5.), px(0.)));
         run_deferred();
-        assert_eq!(front_calls(&ops), Vec::<String>::new(), "nothing remembered");
+        assert_eq!(front_calls(&ops), on_mac(&["record_drag_front"]));
         drop_at(cx, at);
         run_deferred();
-        assert_eq!(front_calls(&ops), Vec::<String>::new(), "nothing given back, nothing raised");
+        assert_eq!(front_calls(&ops), on_mac(&["restore_drag_front", "raise"]));
+        let guard = if cfg!(target_os = "macos") { vec![Input::GivingFrontBack] } else { vec![] };
+        assert_eq!(*raised.borrow(), guard, "up before the restore, and still up once the raise ran");
         settle(cx);
+        let both = if cfg!(target_os = "macos") { vec![Input::GivingFrontBack, Input::FrontGivenBack] } else { vec![] };
+        assert_eq!(*raised.borrow(), both, "down on a later turn");
         type_text(cx, "x");
         assert_eq!(chip_labels(cx), ["b.png"]);
         assert_eq!(field_text(cx), "x", "the keyboard is still the field's");
+        assert_eq!(ops.front.get(), "Safari", "the app in front at the drag");
         // The shell's hide gives back what the show remembered.
+        ops.front.set("Finder");
         ops.restore_front();
         assert_eq!(ops.front.get(), "Safari");
     }
