@@ -138,8 +138,12 @@ impl PanelUi for PanelUiHandle {
     /// The editor has nothing to bring back.
     fn returned(&self) {}
 
+    /// When the view can't be reached, the controller still hides, with the last text it was handed.
     fn hidden(&self) {
-        self.update("hidden", |v, window, cx| v.hidden(window, cx));
+        if self.update("hidden", |v, window, cx| v.hidden(window, cx)).is_none() {
+            let text = self.ctl.compose().text.clone();
+            self.ctl.hidden(&text);
+        }
     }
 
     /// The editor's text is the current draft before the panel lets go of it (`ComposeCtl::release`).

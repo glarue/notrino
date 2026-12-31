@@ -6,7 +6,8 @@
 # The sandbox is <LocalAppData>\Temp\notrino-bench.<random>, LocalAppData being the system's known folder (whatever
 # TEMP, TMP or LOCALAPPDATA say): the bench build's guard takes a sandbox only there. It holds
 # home\AppData\Roaming\Notrino\settings.toml (no shortcut, no capture, the notes root inside), tmp, trash and notes.
-# -Exe gets NOTRINO_HOME, TEMP, TMP, NOTRINO_TRACE=1, NOTRINO_SANDBOX and NOTRINO_TRASH_DIR, set for that process only.
+# -Exe gets NOTRINO_HOME, TEMP, TMP, NOTRINO_TRACE=1, NOTRINO_SANDBOX and NOTRINO_TRASH_DIR, set for that process only;
+# the seeder gets TEMP and TMP set to LocalAppData\Temp, so that it takes the sandbox there too.
 # -Behavior is the settings' window_behavior for the hand check (default hide_on_click_away, Windows' default; the app
 # gets NOTRINO_SANDBOX_HANDCHECK=1, which lets its sandbox guard take that value). -Bench ignores it: it is unattended,
 # runs with normal and never sets the opt-in.
@@ -127,11 +128,22 @@ function New-Sandbox([string]$WindowBehavior) {
     return $sb
 }
 
-# Seeds -Notes notes and, when $Chars is more than 0, one dismissed draft of $Chars characters beside them.
+# Seeds -Notes notes and, when $Chars is more than 0, one dismissed draft of $Chars characters beside them. The seeder
+# takes only a sandbox below its own temp folder (TMP, then TEMP), so it gets both set to $tempRoot, where the sandbox
+# is, whatever they say here.
 function Initialize-Notes($sb, [int]$Chars) {
     $seedArgs = @('seed', '--root', $sb.Notes, '--notes', "$Notes")
     if ($Chars -gt 0) { $seedArgs += @('--draft-chars', "$Chars") }
-    & $benchExe @seedArgs
+    $was = @{ TEMP = $env:TEMP; TMP = $env:TMP }
+    try {
+        $env:TEMP = $tempRoot
+        $env:TMP = $tempRoot
+        & $benchExe @seedArgs
+    } finally {
+        # $null removes a variable that wasn't set.
+        $env:TEMP = $was.TEMP
+        $env:TMP = $was.TMP
+    }
     if ($LASTEXITCODE -ne 0) { throw "seeding $($sb.S) failed (exit $LASTEXITCODE)" }
 }
 

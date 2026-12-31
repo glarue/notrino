@@ -260,8 +260,11 @@ impl PanelView {
     }
 
     /// The editor takes the text the controller has for it, if it has any (`ComposeCtl::take_load`). True if it did.
+    /// Unless the controller's text has moved on since: a key that landed between a late save's clear and this redraw
+    /// is newer, and stays (every load is the controller's text when it is made).
     fn load_if_any(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(text) = self.deps.ctl.take_load() else { return false };
+        let ctl = &self.deps.ctl;
+        let Some(text) = ctl.take_load().filter(|t| *t == ctl.compose().text) else { return false };
         self.editor.update(cx, |e, cx| e.load(&text, window, cx));
         true
     }
@@ -1174,6 +1177,27 @@ pub(crate) mod tests {
         assert!(!ui.text_kept_nowhere());
     }
 
+    /// Final review Minor 2: the shell host's hide through its handle, when the view can't be reached (the app is busy
+    /// here). The controller still hides, with the last text it was handed: that is a dismissed draft, and the next
+    /// show is blank.
+    #[gpui::test]
+    fn the_hosts_hide_keeps_the_text_when_the_view_cant_be_reached(cx: &mut TestAppContext) {
+        use crate::panel::ops::PanelUi as _;
+        use crate::panel::{Panel, PanelUiHandle};
+        let (view, _ops, cx) = panel_in_a_window(cx);
+        let window = cx.window_handle().downcast::<gpui_component::Root>().expect("the rig's root view");
+        let ui = cx.update(|_, cx| PanelUiHandle::new(&Panel { window, view: view.clone() }, cx));
+        let (st, ctl) = (state(&view, cx), ctl(&view, cx));
+        type_text(cx, "ab");
+        cx.update(|_, _| ui.hidden());
+        cx.run_until_parked();
+        assert!(!ctl.visible(), "hidden");
+        assert_eq!(drafts(&st), ["ab"], "a dismissed draft");
+        show(&view, cx);
+        assert_eq!(editor_text(&view, cx), "", "the next show is blank");
+        assert_eq!(drafts(&st), ["ab"]);
+    }
+
     /// How many times `ops` was asked `call`.
     fn asked(ops: &FakePanel, call: &str) -> usize {
         ops.calls().iter().filter(|c| *c == call).count()
@@ -1951,6 +1975,29 @@ pub(crate) mod tests {
         s.st.allow_drafts();
         assert_eq!((editor_text(&view, cx), s.ctl.compose().text.clone()), (String::new(), String::new()));
         assert_eq!(s.notes(), 2);
+    }
+
+    /// Final review Minor 1: the panel stays (the drafts folder refused the text at ⌘↩), the save lands with the text
+    /// unchanged and clears it, and a key lands before the redraw that takes the clear. The key's text is newer: it
+    /// stays, and the editor and the controller agree on it.
+    #[gpui::test]
+    fn a_key_before_a_late_clears_redraw_stays(cx: &mut TestAppContext) {
+        let (view, cx, s) = saving_panel(cx, |_| {});
+        s.st.refuse_drafts();
+        type_text(cx, "a");
+        let hold = s.st.io.hold();
+        cmd_return(cx);
+        assert_eq!(s.shell.take(), ["begin", "end"], "the panel stays");
+        drop(hold);
+        s.st.io.settle();
+        notrino_app::service::poll_stalled();
+        s.ctl.land_came_back();
+        assert_eq!((s.ctl.compose().text.as_str(), editor_text(&view, cx)), ("", "a".into()), "cleared, not yet drawn");
+        type_text(cx, "b");
+        settle(cx);
+        s.st.allow_drafts();
+        assert_eq!((editor_text(&view, cx), s.ctl.compose().text.clone()), ("ab".into(), "ab".into()));
+        assert_eq!(s.notes(), 1);
     }
 
     /// ⌘↩ on a notes folder that doesn't answer (held here): the panel hides at once, its text a kept draft and nothing

@@ -47,6 +47,22 @@ $text = Invoke-HandCheck $hostname
 Check "the app's stdout is in it" ($text -match ('(?m)^-- app stdout:\r?\n' + [regex]::Escape($name) + '\r?$'))
 Check 'the missing log is named' ($text.Contains('(no log at ') -and $text.Contains('\AppData\Local\Notrino\logs\notrino.log)'))
 
+# TEMP and TMP name another folder (one inside LocalAppData\Temp here): the sandbox is still made in LocalAppData\Temp,
+# where the app's guard takes it, and the seeder takes it there too.
+$elsewhere = Join-Path $tempRoot ('handcheck-test.' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $elsewhere
+$was = @{ TEMP = $env:TEMP; TMP = $env:TMP }
+try {
+    $env:TEMP = $elsewhere
+    $env:TMP = $elsewhere
+    Write-Host "(TEMP and TMP are $elsewhere)"
+    $null = Invoke-HandCheck $hostname
+} finally {
+    $env:TEMP = $was.TEMP
+    $env:TMP = $was.TMP
+    Remove-Item -LiteralPath $elsewhere -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 # An app that logs one line of each level where ours does.
 $source = @'
 using System;
