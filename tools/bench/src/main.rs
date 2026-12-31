@@ -3,8 +3,8 @@
 //! from the trace, then idle CPU and memory, then (with `--draft-chars`) keystroke latency in a long draft restored
 //! from the drafts. The trace's events are the log contract in `notrino-app`'s `trace.rs`; other kinds of event are
 //! read and match nothing. It posts one key globally, the bench build's test hotkey; every other key goes to the given
-//! pid only (Windows: sent only while that pid owns the foreground window). `seed` fills a sandbox's notes folder for a
-//! run, and with `--draft-chars` puts that long draft in its drafts folder.
+//! pid only (Windows: sent only while that pid owns the foreground window). `seed` fills a bench sandbox's notes folder
+//! for a run (and refuses any other folder), and with `--draft-chars` puts that long draft in its drafts folder.
 //!
 //!   notrino-bench --stack <label> --log <file> --pid <pid> [--results <file>] [--cycles 20] [--hidden-idle 30] [--shown-idle 10] [--draft-chars N] [--run-id ID] [--round N]
 //!   notrino-bench --summary --run-id ID [--results <file>]
@@ -704,6 +704,19 @@ fn run_cycle(path: &Path, pid: u32, i: usize) -> (Cycle, bool) {
     (c, timed_out)
 }
 
+/// Why the long phase typed nothing: its restore keys were skipped (`sent` false: on Windows, the panel wasn't the
+/// foreground window), or no restored `text` came within `RESTORE_WAIT` of them.
+fn no_restore(what: &str, sent: bool, chars: u64) -> String {
+    if sent {
+        format!(
+            "{what}: no `text` of {chars} characters or more within {} s of the restore keys: the draft didn't come back, or its restore isn't in the trace",
+            RESTORE_WAIT.as_secs()
+        )
+    } else {
+        format!("{what}: the panel isn't the foreground window; no restore sent, and nothing typed")
+    }
+}
+
 /// The long-draft phase, once per round: hotkey -> `frame` (2 s); ⌥⌘Z (Alt+Ctrl+Z) brings back the draft of `chars`
 /// characters the seed left as the newest (a `text` at least that long, `RESTORE_WAIT`); then `LONG_KEYS` keys 60 ms
 /// apart at its end, 300 ms, Esc -> `hidden`, 700 ms. A draft that never comes back is a timeout, and no key is typed.
@@ -711,7 +724,8 @@ fn run_long(path: &Path, pid: u32, chars: u64) -> (Cycle, bool) {
     let what = format!("long draft ({chars} characters)");
     let (mut c, mut timed_out) = show(path, pid, &what);
     let restore = now_us();
-    let back = if press_restore(pid) {
+    let sent = press_restore(pid);
+    let back = if sent {
         let start = Instant::now();
         loop {
             if let Some(found) = with_events(path, |evs| restored(evs, restore, chars)) {
@@ -723,7 +737,6 @@ fn run_long(path: &Path, pid: u32, chars: u64) -> (Cycle, bool) {
             sleep_ms(2);
         }
     } else {
-        eprintln!("{what}: the panel isn't the foreground window; no restore sent");
         None
     };
     match back {
@@ -739,10 +752,7 @@ fn run_long(path: &Path, pid: u32, chars: u64) -> (Cycle, bool) {
         }
         None => {
             timed_out = true;
-            eprintln!(
-                "{what}: no `text` of {chars} characters or more within {} s of the restore keys: the draft didn't come back, or its restore isn't in the trace",
-                RESTORE_WAIT.as_secs()
-            );
+            eprintln!("{}", no_restore(&what, sent, chars));
         }
     }
     timed_out |= hide(path, pid, &what, &mut c);
@@ -1044,8 +1054,10 @@ const USAGE: &str = "\
 usage: notrino-bench --stack <label> --log <file> --pid <pid> [--results <file>] [--cycles 20] [--hidden-idle 30] [--shown-idle 10] [--draft-chars N] [--run-id ID] [--round N]
        notrino-bench --summary --run-id ID [--results <file>]
        notrino-bench seed --root <dir> --notes <n> [--draft-chars N]
-<label> is [a-z0-9-]+; --results defaults to results.jsonl in the working folder. --draft-chars: seed puts a draft of N
-characters beside a sandbox's notes; the round, seeded so, ends with a phase that restores it and types into it.";
+<label> is [a-z0-9-]+; --results defaults to results.jsonl in the working folder. seed's --root is a bench sandbox's
+notes folder (notes in a notrino-bench.* folder below the temp folder); anything else is refused. --draft-chars: seed
+puts a draft of N characters beside the notes; the round, seeded so, ends with a phase that restores it and types into
+it.";
 
 fn usage() -> ! {
     eprintln!("{USAGE}");
@@ -1508,6 +1520,15 @@ mod tests {
         // No text of 600 characters after the ⌥⌘Z: the draft never came back, and no key is matched.
         assert!(match_long(&evs[..3], 90, 600, &[100]).is_none());
         assert!(match_long(&evs, 300, 700, &[400]).is_none());
+    }
+
+    /// A restore that was never sent (Windows: the panel wasn't in front) says so, and not that none came in time.
+    #[test]
+    fn a_skipped_restore_says_why_and_only_that() {
+        let skipped = no_restore("long draft", false, 600);
+        assert!(skipped.contains("no restore sent") && !skipped.contains("within"), "{skipped}");
+        let late = no_restore("long draft", true, 600);
+        assert!(late.contains("within 5 s of the restore keys") && !late.contains("no restore sent"), "{late}");
     }
 
     #[test]

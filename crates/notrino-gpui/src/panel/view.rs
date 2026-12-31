@@ -1600,24 +1600,25 @@ pub(crate) mod tests {
     }
 
     /// The bench types at the end of a restored draft and counts from its `text`: a restore is traced as an edit is,
-    /// one `text` with the restored length (characters), then `typed_frame` for the frame that shows it.
+    /// one `text` with the restored length (characters, the break at the end too), then `typed_frame` for the frame
+    /// that shows it.
     #[gpui::test]
     fn a_restore_is_traced_with_its_length_and_its_frame(cx: &mut TestAppContext) {
         let (view, cx, _) = panel(cx);
         show(&view, cx);
         activate(cx, true);
-        seed_draft(&state(&view, cx), "héllo there");
+        seed_draft(&state(&view, cx), "héllo\nthere\n");
         let me = std::thread::current().id();
         trace::take_logged_by(me);
         cx.update(|window, cx| view.update(cx, |v, cx| v.restore(window, cx)));
         cx.run_until_parked();
-        assert_eq!(field_text(cx), "héllo there");
+        assert_eq!(view.read_with(cx, |v, cx| v.text(cx)), "héllo\nthere\n");
         let evs: Vec<_> = trace::take_logged_by(me)
             .iter()
             .filter(|e| e["ev"] == "text" || e["ev"] == "typed_frame")
             .filter_map(|e| Some((e["ev"].as_str()?.to_string(), e["len"].as_u64()?)))
             .collect();
-        assert_eq!(evs, [("text".to_string(), 11), ("typed_frame".to_string(), 11)]);
+        assert_eq!(evs, [("text".to_string(), 12), ("typed_frame".to_string(), 12)]);
     }
 
     #[gpui::test]

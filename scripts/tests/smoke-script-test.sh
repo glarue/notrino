@@ -456,7 +456,8 @@ slint_checks_gain_second_launch() {
 }
 # A second launch runs inside the tripwire: one started while no tripwire watches the app fails the run, with no retry,
 # and isn't started; one that opens a path under a guarded tree (here a stand-in for the other app) trips it as the
-# app would: the run fails and stops, and that second launch is killed, that pid alone.
+# app would, and so does a look that can't see its files: the run fails and stops, and that second launch is killed,
+# that pid alone. With no app running, none is started: the check fails with that reason, as any check does.
 a_second_launch_runs_inside_the_tripwire() {
   local ok=0 p
   new_case again-unwatched
@@ -478,6 +479,36 @@ a_second_launch_runs_inside_the_tripwire() {
     grep -qF "tripwire: the second launch of $OTHER opened $C/realhome/secret" &&
     out_has '^NOT RUN passes · the run stopped: ' && [ "$(n_launched)" -eq 3 ] && [ -n "$p" ] &&
     ! kill -0 "$p" 2>/dev/null && all_gone && bystander_alive && lock_gone; } || { show; ok=1; }
+  # An lsof that sees the app's files (the first pid launched) and nothing of any other pid's; the second launch stays
+  # up (FAKE_AGAIN_HANG), so its looks are blind while it runs.
+  new_case again-blind
+  LSOF_SEAM="$CTL/lsof"
+  cat >"$LSOF_SEAM" <<EOF
+#!/bin/bash
+app="\$(sed -n 1p "$CTL/launched" 2>/dev/null)" prev="" pid=""
+for a; do [ "\$prev" = -p ] && pid="\$a"; prev="\$a"; done
+[ -n "\$app" ] && [ "\$pid" = "\$app" ] && exec /usr/sbin/lsof "\$@"
+exit 1
+EOF
+  chmod +x "$LSOF_SEAM"
+  echo 'FAKE_AGAIN_HANG=1' >"$CTL/app.ctl"
+  write_extra
+  run_smoke second-launch passes
+  p="$(launched | sed -n 2p)"
+  { [ "$RC" -eq 1 ] && grep -E '^FAIL second-launch [0-9]+s · ' "$C/out" |
+    grep -qF "the tripwire can't see the files of the second launch of $CTL/app" &&
+    out_has '^NOT RUN passes · the run stopped: ' && [ "$(n_launched)" -eq 2 ] && [ -n "$p" ] &&
+    ! kill -0 "$p" 2>/dev/null && all_gone && bystander_alive && lock_gone; } || { show; ok=1; }
+  # The app's pid, to smoke_launch_again, one that has exited (the app itself stays up: a check whose app quits fails
+  # on that first).
+  new_case again-dead
+  write_extra
+  echo 'check_again_dead() { local gone; sleep 0 & gone=$!; wait "$gone"; (PID="$gone"; smoke_launch_again "$BIN_REAL"); }' \
+    >>"$EXTRA"
+  run_smoke again-dead
+  { [ "$RC" -eq 1 ] && grep -E '^FAIL again-dead [0-9]+s · ' "$C/out" |
+    grep -qE "the app \(pid [0-9]+\) isn't running: no second launch of $CTL/app" && [ "$(n_launched)" -eq 2 ] &&
+    all_gone && lock_gone; } || { show; ok=1; }
   return $ok
 }
 # second-launch with the line $2 in the fake app's app.ctl, in case $1: it fails (twice) with the ERE $3 in its line.

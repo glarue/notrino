@@ -9,7 +9,8 @@
 #     other Nōtrino window on screen);
 #  5. per check, a fresh sandbox; 6. the launch, and the checks before any input (sandbox-on names the sandbox,
 #     ready and instance.lock name the child, pid-path is the binary, lsof sees the app's files and no escape);
-#  7. the tripwire; 8. the input watch before each driver step, and every half second of a long wait;
+#  7. the tripwire; 8. the input watch before each driver step, every half second of a long wait, and after each look
+#     at a second launch's files (a step: 0.1 s and one lsof, a second lsof 0.2 s later when the first is blind);
 #  9. the check; 10. the teardown; 11. one retry of a failed check.
 #  12. The trap quits the child, stops the tripwire and frees the lock on INT, TERM, HUP or EXIT. Bash runs a trap only
 #     between commands, so no wait in a check runs longer than about half a second at a time.
@@ -873,13 +874,13 @@ again_look() {
 }
 # For a check, while the sandbox app runs: starts binary $1 again in the sandbox with the same environment (a second
 # launch, which hands off to the running app and exits), its output appended to app-output.second.log, and waits up to
-# T_AGAIN s for it to exit, in short steps (the trap, the tripwire's verdict and the input watch between them). It runs
+# T_AGAIN s for it to exit, in short steps (the trap, the tripwire's verdict and the input watch after each). It runs
 # inside the tripwire: only while the tripwire watches the app (else none is started, and that is the tripwire's
 # verdict), and each step looks at its open files as the tripwire looks at the app's (again_look); an escape or a blind
 # look is the tripwire's verdict, and kills it, that pid alone. 0 when it exited 0; otherwise non-zero with a reason on
 # stdout, and one that outlives the wait is killed (that pid alone). It gets no input and no other signal.
 smoke_launch_again() {
-  local i=0 rc hit end
+  local rc hit end
   child_alive || { echo "the app (pid $PID) isn't running: no second launch of $1"; return 1; }
   [ -s "$RUN_DIR/tripwire" ] && { echo "the tripwire tripped before the second launch of $1"; return 98; }
   if ! tripwire_on; then
@@ -896,7 +897,6 @@ smoke_launch_again() {
   end=$((SECONDS + T_AGAIN + 1))
   while again_alive && [ $SECONDS -lt $end ]; do
     sleep 0.1
-    i=$((i + 1))
     hit="$(again_look "$1")"
     rc=$?
     if [ $rc -ne 1 ]; then
@@ -909,11 +909,9 @@ smoke_launch_again() {
       cat "$RUN_DIR/tripwire"
       return 98
     fi
-    # About every half second: a step is its sleep and a look.
-    if [ $((i % 3)) -eq 0 ]; then
-      [ -s "$RUN_DIR/tripwire" ] && { kill_again; echo "the tripwire tripped during the second launch of $1"; return 98; }
-      input_watch || { kill_again; echo "input during the second launch of $1"; return 99; }
-    fi
+    # Each step, after its look: no wait between two input watches is longer than a step.
+    [ -s "$RUN_DIR/tripwire" ] && { kill_again; echo "the tripwire tripped during the second launch of $1"; return 98; }
+    input_watch || { kill_again; echo "input during the second launch of $1"; return 99; }
   done
   if again_alive; then
     kill_again

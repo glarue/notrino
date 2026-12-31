@@ -22,7 +22,10 @@ with a fake app only: `scripts/tests/sandbox-lib-test.sh`, and `scripts/tests/ha
 - `home/Library/Application Support/Notrino/settings.toml`: the smoke run's settings (`scripts/smoke/settings.toml.in`):
   no shortcut, no screen capture, the notes root `notes/` inside the sandbox;
 - `tmp`, `trash` (every trash goes there, not to the Trash) and `notes`, which `notrino-bench seed` fills: the seeder
-  writes only into a new or empty folder;
+  writes only into a new or empty `notes` of a sandbox, links followed first. That is a `notrino-bench.*` folder
+  strictly below the system's temp folder, with a `home` beside `notes`. No link may stand at `notes`, at `home` or
+  on the way from `home` to the drafts folder. Anything else is refused before anything is written, with a draft or
+  without one;
 - for the bench run, one dismissed draft in the app's drafts folder
   (`home/Library/Application Support/Notrino/drafts`), which `notrino-bench seed --draft-chars N` writes through the
   store's draft writer (see the long-draft phase below);
@@ -93,8 +96,10 @@ round and app, so roughly 5 minutes for the defaults, after the build; leave the
 Typing at the end of a long draft, once per round, after the idle windows (so the idle numbers are of a panel that has
 typed only into an empty field). The seeder writes the draft through `notrino_core::drafts` (`Drafts::push`), never by
 hand: `DRAFT_CHARS` characters in lines of 60 (the line break included), each with a `**bold**` word, a `#bench` tag
-and one misspelled word. It is a new note's draft, dismissed a day after the seed, so it stays the newest of the
-drafts the cycles dismiss (one per cycle, by Esc) and the drafts' limits never prune it. The phase: the hotkey and
+and one misspelled word. Its last character is never a break or a space (a `.` takes its place). So nothing at its
+end can be trimmed, and a restore shows all `DRAFT_CHARS` characters; both apps keep a final break as well. It is a
+new note's draft, dismissed a day after the seed, so it stays the newest of the drafts the cycles dismiss (one per
+cycle, by Esc) and the drafts' limits never prune it. The phase: the hotkey and
 `frame`; ⌥⌘Z (Windows: Alt+Ctrl+Z), restore the newest draft; a `text` with `len` at least `DRAFT_CHARS` (5 s at
 most); then 40 keys 60 ms apart, 300 ms, and Esc. Only keys sent after that `text` are matched, as the cycles' are:
 inject to `text`, inject to `typed_frame`, and a key with neither is dropped. The round's line gets `key_long_p50` and

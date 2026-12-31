@@ -1,6 +1,6 @@
-//! `seed`: a notes folder for a bench run. The same count gives the same names and bodies (each note's id is new).
-//! With a draft's length, also one dismissed draft that long in the sandbox's drafts folder, for the bench's long-draft
-//! phase.
+//! `seed`: a bench sandbox's notes folder for a run, and only a sandbox's (`sandbox`). The same count gives the same
+//! names and bodies (each note's id is new). With a draft's length, also one dismissed draft that long in the
+//! sandbox's drafts folder, for the bench's long-draft phase.
 use chrono::{DateTime, FixedOffset, TimeDelta};
 use notrino_core::drafts::{DraftMode, Drafts};
 use notrino_core::places::{self, Kind};
@@ -23,8 +23,9 @@ const WORDS: [&str; 64] = [
 
 /// Writes `notes` notes into `root` through the store (`NoteStore::create`), note `i` dated `i` steps before `NEWEST`,
 /// and returns how many it wrote. `root` must be missing (it is made) or an empty folder: one that holds anything, a
-/// real notes folder given by mistake, is refused before anything is written.
-pub fn seed(root: &Path, notes: usize) -> io::Result<usize> {
+/// real notes folder given by mistake, is refused before anything is written. Only `seed_in` calls it, once the
+/// sandbox is checked.
+fn seed(root: &Path, notes: usize) -> io::Result<usize> {
     new_or_empty(root)?;
     let store = NoteStore::open(root).map_err(io_error)?;
     let newest = DateTime::parse_from_rfc3339(NEWEST).expect("NEWEST is an RFC 3339 time");
@@ -35,59 +36,101 @@ pub fn seed(root: &Path, notes: usize) -> io::Result<usize> {
     Ok(notes)
 }
 
-/// What a bench run's sandbox is seeded with: `notes` notes in `root` (`seed`), and with `draft_chars`, one dismissed
-/// draft of that many characters (`draft_text`) in the drafts folder of the sandbox `root` is the notes folder of
-/// (`sandbox_drafts`). Returns that drafts folder. Everything is checked before anything is written: a `root` outside a
-/// sandbox, or either folder holding anything, is refused.
+/// What a bench run's sandbox is seeded with: `notes` notes in `root`, the sandbox's notes folder (`seed`), and with
+/// `draft_chars`, one dismissed draft of that many characters (`draft_text`) in its app's drafts folder. Returns that
+/// drafts folder. Everything is checked before anything is written: a `root` that isn't a bench sandbox's notes folder
+/// below the system's temp folder (`sandbox`), or either folder holding anything, is refused, with a draft or without.
 ///
 /// The draft goes in through the store's draft writer (`Drafts::push`), a new note's, dismissed `DRAFT_AHEAD` after
 /// `now`: each of the bench's show, type and hide cycles dismisses a draft of its own, and ⌥⌘Z restores the newest.
 pub fn seed_sandbox(root: &Path, notes: usize, draft_chars: Option<usize>, now: DateTime<FixedOffset>) -> io::Result<Option<PathBuf>> {
-    let drafts = draft_chars.map(|_| sandbox_drafts(root)).transpose()?;
-    new_or_empty(root)?;
-    if let Some(dir) = &drafts {
-        new_or_empty(dir)?;
+    seed_in(root, notes, draft_chars, now, &std::env::temp_dir())
+}
+
+/// `seed_sandbox`, with `temp` as the system's temp folder.
+fn seed_in(root: &Path, notes: usize, draft_chars: Option<usize>, now: DateTime<FixedOffset>, temp: &Path) -> io::Result<Option<PathBuf>> {
+    let sb = sandbox(root, temp)?;
+    new_or_empty(&sb.notes)?;
+    if draft_chars.is_some() {
+        new_or_empty(&sb.drafts)?;
     }
-    seed(root, notes)?;
-    if let (Some(dir), Some(chars)) = (&drafts, draft_chars) {
-        // The limits (the settings' defaults) matter only to a prune, and this is the folder's one draft.
-        Drafts::new(dir, 10, 7).push(&draft_text(chars), None, DraftMode::New, None, None, &[], now + DRAFT_AHEAD)?;
-    }
-    Ok(drafts)
+    seed(&sb.notes, notes)?;
+    let Some(chars) = draft_chars else { return Ok(None) };
+    // The limits (the settings' defaults) matter only to a prune, and this is the folder's one draft.
+    Drafts::new(&sb.drafts, 10, 7).push(&draft_text(chars), None, DraftMode::New, None, None, &[], now + DRAFT_AHEAD)?;
+    Ok(Some(sb.drafts))
 }
 
 /// How long after the seed the seeded draft is dismissed: well past a round, and short of the drafts' days, so no prune
 /// takes it for a clock that jumped.
 const DRAFT_AHEAD: TimeDelta = TimeDelta::days(1);
 
-/// The drafts folder of the sandbox whose notes folder is `root` (`<sandbox>/notes`), where the app launched there
-/// keeps its drafts: `local::data_home` with the sandbox's home, then `local::DRAFTS`. Refused unless `root` is a folder
-/// named `notes` in a `notrino-bench.*` folder that holds `home`: the draft is written only inside a sandbox.
-fn sandbox_drafts(root: &Path) -> io::Result<PathBuf> {
-    let refused = || {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} isn't a sandbox's notes folder (notes beside home in a notrino-bench.* folder); a draft is seeded only there", root.display()),
-        )
+/// A bench sandbox's two folders the seed writes into, resolved.
+struct Sandbox {
+    notes: PathBuf,
+    /// Where the app launched in the sandbox keeps its drafts: `local::data_home` with the sandbox's home, then
+    /// `local::DRAFTS`.
+    drafts: PathBuf,
+}
+
+/// The sandbox whose notes folder is `root`, or a refusal, before anything is written. `root` must be named `notes`,
+/// in a folder that, resolved (links followed), is named `notrino-bench.*` and lies strictly below the resolved `temp`.
+/// Beside `notes` (a folder, or not there yet), `home` must be a folder, and neither may be a link; nor may any folder
+/// already there on the way from `home` to the drafts folder: no link carries a write out of the sandbox.
+fn sandbox(root: &Path, temp: &Path) -> io::Result<Sandbox> {
+    let refused = |why: String| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("{} isn't a bench sandbox's notes folder: {why}; seed writes only into one", root.display()))
     };
-    let sandbox = root.parent().filter(|_| root.file_name().is_some_and(|n| n == "notes")).ok_or_else(refused)?;
-    let named = sandbox.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("notrino-bench."));
-    if !named || !sandbox.join("home").is_dir() {
-        return Err(refused());
+    if root.file_name().is_none_or(|n| n != "notes") {
+        return Err(refused("it isn't named notes".into()));
     }
-    let home = sandbox.join("home");
+    let parent = root.parent().filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| refused("it has no folder".into()))?;
+    let sb = std::fs::canonicalize(parent).map_err(|e| refused(format!("{} doesn't resolve ({e})", parent.display())))?;
+    let temp = std::fs::canonicalize(temp).map_err(|e| refused(format!("the temp folder {} doesn't resolve ({e})", temp.display())))?;
+    if !sb.starts_with(&temp) || sb == temp {
+        return Err(refused(format!("{} isn't below the temp folder {}", sb.display(), temp.display())));
+    }
+    let named = sb.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("notrino-bench.")).is_some_and(|rest| !rest.is_empty());
+    if !named {
+        return Err(refused(format!("{} isn't named notrino-bench.*", sb.display())));
+    }
+    let (notes, home) = (sb.join("notes"), sb.join("home"));
+    match std::fs::symlink_metadata(&notes) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(refused(format!("{} is a link or a file", notes.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if !std::fs::symlink_metadata(&home).is_ok_and(|m| m.is_dir()) {
+        return Err(refused(format!("{} isn't a folder", home.display())));
+    }
     // `local::data_home` under that home: on Windows the app's home is NOTRINO_HOME (`places`'s override), on the Mac
     // HOME, whose `Library/Application Support` is the system's data folder.
     let data = if cfg!(windows) {
-        places::overridden(Kind::DataLocal, Some(home.as_os_str())).ok_or_else(refused)?
+        places::overridden(Kind::DataLocal, Some(home.as_os_str())).ok_or_else(|| refused(format!("{} has no data folder", home.display())))?
     } else {
         home.join("Library").join("Application Support")
     };
-    Ok(data.join("Notrino").join(notrino_core::local::DRAFTS))
+    let drafts = data.join("Notrino").join(notrino_core::local::DRAFTS);
+    let below = drafts.strip_prefix(&home).map_err(|_| refused(format!("{} isn't in {}", drafts.display(), home.display())))?;
+    let mut at = home.clone();
+    for part in below.components() {
+        at.push(part);
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Err(refused(format!("{} is a link or a file", at.display()))),
+            // The rest isn't there yet: the draft writer makes it, folders in this one.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Sandbox { notes, drafts })
 }
 
 /// `chars` characters in lines of 60, the line break included, each with a `**bold**` word, a `#tag` and one misspelled
-/// word, and numbered so that no two are alike. A length that isn't a multiple of 60 cuts the last line short.
+/// word, and numbered so that no two are alike. A length that isn't a multiple of 60 cuts the last line short. The last
+/// character is never a break or a space (a `.` takes its place): with nothing at its end for a load to trim, a restore
+/// shows all `chars`, and the bench waits for a `text` that long.
 fn draft_text(chars: usize) -> String {
     let mut text = String::with_capacity(chars + 60);
     let mut i = 0;
@@ -98,6 +141,10 @@ fn draft_text(chars: usize) -> String {
     }
     // ASCII only: a byte is a character.
     text.truncate(chars);
+    if text.ends_with(char::is_whitespace) {
+        text.pop();
+        text.push('.');
+    }
     text
 }
 
@@ -214,12 +261,14 @@ mod tests {
         assert_eq!(names(&fresh).len(), 3);
     }
 
-    /// A sandbox as bench.sh and handcheck.ps1 make it: a `notrino-bench.*` folder holding `home` and an empty `notes`.
+    /// A sandbox as bench.sh and handcheck.ps1 make it: a `notrino-bench.*` folder below the temp folder, holding `home`
+    /// and an empty `notes`. Its path resolved, as the seed resolves it.
     fn sandbox() -> (tempfile::TempDir, PathBuf) {
         let d = tempfile::tempdir().unwrap();
         let sb = d.path().join("notrino-bench.test");
         std::fs::create_dir_all(sb.join("home")).unwrap();
         std::fs::create_dir_all(sb.join("notes")).unwrap();
+        let sb = std::fs::canonicalize(sb).unwrap();
         (d, sb)
     }
 
@@ -241,16 +290,31 @@ mod tests {
         assert_eq!(listed.len(), 1);
         let draft = &listed[0];
         assert_eq!(draft.text.chars().count(), 600);
-        // Lines of 60 characters, the break included, each with a bold word, a tag and one misspelled word.
+        // Lines of 60 characters, the break included (the last has a `.` in its place), each with a bold word, a tag
+        // and one misspelled word.
         let lines: Vec<&str> = draft.text.split_inclusive('\n').collect();
         assert_eq!(lines.len(), 10);
         for line in &lines {
             assert_eq!(line.chars().count(), 60, "{line:?}");
-            assert!(line.ends_with('\n') && line.contains(" **bold** ") && line.contains(" #bench ") && line.contains(" wrold "), "{line:?}");
+            assert!(line.contains(" **bold** ") && line.contains(" #bench ") && line.contains(" wrold "), "{line:?}");
         }
+        assert!(lines[..9].iter().all(|l| l.ends_with('\n')) && lines[9].ends_with("in it."), "{:?}", lines[9]);
         assert_ne!(lines[0], lines[1], "each line its own");
         // A new note's, newer than any the round's cycles dismiss: ⌥⌘Z restores the newest.
         assert!(draft.target.is_none() && draft.dismissed_at > now);
+    }
+
+    /// The bench waits for a `text` of exactly the seeded length: the draft ends in neither a break nor a space, so
+    /// there is nothing at its end for a load to trim, whatever the length cuts it at.
+    #[test]
+    fn the_draft_is_as_long_as_asked_and_ends_in_neither_a_break_nor_a_space() {
+        // 600: at a line's break; 612: at a space ("00011 has a "); 605: in a word.
+        for (chars, end) in [(600, "in it."), (612, "has a."), (605, "00011")] {
+            let text = draft_text(chars);
+            assert_eq!(text.chars().count(), chars);
+            assert!(text.ends_with(end), "{chars}: {:?}", &text[text.len() - 12..]);
+        }
+        assert_eq!(draft_text(1), "0");
     }
 
     #[test]
@@ -275,8 +339,85 @@ mod tests {
         let e = seed_sandbox(&sb.join("notes"), 3, Some(600), now).unwrap_err();
         assert!(e.to_string().contains(&app_drafts(&sb).display().to_string()), "{e}");
         assert_eq!(tree(&sb), before);
-        // Without a draft, the notes alone, anywhere seed takes them.
-        assert_eq!(seed_sandbox(&plain.path().join("notes"), 3, None, now).unwrap(), None);
-        assert_eq!(names(&plain.path().join("notes")).len(), 3);
+    }
+
+    /// Without a draft the guard is the same: notes go only into a sandbox's notes folder, never a missing or empty
+    /// folder anywhere else.
+    #[test]
+    fn notes_alone_are_seeded_only_into_a_sandbox_too() {
+        let now = chrono::Local::now().fixed_offset();
+        let plain = tempfile::tempdir().unwrap();
+        for root in [plain.path().join("notes"), plain.path().to_path_buf()] {
+            let e = seed_sandbox(&root, 3, None, now).unwrap_err();
+            assert!(e.to_string().contains("sandbox"), "{e}");
+        }
+        assert!(tree(plain.path()).is_empty(), "nothing written");
+        let (_d, sb) = sandbox();
+        assert_eq!(seed_sandbox(&sb.join("notes"), 3, None, now).unwrap(), None);
+        assert_eq!(names(&sb.join("notes")).len(), 3);
+        assert!(!sb.join("home").join("Library").exists() && !sb.join("home").join("AppData").exists(), "no draft");
+    }
+
+    /// The sandbox must sit below the system's temp folder (here a stand-in for it: the sandbox is in another).
+    #[test]
+    fn a_sandbox_outside_the_temp_folder_is_refused() {
+        let now = chrono::Local::now().fixed_offset();
+        let (_d, sb) = sandbox();
+        let temp = tempfile::tempdir().unwrap();
+        let before = tree(&sb);
+        for chars in [Some(600), None] {
+            let e = seed_in(&sb.join("notes"), 3, chars, now, temp.path()).unwrap_err();
+            assert!(e.to_string().contains("temp folder"), "{e}");
+        }
+        assert_eq!(tree(&sb), before);
+        // The temp folder itself, resolved, is no sandbox either.
+        let named = temp.path().join("notrino-bench.x");
+        std::fs::create_dir_all(named.join("home")).unwrap();
+        assert!(seed_in(&named.join("notes"), 3, None, now, &named).is_err());
+        // And in it, it is one.
+        assert!(seed_in(&named.join("notes"), 3, Some(60), now, temp.path()).is_ok());
+    }
+
+    /// Links are followed before anything is judged, and none may carry a write out of the sandbox: not the sandbox
+    /// itself, not `notes`, not `home`, nor a folder on the way from `home` to the drafts.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_out_of_the_sandbox_is_refused() {
+        use std::os::unix::fs::symlink;
+        let now = chrono::Local::now().fixed_offset();
+        let away = tempfile::tempdir().unwrap();
+        let out = away.path().join("elsewhere");
+        std::fs::create_dir_all(&out).unwrap();
+        let refused = |sb: &Path, what: &str| {
+            let e = seed_sandbox(&sb.join("notes"), 3, Some(600), now).unwrap_err();
+            assert!(e.to_string().contains("sandbox"), "{what}: {e}");
+            assert!(tree(&out).is_empty(), "{what}: nothing written out there");
+        };
+        // A link named as a sandbox, to a folder that isn't one.
+        let (_d, sb) = sandbox();
+        let link = sb.parent().unwrap().join("notrino-bench.link");
+        symlink(&out, &link).unwrap();
+        std::fs::create_dir_all(out.join("home")).unwrap();
+        let e = seed_sandbox(&link.join("notes"), 3, Some(600), now).unwrap_err();
+        assert!(e.to_string().contains("sandbox"), "{e}");
+        assert_eq!(tree(&out), [(PathBuf::from("home"), None)], "nothing written out there");
+        std::fs::remove_dir(out.join("home")).unwrap();
+        // `notes`, `home`, or a folder below `home` a link out.
+        let (_d, sb) = sandbox();
+        std::fs::remove_dir(sb.join("notes")).unwrap();
+        symlink(&out, sb.join("notes")).unwrap();
+        refused(&sb, "notes");
+        let (_d, sb) = sandbox();
+        std::fs::remove_dir(sb.join("home")).unwrap();
+        symlink(&out, sb.join("home")).unwrap();
+        refused(&sb, "home");
+        for part in ["Library", "Library/Application Support", "Library/Application Support/Notrino"] {
+            let (_d, sb) = sandbox();
+            let at = sb.join("home").join(part);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            symlink(&out, &at).unwrap();
+            refused(&sb, part);
+            assert!(names(&sb.join("notes")).is_empty(), "{part}: no notes either");
+        }
     }
 }

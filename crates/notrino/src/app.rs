@@ -11052,25 +11052,26 @@ pub(crate) mod key_tests {
     }
 
     /// The bench types at the end of a restored draft and counts from its `text`: a restore is traced as an edit is,
-    /// one `text` with the restored length (characters), and the next frame's `typed_frame` armed with it. With the
-    /// trace off, nothing. One test for both: `AWAIT_TYPED` is the process's, and it is put back as it was.
+    /// one `text` with the restored length (characters, the break at the end too), and the next frame's `typed_frame`
+    /// armed with it. With the trace off, nothing. One test for both: `AWAIT_TYPED` is the process's, and it is put
+    /// back as it was.
     #[test]
     fn a_restore_is_traced_only_while_the_trace_is_on() {
         let me = std::thread::current().id();
         for on in [true, false] {
             let (_d, ui, ctl) = wired();
             ctl.history.on_show();
-            seed_draft(&ctl, "héllo there");
+            seed_draft(&ctl, "héllo\nthere\n");
             trace::take_logged_by(me);
             force_trace(Some(on));
             let restored = ctl.restore_draft(None);
             force_trace(None);
             let (evs, typed) = (trace::take_logged_by(me), AWAIT_TYPED.swap(-1, Ordering::SeqCst));
-            assert!(restored && ui.get_text() == "héllo there", "{on}: {:?}", ui.get_text());
+            assert!(restored && ui.get_text() == "héllo\nthere\n", "{on}: {:?}", ui.get_text());
             if on {
                 let texts: Vec<_> = evs.iter().filter(|e| e["ev"] == "text").map(|e| e["len"].as_u64()).collect();
-                assert_eq!(texts, [Some(11)], "{evs:?}");
-                assert_eq!(typed, 11, "typed_frame armed");
+                assert_eq!(texts, [Some(12)], "{evs:?}");
+                assert_eq!(typed, 12, "typed_frame armed");
             } else {
                 assert!(evs.is_empty(), "{evs:?}");
                 assert_eq!(typed, -1, "nothing armed");
