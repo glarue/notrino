@@ -1,4 +1,5 @@
-//! No spell checking (Windows and others): no squiggles, no suggestions.
+//! No spell checking: no squiggles, no suggestions. Linux's, the Slint app's on Windows, and Windows' fallback when the
+//! system has no checker to give (`WinSpell::new`).
 use std::ops::Range;
 
 use super::SpellChecker;

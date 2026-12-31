@@ -3,8 +3,15 @@
 //!
 //! Its COM objects can't leave the thread that made them, and the app's checker must be `Send`: they live on a thread
 //! of their own, which each call asks and waits for.
+//!
+//! A word learned or ignored stops being flagged at once, as on the Mac. The system's checker may flag it a while
+//! longer: the user's word lists are files kept by a spell-checking service outside this process, which says when it
+//! has taken a change in (`SpellCheckerChanged`). So the session's own words are left out here as well.
+use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 
 use ::windows::core::{HSTRING, PWSTR};
@@ -28,6 +35,10 @@ type Job = Box<dyn FnOnce(&ISpellChecker) + Send>;
 
 pub struct WinSpell {
     jobs: Sender<Job>,
+    /// The words learned or ignored in this session.
+    known: Mutex<HashSet<String>>,
+    /// An `Add` failed and was logged; the next one to fail isn't.
+    add_failed: AtomicBool,
 }
 
 impl WinSpell {
@@ -42,7 +53,7 @@ impl WinSpell {
             return None;
         }
         match opened.recv() {
-            Ok(Ok(())) => Some(WinSpell { jobs }),
+            Ok(Ok(())) => Some(WinSpell { jobs, known: Mutex::default(), add_failed: AtomicBool::new(false) }),
             Ok(Err(why)) => {
                 log::warn!("no spell checker: {why}");
                 None
@@ -59,6 +70,10 @@ impl WinSpell {
         let (tx, rx) = mpsc::channel();
         self.jobs.send(Box::new(move |c| _ = tx.send(job(c)))).ok()?;
         rx.recv().ok()
+    }
+
+    fn know(&self, word: &str) {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner).insert(word.to_owned());
     }
 }
 
@@ -159,8 +174,10 @@ fn suggest(c: &ISpellChecker, word: &str) -> Vec<String> {
 
 impl SpellChecker for WinSpell {
     fn misspelled(&self, text: &str) -> Vec<Range<usize>> {
-        let text = text.to_owned();
-        self.ask(move |c| check(c, &text)).unwrap_or_default()
+        let owned = text.to_owned();
+        let found = self.ask(move |c| check(c, &owned)).unwrap_or_default();
+        let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        found.into_iter().filter(|r| text.get(r.clone()).is_none_or(|w| !known.contains(w))).collect()
     }
 
     fn guesses(&self, text: &str, word: Range<usize>) -> Vec<String> {
@@ -168,14 +185,21 @@ impl SpellChecker for WinSpell {
         self.ask(move |c| suggest(c, &word)).unwrap_or_default()
     }
 
+    /// Known at once for this session; kept for later ones by the system's `Add`.
     fn learn(&self, word: &str) {
-        let word = HSTRING::from(word);
-        self.ask(move |c| _ = unsafe { c.Add(&word) });
+        self.know(word);
+        let w = HSTRING::from(word);
+        if let Some(Err(e)) = self.ask(move |c| unsafe { c.Add(&w) }) {
+            if !self.add_failed.swap(true, Ordering::Relaxed) {
+                log::warn!("the system's spell checker didn't keep a learned word ({e}); it is known until the app quits");
+            }
+        }
     }
 
     fn ignore(&self, word: &str) {
-        let word = HSTRING::from(word);
-        self.ask(move |c| _ = unsafe { c.Ignore(&word) });
+        self.know(word);
+        let w = HSTRING::from(word);
+        self.ask(move |c| _ = unsafe { c.Ignore(&w) });
     }
 }
 
@@ -195,7 +219,7 @@ impl WinSpell {
 #[allow(clippy::single_range_in_vec_init, reason = "a list of one byte range is the answer expected")]
 mod tests {
     use std::io::Write;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -271,6 +295,45 @@ mod tests {
         assert_eq!(s.misspelled(t), Vec::<Range<usize>>::new());
     }
 
+    /// Takes the word back out of the user's dictionary when dropped, even when an assertion stops the test.
+    struct Forget<'a> {
+        s: &'a WinSpell,
+        word: &'static str,
+        /// Whether a failed `Remove` fails the test: only when the word went in.
+        must: bool,
+    }
+
+    impl Drop for Forget<'_> {
+        fn drop(&mut self) {
+            let removed = self.s.forget(self.word);
+            if self.must && !thread::panicking() {
+                assert!(removed, "{} couldn't be taken back out of the user's dictionary", self.word);
+            }
+        }
+    }
+
+    /// How long the system's own checker took to stop flagging `word` in `t`, polled for 3 s; `None` if it still does.
+    fn system_drops(s: &WinSpell, t: &'static str, word: &'static str) -> Option<Duration> {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(3) {
+            let flags = move |c: &ISpellChecker| {
+                errors(c, t).into_iter().any(|(units, _)| utf16_to_utf8(t, units).is_some_and(|r| &t[r] == word))
+            };
+            if !s.ask(flags).unwrap() {
+                return Some(start.elapsed());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    fn after(took: Option<Duration>) -> String {
+        match took {
+            Some(d) => format!("stopped flagging it after {d:?}"),
+            None => "still flagged it after 3 s".into(),
+        }
+    }
+
     #[test]
     fn learn_and_ignore_stop_the_flag() {
         let Some(s) = WinSpell::new() else {
@@ -278,18 +341,24 @@ mod tests {
             return;
         };
         // Words of this test's own, so that no other test sees them learned.
-        let t = "a notrinotestlearned word";
-        assert_eq!(flagged(&s, t), ["notrinotestlearned"], "before Learn");
-        s.learn("notrinotestlearned");
-        let learned = flagged(&s, t);
-        // The user's dictionary as it was, before any assertion can stop the test.
-        let removed = s.forget("notrinotestlearned");
-        assert_eq!(learned, [] as [&str; 0], "after Learn");
-        assert!(removed, "notrinotestlearned couldn't be taken back out of the user's dictionary");
+        let (t, word) = ("a notrinotestlearned word", "notrinotestlearned");
+        assert_eq!(flagged(&s, t), [word], "before Learn");
+        let mut forget = Forget { s: &s, word, must: true };
+        s.learn(word);
+        let at_once = flagged(&s, t);
+        // What the system makes of it (CI's log shows it): `Add` again, to see what it says, and the system's own checker.
+        let added = s.ask(move |c| unsafe { c.Add(&HSTRING::from(word)) }).unwrap();
+        forget.must = added.is_ok();
+        let took = system_drops(&s, t, word);
+        let _ = writeln!(std::io::stderr(), "WinSpell: Learn: Add gave {added:?}; the system's checker {}", after(took));
+        assert_eq!(at_once, [] as [&str; 0], "at once after Learn");
 
-        let t = "a notrinotestignored word";
-        assert_eq!(flagged(&s, t), ["notrinotestignored"], "before Ignore");
-        s.ignore("notrinotestignored");
-        assert_eq!(flagged(&s, t), [] as [&str; 0], "after Ignore");
+        let (t, word) = ("a notrinotestignored word", "notrinotestignored");
+        assert_eq!(flagged(&s, t), [word], "before Ignore");
+        s.ignore(word);
+        let at_once = flagged(&s, t);
+        let took = system_drops(&s, t, word);
+        let _ = writeln!(std::io::stderr(), "WinSpell: Ignore: the system's checker {}", after(took));
+        assert_eq!(at_once, [] as [&str; 0], "at once after Ignore");
     }
 }
