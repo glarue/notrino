@@ -106,6 +106,35 @@ static AWAIT_FRAME: AtomicBool = AtomicBool::new(false);
 /// logs `typed_frame` with it (NOTRINO_TRACE only).
 static AWAIT_TYPED: AtomicI64 = AtomicI64::new(-1);
 
+/// Whether the trace is on (`trace::enabled`). A test answers it for its own thread (`force_trace`).
+fn traced() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FORCED_TRACE.get() {
+        return on;
+    }
+    trace::enabled()
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCED_TRACE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// `traced` answers this on this thread; `None`: `trace::enabled` again.
+#[cfg(test)]
+fn force_trace(on: Option<bool>) {
+    FORCED_TRACE.set(on);
+}
+
+/// The editor's text after an edit or a restore: `text`, and `typed_frame` armed for the next frame (NOTRINO_TRACE
+/// only).
+fn trace_text(text: &str) {
+    if traced() {
+        trace::log_text(text);
+        AWAIT_TYPED.store(text.chars().count() as i64, Ordering::SeqCst);
+    }
+}
+
 /// Set by Settings' Relaunch once the new Nōtrino is started, before this one quits: from then on the state file is the
 /// new one's, a hide of Settings keeps nothing in it (`hide_settings`), and Relaunch does nothing (`relaunch_now`).
 static RELAUNCH: AtomicBool = AtomicBool::new(false);
@@ -1771,10 +1800,7 @@ impl Ctl {
             self.groups.borrow_mut().forget();
         }
         let text = ui.get_text();
-        if trace::enabled() {
-            trace::log_text(&text);
-            AWAIT_TYPED.store(text.chars().count() as i64, Ordering::SeqCst);
-        }
+        trace_text(&text);
         self.spelling.on_edit();
         // Not for our own edits (an accepted tag, a spelling pick): those settle the popup themselves.
         if !self.applying.get() {
@@ -2322,8 +2348,10 @@ impl Ctl {
             self.groups.borrow_mut().forget();
             self.render_all();
             if let Some(ui) = self.ui.upgrade() {
-                let end = ui.get_text().len() as i32;
+                let text = ui.get_text();
+                let end = text.len() as i32;
                 ui.invoke_set_selection(end, end);
+                trace_text(&text); // no edit fires for it, and the bench types on from its length
             }
         } else {
             self.render();
@@ -11021,6 +11049,33 @@ pub(crate) mod key_tests {
         element(&ui, "Restore draft ⌥⌘Z").invoke_accessible_default_action();
         assert!(!ui.get_overflow_open());
         assert_eq!(ui.get_text(), "old thought");
+    }
+
+    /// The bench types at the end of a restored draft and counts from its `text`: a restore is traced as an edit is,
+    /// one `text` with the restored length (characters), and the next frame's `typed_frame` armed with it. With the
+    /// trace off, nothing. One test for both: `AWAIT_TYPED` is the process's, and it is put back as it was.
+    #[test]
+    fn a_restore_is_traced_only_while_the_trace_is_on() {
+        let me = std::thread::current().id();
+        for on in [true, false] {
+            let (_d, ui, ctl) = wired();
+            ctl.history.on_show();
+            seed_draft(&ctl, "héllo there");
+            trace::take_logged_by(me);
+            force_trace(Some(on));
+            let restored = ctl.restore_draft(None);
+            force_trace(None);
+            let (evs, typed) = (trace::take_logged_by(me), AWAIT_TYPED.swap(-1, Ordering::SeqCst));
+            assert!(restored && ui.get_text() == "héllo there", "{on}: {:?}", ui.get_text());
+            if on {
+                let texts: Vec<_> = evs.iter().filter(|e| e["ev"] == "text").map(|e| e["len"].as_u64()).collect();
+                assert_eq!(texts, [Some(11)], "{evs:?}");
+                assert_eq!(typed, 11, "typed_frame armed");
+            } else {
+                assert!(evs.is_empty(), "{evs:?}");
+                assert_eq!(typed, -1, "nothing armed");
+            }
+        }
     }
 
     #[test]

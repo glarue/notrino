@@ -259,11 +259,11 @@ impl PanelView {
         cx.notify();
     }
 
-    /// The editor takes the text the controller has for it, if it has any (`ComposeCtl::take_load`).
-    fn load_if_any(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = self.deps.ctl.take_load() {
-            self.editor.update(cx, |e, cx| e.load(&text, window, cx));
-        }
+    /// The editor takes the text the controller has for it, if it has any (`ComposeCtl::take_load`). True if it did.
+    fn load_if_any(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.deps.ctl.take_load() else { return false };
+        self.editor.update(cx, |e, cx| e.load(&text, window, cx));
+        true
     }
 
     /// Text for the editor while an input method composes (a late save's clear): the composition ends first, in a
@@ -558,8 +558,9 @@ impl PanelView {
             return;
         }
         let text = self.text(cx);
-        if self.deps.ctl.restore(&text) {
-            self.load_if_any(window, cx);
+        // A load is no edit, so it isn't traced as one; the bench types on from the restored text's length.
+        if self.deps.ctl.restore(&text) && self.load_if_any(window, cx) && frames::on() {
+            self.frames.edited(&self.text(cx));
         }
         cx.notify();
     }
@@ -1595,6 +1596,44 @@ pub(crate) mod tests {
         let (text, evs) = (field_text(cx), trace::take_logged_by(me));
         frames::force(None);
         assert_eq!(text, "hi");
+        assert!(evs.is_empty(), "{evs:?}");
+    }
+
+    /// The bench types at the end of a restored draft and counts from its `text`: a restore is traced as an edit is,
+    /// one `text` with the restored length (characters), then `typed_frame` for the frame that shows it.
+    #[gpui::test]
+    fn a_restore_is_traced_with_its_length_and_its_frame(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        activate(cx, true);
+        seed_draft(&state(&view, cx), "héllo there");
+        let me = std::thread::current().id();
+        trace::take_logged_by(me);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.restore(window, cx)));
+        cx.run_until_parked();
+        assert_eq!(field_text(cx), "héllo there");
+        let evs: Vec<_> = trace::take_logged_by(me)
+            .iter()
+            .filter(|e| e["ev"] == "text" || e["ev"] == "typed_frame")
+            .filter_map(|e| Some((e["ev"].as_str()?.to_string(), e["len"].as_u64()?)))
+            .collect();
+        assert_eq!(evs, [("text".to_string(), 11), ("typed_frame".to_string(), 11)]);
+    }
+
+    #[gpui::test]
+    fn with_the_trace_off_a_restore_lands_and_nothing_is_logged(cx: &mut TestAppContext) {
+        let (view, cx, _) = panel(cx);
+        show(&view, cx);
+        activate(cx, true);
+        seed_draft(&state(&view, cx), "old thought");
+        let me = std::thread::current().id();
+        trace::take_logged_by(me);
+        frames::force(Some(false));
+        cx.update(|window, cx| view.update(cx, |v, cx| v.restore(window, cx)));
+        cx.run_until_parked();
+        let (text, evs) = (field_text(cx), trace::take_logged_by(me));
+        frames::force(None);
+        assert_eq!(text, "old thought");
         assert!(evs.is_empty(), "{evs:?}");
     }
 

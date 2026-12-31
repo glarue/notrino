@@ -1,8 +1,8 @@
 //! The trace's events from the panel's view (the log contract in `notrino_app::trace`): `focused` once per show, when
 //! the window is active and the field has GPUI's focus; `frame`, the first frame painted after it; `text` on each
-//! edit; `typed_frame`, the first frame painted after one. The frames come from a zero-sized canvas the view paints
-//! last: its paint arms a `cx.defer`, which runs at the end of the update that draws and presents that frame. A frame
-//! drawn only to measure (`unshown`) counts for none of them.
+//! edit and each restore; `typed_frame`, the first frame painted after one. The frames come from a zero-sized canvas
+//! the view paints last: its paint arms a `cx.defer`, which runs at the end of the update that draws and presents that
+//! frame. A frame drawn only to measure (`unshown`) counts for none of them.
 //!
 //! Nothing here is computed while the trace is off (`on`).
 use std::cell::Cell;

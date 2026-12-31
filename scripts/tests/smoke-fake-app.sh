@@ -152,12 +152,15 @@ esc() {
   fi
   ev hidden
 }
-# ⌥⌘Z or ↺ (Restore draft): the newest draft back in the editor (none with FAKE_NO_RESTORE).
+# ⌥⌘Z or ↺ (Restore draft): the newest draft back in the editor, and a `text`, as the apps log (none with
+# FAKE_NO_RESTORE).
 restore() {
   local d
   [ -n "${FAKE_NO_RESTORE:-}" ] && return
   d="$(ls -t "$SUPPORT/drafts" 2>/dev/null | head -n 1)"
-  [ -n "$d" ] && set_buf "$(cat "$SUPPORT/drafts/$d")"
+  [ -n "$d" ] || return 0
+  set_buf "$(cat "$SUPPORT/drafts/$d")"
+  ev text
 }
 # Return: Recent's row opens its note for editing; the prompt's yes deletes it: a blank new note (FAKE_DELETE_NOBLANK:
 # the note stays in the editor) and the footer line (none with FAKE_DELETE_NOFOOTER) with Undo.
